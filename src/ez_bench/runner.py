@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import os
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -18,13 +16,17 @@ from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfi
 from harbor.trial.trial import Trial
 
 from ez_bench.adapters.native import binary_digest, prepare_native
+from ez_bench.artifacts.bundle import export_offline_bundle as export_offline_bundle
+from ez_bench.artifacts.bundle import import_offline_bundle as import_offline_bundle
+from ez_bench.artifacts.bundle import prepare_image
 from ez_bench.catalog import (
     benchmark_cache_dir,
     discover_cached_tasks,
-    ensure_builtin_sanity_tasks,
     get_benchmark,
 )
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
+from ez_bench.execution.offline import docker_context
+from ez_bench.execution.policy import describe_task
 from ez_bench.failure_classifier import classify_trial_failure
 from ez_bench.models import (
     ExecutionMode,
@@ -134,12 +136,29 @@ async def execute_trial_harbor(
     proxy_url_for_container: str | None = None
     proxy_active = False
     try:
+        task_info = await asyncio.to_thread(
+            describe_task, trial.benchmark_id, trial.task_id, task_dir, guardrails
+        )
+        if trial.task_checksum and trial.task_checksum != task_info["task_checksum"]:
+            raise ValueError("과제 내용이 실행 계획과 다릅니다.")
+        trial.task_checksum = task_info["task_checksum"]
+        trial.dataset_version = task_info["dataset_version"]
+        trial.task_timeout_sec = task_info["task_timeout_sec"]
+        trial.network_policy = task_info["network_policy"]
+        if guardrails.block_container_internet:
+            from ez_bench.artifacts.bundle import check_task
+
+            check = await asyncio.to_thread(check_task, task_dir)
+            if not check["ready"] or (trial.image_digest and trial.image_digest != check["image_digest"]):
+                raise ValueError("폐쇄망 이미지 또는 의존성 변경 · 사전 진단이 필요합니다.")
+            trial.image_digest = check["image_digest"]
+        trial.effective_timeout_sec = trial.effective_timeout_sec or task_info["effective_timeout_sec"]
         native = await asyncio.to_thread(prepare_native, target, profile_mode, allow_env_vals)
         if target.binary_digest and target.binary_digest != await asyncio.to_thread(binary_digest, target):
             raise ValueError("하네스 바이너리가 변경됐습니다. 새 실행을 구성하세요.")
         if target.config_digest and target.config_digest != native.digest:
             raise ValueError("하네스 설정이 변경됐습니다. 새 실행을 구성하세요.")
-        if guardrails.strict_metering and (
+        if (guardrails.strict_metering or guardrails.block_container_internet) and (
             not native.upstream or not proxy or not guardrails.use_metering_proxy
         ):
             raise ValueError("엄격 계측에 사용할 수 있는 프록시 경로가 없습니다.")
@@ -172,17 +191,8 @@ async def execute_trial_harbor(
         proxy_active = True
         extra_secrets = (*extra_secrets, proxy_url_for_container)
 
-    trial.effective_timeout_sec = guardrails.task_timeout_sec
     trial.metrics_version = 2
     destination = paths.trials_dir / trial.run_id / trial.id / f"attempt-{trial.attempt}"
-
-    # Extra docker-compose overlay: allow host.docker.internal on Linux/WSL2 so container reaches metering proxy
-    overlay_path = paths.cache_dir / "docker-host-gateway-overlay.yaml"
-    if not overlay_path.is_file():
-        overlay_path.write_text(
-            'services:\n  main:\n    extra_hosts:\n      - "host.docker.internal:host-gateway"\n',
-            encoding="utf-8",
-        )
 
     agent_kwargs: dict[str, Any] = {
         "harness": target.harness.value,
@@ -194,7 +204,7 @@ async def execute_trial_harbor(
         "user_profile_dir": target.profile_dir,
         "native_config_path": target.native_config,
         "extra_args": target.extra_args,
-        "task_timeout_sec": guardrails.task_timeout_sec,
+        "task_timeout_sec": trial.effective_timeout_sec,
     }
 
     error = ""
@@ -205,28 +215,38 @@ async def execute_trial_harbor(
     with tempfile.TemporaryDirectory(prefix="ez-bench-trial-") as tmp:
         trial_name = f"{trial.id}-a{trial.attempt}"
         try:
-            cfg = TrialConfig(
-                task=TaskConfig(path=task_dir),
-                trial_name=trial_name,
-                trials_dir=Path(tmp),
-                agent=AgentConfig(
-                    import_path="ez_bench.adapters.harbor_agent:EzBenchOfflineAgent",
-                    model_name=target.model,
-                    override_timeout_sec=guardrails.task_timeout_sec,
-                    kwargs=agent_kwargs,
-                ),
-                environment=EnvironmentConfig(
-                    type="docker", delete=True, extra_docker_compose=[overlay_path]
-                ),
-            )
-            harbor_trial = await Trial.create(cfg)
-            harbor_trial.agent.target = target
-            harbor_trial.agent.native = native
-            harbor_trial.agent.allow_env_values = allow_env_vals
-            harbor_trial.agent.corp_proxy_env = net.proxy_env if not proxy_active else {}
-            harbor_trial.agent.proxy_base_url = proxy_url_for_container
-            result = await harbor_trial.run()
-            result_data = result.model_dump(mode="json", exclude={"config"})
+            async with docker_context(
+                task_dir,
+                Path(tmp),
+                offline=guardrails.block_container_internet,
+                url=proxy_url_for_container,
+                expected_image=trial.image_digest,
+            ) as (run_task, overlay_path, local_url):
+                if local_url:
+                    extra_secrets = (*extra_secrets, local_url)
+                cfg = TrialConfig(
+                    task=TaskConfig(path=run_task),
+                    trial_name=trial_name,
+                    trials_dir=Path(tmp),
+                    agent=AgentConfig(
+                        import_path="ez_bench.adapters.harbor_agent:EzBenchOfflineAgent",
+                        model_name=target.model,
+                        override_timeout_sec=trial.effective_timeout_sec,
+                        kwargs=agent_kwargs,
+                    ),
+                    environment=EnvironmentConfig(
+                        type="docker", delete=True, extra_docker_compose=[overlay_path]
+                    ),
+                )
+                harbor_trial = await Trial.create(cfg)
+                harbor_trial.agent.target = target
+                harbor_trial.agent.native = native
+                harbor_trial.agent.allow_env_values = allow_env_vals
+                harbor_trial.agent.corp_proxy_env = net.proxy_env if not proxy_active else {}
+                harbor_trial.agent.proxy_base_url = local_url
+                harbor_trial.agent.use_relay = bool(guardrails.block_container_internet and local_url)
+                result = await harbor_trial.run()
+                result_data = result.model_dump(mode="json", exclude={"config"})
         except asyncio.CancelledError:
             cancelled = True
         except Exception as exc:
@@ -259,6 +279,10 @@ async def execute_trial_harbor(
             trial.telemetry_status = "partial"
         if guardrails.strict_metering and not trial.metrics.measured_requests:
             trial.warnings.append("엄격 계측 · 요청 미관측으로 효율성 비교에서 제외")
+        if trial.metrics.turns >= guardrails.max_turns:
+            trial.warnings.append("관측 턴 수가 경고 기준에 도달했습니다.")
+        if trial.metrics.total_tokens >= guardrails.max_tokens:
+            trial.warnings.append("관측 토큰이 경고 기준에 도달했습니다.")
         publish_evidence(destination, trial, result_data, extra_secrets)
         trial.trace_path = store.write_trace_events(trial.run_id, trial.id, events, attempt=trial.attempt)
         trial.finished_at = utc_now_iso()
@@ -282,7 +306,7 @@ async def execute_trial_mock(
     trial.telemetry_status = "simulated"
     trial.termination_reason = "completed"
     trial.verifier_status = "valid"
-    trial.effective_timeout_sec = guardrails.task_timeout_sec
+    trial.effective_timeout_sec = trial.effective_timeout_sec or guardrails.task_timeout_sec
     trial.status = TrialStatus.RUNNING
     store.upsert_trial(trial)
 
@@ -408,139 +432,26 @@ def prefetch_benchmark(
     if spec is None:
         raise ValueError(f"Unknown benchmark: {benchmark_id}")
 
-    if spec.local_builtin:
-        tasks = ensure_builtin_sanity_tasks(paths)
-        return {
-            "benchmark_id": benchmark_id,
-            "cache_dir": str(benchmark_cache_dir(paths, benchmark_id)),
-            "cached_tasks": len(tasks),
-            "status": "ready_builtin",
-        }
-
     dest = benchmark_cache_dir(paths, benchmark_id)
     dest.mkdir(parents=True, exist_ok=True)
-    harbor_bin = shutil.which("harbor")
-    if not harbor_bin:
-        # Try venv sibling of current python
-        cand = Path(os.sys.executable).parent / "harbor"
-        if cand.is_file():
-            harbor_bin = str(cand)
-
-    if not harbor_bin:
-        raise RuntimeError("harbor CLI not found in environment.")
-
-    cmd = [harbor_bin, "datasets", "download", spec.harbor_dataset, "--output-dir", str(dest)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+    proc = None
     tasks = discover_cached_tasks(paths, benchmark_id)
-
-    built_images = 0
-    if pull_images and tasks:
-        docker = shutil.which("docker")
-        if docker:
-            for tdir in tasks[: (max_tasks or len(tasks))]:
-                df = tdir / "environment" / "Dockerfile"
-                if df.is_file():
-                    tag = f"ez-bench-cache/{benchmark_id}-{tdir.name}:latest"
-                    bproc = subprocess.run(
-                        [docker, "build", "-q", "-t", tag, str(df.parent)],
-                        capture_output=True,
-                        text=True,
-                        timeout=600,
-                        check=False,
-                    )
-                    if bproc.returncode == 0:
-                        built_images += 1
-
+    if not spec.local_builtin and not (pull_images and tasks):
+        harbor_bin = shutil.which("harbor") or str(Path(os.sys.executable).parent / "harbor")
+        cmd = [harbor_bin, "datasets", "download", spec.harbor_dataset, "--output-dir", str(dest)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+        tasks = discover_cached_tasks(paths, benchmark_id)
+    built = []
+    if pull_images:
+        for task in tasks[:max_tasks]:
+            built.append(prepare_image(task))
     return {
         "benchmark_id": benchmark_id,
         "dataset": spec.harbor_dataset,
         "cache_dir": str(dest),
         "cached_tasks": len(tasks),
-        "built_images": built_images,
-        "returncode": proc.returncode,
-        "stderr_tail": redact_text(proc.stderr[-600:]) if proc.stderr else "",
+        "built_images": len(built),
+        "images": built,
+        "returncode": proc.returncode if proc else 0,
+        "stderr_tail": redact_text(proc.stderr[-600:]) if proc and proc.stderr else "",
     }
-
-
-def export_offline_bundle(
-    output_tar_gz: Path,
-    paths: BenchPaths,
-    *,
-    benchmarks: list[str],
-    include_docker_images: list[str] | None = None,
-) -> dict[str, Any]:
-    """Create a portable .tar.gz air-gap bundle of cached datasets + optional docker image tar."""
-    output_tar_gz.parent.mkdir(parents=True, exist_ok=True)
-    manifest: dict[str, Any] = {
-        "version": 1,
-        "benchmarks": {},
-        "docker_images": list(include_docker_images or []),
-        "created_at": utc_now_iso(),
-    }
-
-    with tarfile.open(output_tar_gz, "w:gz") as tar:
-        for bid in benchmarks:
-            tasks = discover_cached_tasks(paths, bid)
-            manifest["benchmarks"][bid] = [t.name for t in tasks]
-            cdir = benchmark_cache_dir(paths, bid)
-            if cdir.is_dir():
-                tar.add(cdir, arcname=f"datasets/{bid}")
-
-        if include_docker_images and shutil.which("docker"):
-            img_tar = paths.cache_dir / "bundle-images.tar"
-            proc = subprocess.run(
-                ["docker", "save", "-o", str(img_tar), *include_docker_images],
-                capture_output=True,
-                text=True,
-                timeout=1200,
-                check=False,
-            )
-            if proc.returncode == 0 and img_tar.is_file():
-                tar.add(img_tar, arcname="images/docker-images.tar")
-                img_tar.unlink(missing_ok=True)
-
-        manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
-        manifest_tmp = paths.cache_dir / "bundle-manifest.json"
-        manifest_tmp.write_bytes(manifest_bytes)
-        tar.add(manifest_tmp, arcname="manifest.json")
-        manifest_tmp.unlink(missing_ok=True)
-
-    sha256 = hashlib.sha256(output_tar_gz.read_bytes()).hexdigest()
-    return {
-        "bundle_path": str(output_tar_gz),
-        "sha256": sha256,
-        "size_bytes": output_tar_gz.stat().st_size,
-        "manifest": manifest,
-    }
-
-
-def import_offline_bundle(bundle_tar_gz: Path, paths: BenchPaths) -> dict[str, Any]:
-    """Import an air-gap bundle into local cache (and load Docker images if included)."""
-    if not bundle_tar_gz.is_file():
-        raise FileNotFoundError(str(bundle_tar_gz))
-
-    paths.ensure_dirs()
-    manifest: dict[str, Any] = {}
-    loaded_images = False
-
-    with tarfile.open(bundle_tar_gz, "r:gz") as tar:
-        for member in tar.getmembers():
-            # Prevent path traversal
-            if member.name.startswith("/") or ".." in Path(member.name).parts:
-                raise ValueError(f"Unsafe archive entry: {member.name}")
-        tar.extractall(paths.cache_dir, filter="data")
-
-    mpath = paths.cache_dir / "manifest.json"
-    if mpath.is_file():
-        manifest = json.loads(mpath.read_text(encoding="utf-8"))
-        mpath.unlink(missing_ok=True)
-
-    img_tar = paths.cache_dir / "images" / "docker-images.tar"
-    if img_tar.is_file() and shutil.which("docker"):
-        proc = subprocess.run(
-            ["docker", "load", "-i", str(img_tar)], capture_output=True, text=True, timeout=1200, check=False
-        )
-        loaded_images = proc.returncode == 0
-        img_tar.unlink(missing_ok=True)
-
-    return {"imported_to": str(paths.cache_dir), "manifest": manifest, "loaded_images": loaded_images}

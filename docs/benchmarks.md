@@ -31,17 +31,40 @@
 
 - 예: `aider-polyglot@1.0`에서 12문제를 추출하면 C++·Go·Java·JavaScript·Python·Rust 각 2문제씩 항상 동일한 12문제가 선택되어 서로 다른 시점의 실행 간에도 공정한 쌍대 비교가 가능합니다.
 
-## 4. 폐쇄망 사전 캐싱 및 에어갭 반입
+## 4. 실행 계획과 시간 예산
+
+`ez-bench run --dry-run`과 `POST /api/runs/preview`는 실행과 같은 선택 규칙을 사용하며 Run과 트라이얼을 생성하지 않는다. `--max-tasks`는 벤치마크별 상한이고 `--task-id`는 반복해서 지정한다. 존재하지 않거나 제한에 의해 빠진 명시적 과제는 오류로 알린다. 시간 예상은 같은 타깃·모델·프로필·백엔드에서 각 벤치마크별 3개 이상 원본 표본의 중앙값과 동시 실행 슬롯을 이용한다. 표본이 부족하면 에이전트 예산의 합계만 표시한다.
+
+- 기본 `task_default`는 `task.toml`의 에이전트 제한을 따르며 값이 없으면 카탈로그 기본값을 사용한다.
+- `--timeout-policy multiplier --timeout-multiplier 1.5`는 과제별 제한에 배수를 적용한다.
+- `--timeout-policy hard_cap --timeout-sec 600`은 과제별 제한과 지정한 초 중 작은 값을 사용한다. 기존 `--timeout-sec` 단독 옵션도 상한으로 해석한다.
+- 환경 준비와 채점은 Harbor가 정한 별도 제한을 사용한다. 턴·토큰 기준은 관측 경고이고 TPM 제한은 강제되지 않는다.
 
 ```bash
-# 온라인 / 프록시 머신에서 데이터셋(및 선택적 Docker 이미지) 사전 캐싱
-uv run ez-bench prefetch terminal-bench
-uv run ez-bench prefetch aider-polyglot --pull-images
-
-# 에어갭 반입용 단일 .tar.gz 번들 생성 (SHA-256 매니페스트 포함)
-uv run ez-bench bundle export /tmp/ez-bench-bundle.tar.gz \
-  -b ez-sanity -b terminal-bench -b aider-polyglot
-
-# 폐쇄망 머신에서 가져오기
-uv run ez-bench bundle import /tmp/ez-bench-bundle.tar.gz
+uv run ez-bench run -t my-pi -p custom -b terminal-bench --max-tasks 10 --dry-run
+uv run ez-bench run -t my-pi -p custom -b aider-polyglot --task-id polyglot_cpp_spiral-matrix --timeout-policy multiplier --timeout-multiplier 1.5 --dry-run
 ```
+
+## 5. 폐쇄망 반입과 검증
+
+기본 네트워크는 Harbor의 태스크 정책을 따른다. 컨테이너 안에서 하네스를 설치하지 않는 오프라인 ELF 주입과, 컨테이너 외부 연결을 차단하는 `--offline`을 구분한다.
+
+온라인 준비 호스트에서 데이터셋과 태스크 이미지를 함께 준비한다. 경로는 소스 저장소 밖에 둔다. 전체 외부 스위트의 패키지를 자동 설치하는 작업은 수행하지 않는다.
+
+```bash
+uv run ez-bench prefetch aider-polyglot
+uv run ez-bench bundle export /tmp/sanity.tar.gz -b ez-sanity --prepare-images
+uv run ez-bench bundle export /tmp/cpp.tar.gz -b aider-polyglot --task-id polyglot_cpp_spiral-matrix --prepare-images
+```
+
+반입 호스트에서는 신뢰할 수 있는 출처에서 받은 v2 번들을 사용한다. 내보낼 때 출력된 SHA-256을 별도로 전달받아 `--sha256`으로 지정할 수 있다. 압축파일 전체와 매니페스트, 항목별 체크섬, 데이터셋 버전과 이미지 ID를 확인한다. v1 번들은 항목별 무결성 정보가 없어 원본 캐시에서 다시 내보내야 한다.
+
+```bash
+uv run ez-bench bundle import /tmp/sanity.tar.gz --sha256 "$SANITY_SHA256"
+uv run ez-bench bundle import /tmp/cpp.tar.gz --sha256 "$CPP_SHA256"
+uv run ez-bench doctor --offline -b ez-sanity
+uv run ez-bench doctor --offline -b aider-polyglot --task-id polyglot_cpp_spiral-matrix
+uv run ez-bench run -t my-pi -p sanity --offline --dry-run
+```
+
+폐쇄망 실행은 사전 준비한 이미지와 Docker의 `network_mode: none`, `pull_policy: never`를 사용한다. 컨테이너에서는 루프백의 모델 API 주소를 시도별 Unix 소켓에 연결한다. 호스트 프록시가 선택한 모델 서버에 요청하므로 사내망에서 접근하도록 허가된 모델 경로를 사용한다. 실행 이미지에 Bash·Python 3·GNU find·base64가 필요하다. 다중 서비스·단계, 분리 채점, 외부 패키지나 영상 의존성이 확인된 과제는 준비 보류로 표시한다. 정적 의존성 진단만으로 모든 과제의 완전한 폐쇄망 호환성을 보장하지 않는다.

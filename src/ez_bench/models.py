@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def utc_now_iso() -> str:
@@ -177,17 +177,33 @@ class PresetSpec(BaseModel):
     recommended_use: str = ""
 
 
+class TimeoutPolicy(StrEnum):
+    TASK_DEFAULT = "task_default"
+    MULTIPLIER = "multiplier"
+    HARD_CAP = "hard_cap"
+
+
 class GuardrailConfig(BaseModel):
     """Safety, budget, rate-limit, and isolation controls."""
 
-    task_timeout_sec: int = Field(default=600, ge=10, le=7200)
+    timeout_policy: TimeoutPolicy = TimeoutPolicy.TASK_DEFAULT
+    timeout_multiplier: float = Field(default=1.0, gt=0, le=100)
+    task_timeout_sec: int = Field(default=600, ge=1, le=86400)
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_seconds(cls, raw):
+        if isinstance(raw, dict) and "task_timeout_sec" in raw and "timeout_policy" not in raw:
+            return {**raw, "timeout_policy": "hard_cap"}
+        return raw
+
     max_turns: int = Field(default=60, ge=1, le=500)
     max_tokens: int = Field(default=500_000, ge=1_000, le=20_000_000)
     default_concurrency: int = Field(default=2, ge=1, le=32)
     max_infra_retries: int = Field(default=3, ge=0, le=10)
     backoff_base_sec: float = Field(default=5.0, ge=0.1, le=120.0)
     backoff_max_sec: float = Field(default=120.0, ge=1.0, le=900.0)
-    block_container_internet: bool = True
+    block_container_internet: bool = False
     use_metering_proxy: bool = True
     strict_metering: bool = False
 
@@ -271,6 +287,11 @@ class TrialRecord(BaseModel):
     telemetry_status: str = "legacy"
     effective_timeout_sec: float | None = None
     task_checksum: str | None = None
+    task_timeout_sec: float | None = None
+    dataset_version: str | None = None
+    network_policy: str = "unknown"
+    image_digest: str | None = None
+    diff_status: str = "unknown"
     harness_version: str | None = None
     last_output: str = ""
     last_tool: str = ""
@@ -304,6 +325,18 @@ class RunRecord(BaseModel):
     total_trials: int = 0
     metrics_version: int = 1
     reanalysis_of: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_network(cls, raw):
+        # v0.1.0 serialized this flag but never enforced it. Preserve the original
+        # execution semantics on resume and replay.
+        if isinstance(raw, dict) and raw.get("metrics_version", 1) == 1:
+            guard = raw.get("guardrails")
+            if isinstance(guard, dict) and "timeout_policy" not in guard:
+                return {**raw, "guardrails": {**guard, "block_container_internet": False}}
+        return raw
+
     completed_trials: int = 0
     passed_trials: int = 0
     failed_trials: int = 0

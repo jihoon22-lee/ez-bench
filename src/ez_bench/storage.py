@@ -293,6 +293,28 @@ class BenchStore:
             rows = self._conn.execute(sql, params).fetchall()
         return [TrialRecord.model_validate_json(r["payload_json"]) for r in rows]
 
+    def recent_timings(self, target_id: str, model: str, profile: str, mode: str) -> dict[str, list[float]]:
+        """Pool only comparable, original trials for the duration preview."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.benchmark_id, json_extract(t.payload_json, '$.metrics.duration_sec')
+                  FROM trials t JOIN runs r ON r.id=t.run_id
+                 WHERE t.target_id=? AND json_extract(t.payload_json,'$.model')=?
+                   AND t.status IN ('passed','failed')
+                   AND json_extract(r.payload_json,'$.profile_mode')=?
+                   AND json_extract(r.payload_json,'$.execution_mode')=?
+                   AND json_extract(r.payload_json,'$.reanalysis_of') IS NULL
+                 ORDER BY t.updated_at DESC LIMIT 500
+            """,
+                (target_id, model, profile, mode),
+            ).fetchall()
+        timings: dict[str, list[float]] = {}
+        for bid, seconds in rows:
+            if seconds and seconds > 0:
+                timings.setdefault(bid, []).append(seconds)
+        return timings
+
     def reset_trials_for_retry(self, run_id: str, *, infra_only: bool = True) -> list[TrialRecord]:
         """Reset failed trials back to PENDING so checkpointed runs can selectively retry."""
         trials = self.list_trials(run_id)

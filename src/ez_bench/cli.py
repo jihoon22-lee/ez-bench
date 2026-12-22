@@ -11,6 +11,7 @@ import typer
 import uvicorn
 
 from ez_bench.analysis.replay import reanalyze
+from ez_bench.artifacts.bundle import preflight
 from ez_bench.catalog import list_benchmarks, list_presets
 from ez_bench.config import BenchPaths
 from ez_bench.ez_code_loader import discover_all_targets, link_target, load_yaml_targets, save_yaml_targets
@@ -22,6 +23,7 @@ from ez_bench.models import (
     ProfileMode,
     RunCreateRequest,
     TargetSpec,
+    TimeoutPolicy,
 )
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.report import render_static_html_report
@@ -184,21 +186,45 @@ def cli_prefetch(
     typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+@app.command("doctor")
+def cli_doctor(
+    offline: Annotated[bool, typer.Option("--offline")] = False,
+    benchmarks: Annotated[list[str] | None, typer.Option("--benchmark", "-b")] = None,
+    task_ids: Annotated[list[str] | None, typer.Option("--task-id")] = None,
+) -> None:
+    """Check cache, image and runtime readiness before launching a model."""
+    result = preflight(BenchPaths.resolve(), benchmarks or ["ez-sanity"], task_ids, verify_runtime=offline)
+    _print_json(result)
+    if not result["ready"]:
+        raise typer.Exit(code=1)
+
+
 @bundle_app.command("export")
 def cli_bundle_export(
     output: Path,
     benchmarks: Annotated[list[str], typer.Option("--benchmark", "-b")],
     docker_images: Annotated[list[str] | None, typer.Option("--image")] = None,
+    prepare_images: Annotated[bool, typer.Option("--prepare-images")] = False,
+    task_ids: Annotated[list[str] | None, typer.Option("--task-id")] = None,
 ) -> None:
     paths = BenchPaths.resolve()
-    res = export_offline_bundle(output, paths, benchmarks=benchmarks, include_docker_images=docker_images)
+    res = export_offline_bundle(
+        output,
+        paths,
+        benchmarks=benchmarks,
+        include_docker_images=docker_images,
+        prepare_images=prepare_images,
+        task_ids=task_ids,
+    )
     typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 @bundle_app.command("import")
-def cli_bundle_import(bundle_path: Path) -> None:
+def cli_bundle_import(
+    bundle_path: Path, sha256: Annotated[str | None, typer.Option("--sha256")] = None
+) -> None:
     paths = BenchPaths.resolve()
-    res = import_offline_bundle(bundle_path, paths)
+    res = import_offline_bundle(bundle_path, paths, sha256)
     typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
 
 
@@ -217,7 +243,13 @@ def cli_run(
     proxy: Annotated[bool, typer.Option("--proxy/--no-proxy")] = True,
     strict_metering: Annotated[bool, typer.Option("--strict-metering")] = False,
     concurrency: Annotated[int, typer.Option("--concurrency")] = 2,
-    timeout_sec: Annotated[int, typer.Option("--timeout-sec")] = 600,
+    timeout_sec: Annotated[int | None, typer.Option("--timeout-sec", min=1)] = None,
+    timeout_policy: Annotated[TimeoutPolicy | None, typer.Option("--timeout-policy")] = None,
+    timeout_multiplier: Annotated[float, typer.Option("--timeout-multiplier")] = 1.0,
+    max_tasks: Annotated[int | None, typer.Option("--max-tasks", min=1)] = None,
+    task_ids: Annotated[list[str] | None, typer.Option("--task-id")] = None,
+    offline: Annotated[bool, typer.Option("--offline")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
     name: Annotated[str, typer.Option("--name")] = "",
 ) -> None:
     paths = BenchPaths.resolve()
@@ -240,6 +272,8 @@ def cli_run(
             levels[tid] = level
         req = RunCreateRequest(
             name=name,
+            max_tasks_per_benchmark=max_tasks,
+            task_ids=task_ids or [],
             model_overrides=overrides,
             thinking_overrides=levels,
             target_ids=targets,
@@ -252,11 +286,27 @@ def cli_run(
             execution_mode=ExecutionMode(mode),
             guardrails=GuardrailConfig(
                 default_concurrency=concurrency,
-                task_timeout_sec=timeout_sec,
+                timeout_policy=timeout_policy
+                or (
+                    TimeoutPolicy.HARD_CAP
+                    if timeout_sec
+                    else TimeoutPolicy.MULTIPLIER
+                    if timeout_multiplier != 1
+                    else TimeoutPolicy.TASK_DEFAULT
+                ),
+                timeout_multiplier=timeout_multiplier,
+                task_timeout_sec=timeout_sec or 600,
+                block_container_internet=offline,
                 use_metering_proxy=proxy,
                 strict_metering=strict_metering,
             ),
         )
+        if dry_run:
+            _, preview = scheduler.plan_run(req, discovered["targets"])
+            _print_json(preview)
+            if not preview["ready"]:
+                raise typer.Exit(code=1)
+            return
         run = scheduler.create_run(req, discovered["targets"])
         typer.echo(f"Created {run.id}: {run.total_trials} trials")
         final = await scheduler.execute_run(run.id)

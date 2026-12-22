@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ez_bench.artifacts.workspace import workspace_diff
 from ez_bench.failure_classifier import classify_trial_failure
 from ez_bench.models import FailureCategory, TrialMetrics, TrialRecord, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
@@ -118,11 +119,16 @@ def finalize_trial(
     tel = parse_log(agent / "ez-bench-stream.jsonl", trial.harness)
     trial.metrics_version = 2
     trial.metrics = m = merge_metrics(tel, result, duration, proxy)
-    trial.task_checksum = result.get("task_checksum") or trial.task_checksum
+    trial.task_checksum = trial.task_checksum or result.get("task_checksum")
     trial.harness_version = (result.get("agent_info") or {}).get("version") or None
     trial.last_output = redact_text(tel.last_output, secrets)
     trial.last_tool = redact_text(tel.last_tool, secrets)
-    trial.diff_excerpt = redact_text(read_tail(agent / "ez-bench.diff", 64000), secrets)
+    diff, trial.diff_status = workspace_diff(agent)
+    if trial.diff_status == "unavailable":
+        diff = read_tail(agent / "ez-bench.diff", 64000)
+        if diff:
+            trial.diff_status = "git"
+    trial.diff_excerpt = redact_text(diff, secrets)
     exc = result.get("exception_info") or {}
     kind = exc.get("exception_type", "")
     timed_out = kind == "AgentTimeoutError" or error.startswith("TimeoutError:")
@@ -159,8 +165,8 @@ def finalize_trial(
         trial.warnings.append(redact_text(error[:400], secrets))
     if tel.incomplete_lines:
         trial.warnings.append(f"미완성 JSON 이벤트 {tel.incomplete_lines}건")
-    if not trial.diff_excerpt:
-        trial.warnings.append("변경 없음 또는 Diff 미수집")
+    if trial.diff_status in ("unavailable", "partial"):
+        trial.warnings.append("Diff 일부 또는 전체 미수집")
     trial.telemetry_status = (
         "missing"
         if not tel.events and not m.http_requests

@@ -17,7 +17,8 @@ from pydantic import BaseModel
 
 from ez_bench import __version__
 from ez_bench.analysis.replay import reanalyze
-from ez_bench.catalog import list_benchmarks, list_presets
+from ez_bench.artifacts.bundle import preflight
+from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.ez_code_loader import (
     discover_all_targets,
@@ -38,10 +39,18 @@ class BundleExportRequest(BaseModel):
     output_path: str
     benchmarks: list[str]
     docker_images: list[str] = []
+    prepare_images: bool = False
+    task_ids: list[str] = []
+
+
+class PreflightRequest(BaseModel):
+    benchmarks: list[str]
+    task_ids: list[str] = []
 
 
 class BundleImportRequest(BaseModel):
     bundle_path: str
+    sha256: str | None = None
 
 
 def _resolve_web_dist_dir() -> Path | None:
@@ -174,6 +183,23 @@ def create_app(
     async def get_presets() -> dict[str, Any]:
         return {"presets": [p.model_dump(mode="json") for p in list_presets()]}
 
+    @app.get("/api/benchmarks/{benchmark_id}/tasks")
+    async def cached_tasks(benchmark_id: str):
+        if not get_benchmark(benchmark_id):
+            raise HTTPException(status_code=404, detail="Unknown benchmark")
+        return {
+            "tasks": [
+                p.name for p in await asyncio.to_thread(discover_cached_tasks, resolved_paths, benchmark_id)
+            ]
+        }
+
+    @app.post("/api/benchmarks/preflight")
+    async def offline_preflight(req: PreflightRequest):
+        try:
+            return await asyncio.to_thread(preflight, resolved_paths, req.benchmarks, req.task_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
     @app.post("/api/benchmarks/{benchmark_id}/prefetch")
     async def post_prefetch(benchmark_id: str, pull_images: bool = Query(default=False)) -> dict[str, Any]:
         try:
@@ -189,6 +215,15 @@ def create_app(
     async def list_runs_route(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
         runs = store.list_runs(limit=limit)
         return {"runs": [r.model_dump(mode="json") for r in runs]}
+
+    @app.post("/api/runs/preview")
+    async def preview_run(req: RunCreateRequest):
+        info = await catalog()
+        try:
+            _, preview = await asyncio.to_thread(scheduler.plan_run, req, info["targets"])
+            return redact_obj(preview)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.post("/api/runs")
     async def create_and_start_run(
@@ -342,6 +377,8 @@ def create_app(
                 resolved_paths,
                 benchmarks=req.benchmarks,
                 include_docker_images=req.docker_images or None,
+                prepare_images=req.prepare_images,
+                task_ids=req.task_ids,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
@@ -350,7 +387,7 @@ def create_app(
     async def import_bundle_route(req: BundleImportRequest) -> dict[str, Any]:
         try:
             in_path = Path(req.bundle_path).expanduser().resolve()
-            return await asyncio.to_thread(import_offline_bundle, in_path, resolved_paths)
+            return await asyncio.to_thread(import_offline_bundle, in_path, resolved_paths, req.sha256)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 

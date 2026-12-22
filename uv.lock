@@ -726,6 +726,7 @@ dependencies = [
     { name = "json5" },
     { name = "pydantic" },
     { name = "pyyaml" },
+    { name = "toml" },
     { name = "typer" },
     { name = "uvicorn" },
 ]
@@ -745,6 +746,7 @@ requires-dist = [
     { name = "json5", specifier = ">=0.9.25" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
+    { name = "toml", specifier = ">=0.10.2" },
     { name = "typer", specifier = ">=0.15.0" },
     { name = "uvicorn", specifier = ">=0.34.0" },
 ]
