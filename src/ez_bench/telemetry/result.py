@@ -126,6 +126,8 @@ def finalize_trial(
     timed_out = kind == "AgentTimeoutError" or error.startswith("TimeoutError:")
     if tel.error_messages:
         error = tel.error_messages[-1]
+    elif kind == "NonZeroAgentExitCodeError" and tel.diagnostic:
+        error = tel.diagnostic
     elif kind:
         error = f"{kind}: {exc.get('exception_message', '')[:400]}"
     trial.termination_reason = (

@@ -243,7 +243,7 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
 
         # Capture full stdout/stderr into structured log file inside /logs/agent
         run_cmd = (
-            f"set -o pipefail; ({inv.shell_command}) 2>&1 | tee {shlex.quote(CONTAINER_STREAM_LOG)}"
+            f"({inv.shell_command}) > {shlex.quote(CONTAINER_STREAM_LOG)} 2>&1"
         )
         try:
             await self.exec_as_agent(

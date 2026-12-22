@@ -47,6 +47,7 @@ class ParsedHarnessTelemetry:
     reasoning_tokens: int = 0
     cache_write_tokens: int = 0
     incomplete_lines: int = 0
+    diagnostic: str = ""
     last_output: str = ""
     last_tool: str = ""
 
@@ -138,8 +139,8 @@ def parse_harness_lines(
                 tel.incomplete_lines += 1
                 emit("incomplete", detail="Incomplete JSON event")
             elif any(k in line.lower() for k in ("error", "exception", "failed", "unauthorized")):
-                tel.error_messages.append(line[:400].strip())
-                emit("error", detail=line[:400].strip())
+                tel.diagnostic = line[:400].strip()
+                emit("diagnostic", detail=tel.diagnostic)
             continue
         kind = str(ev.get("type") or ev.get("event") or "").lower().replace("-", "_")
         part = _obj(ev.get("part"))
