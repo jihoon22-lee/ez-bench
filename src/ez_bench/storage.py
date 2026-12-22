@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +54,19 @@ CREATE TABLE IF NOT EXISTS trials (
 CREATE INDEX IF NOT EXISTS idx_trials_run_status ON trials(run_id, status);
 CREATE INDEX IF NOT EXISTS idx_trials_run_target ON trials(run_id, target_id, benchmark_id);
 
+CREATE TABLE IF NOT EXISTS trial_attempts (
+    trial_id TEXT NOT NULL REFERENCES trials(id) ON DELETE CASCADE,
+    attempt INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY(trial_id, attempt)
+);
+
+CREATE TABLE IF NOT EXISTS reanalyses (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    original_id TEXT NOT NULL,
+    metrics_version INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS run_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -83,6 +99,8 @@ class BenchStore:
             self._conn.close()
 
     def create_run(self, run: RunRecord) -> RunRecord:
+        run.name = redact_text(run.name)
+        run.notes = redact_text(run.notes)
         run.updated_at = utc_now_iso()
         with self._lock:
             self._conn.execute(
@@ -95,15 +113,21 @@ class BenchStore:
                     run.name,
                     run.status.value,
                     run.preset,
-                    run.model_dump_json(),
+                    json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False),
                     run.created_at,
                     run.updated_at,
                 ),
             )
+            if run.reanalysis_of:
+                self._conn.execute(
+                    "INSERT INTO reanalyses VALUES (?,?,?)", (run.id, run.reanalysis_of, run.metrics_version)
+                )
             self._conn.commit()
         return run
 
     def save_run(self, run: RunRecord) -> RunRecord:
+        run.name = redact_text(run.name)
+        run.notes = redact_text(run.notes)
         run.updated_at = utc_now_iso()
         with self._lock:
             self._conn.execute(
@@ -116,7 +140,7 @@ class BenchStore:
                     run.name,
                     run.status.value,
                     run.preset,
-                    run.model_dump_json(),
+                    json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False),
                     run.updated_at,
                     run.id,
                 ),
@@ -147,9 +171,11 @@ class BenchStore:
 
     def upsert_trial(self, trial: TrialRecord) -> TrialRecord:
         trial.updated_at = utc_now_iso()
+        trial.last_output = redact_text(trial.last_output)
         trial.failure_reason = redact_text(trial.failure_reason)
         trial.verifier_output = redact_text(trial.verifier_output)
         trial.diff_excerpt = redact_text(trial.diff_excerpt)
+        payload = json.dumps(redact_obj(trial.model_dump(mode="json")), ensure_ascii=False)
         with self._lock:
             self._conn.execute(
                 """
@@ -173,12 +199,36 @@ class BenchStore:
                     trial.repeat_index,
                     trial.status.value,
                     trial.failure_category.value,
-                    trial.model_dump_json(),
+                    payload,
                     trial.updated_at,
                 ),
             )
+            if trial.attempt and trial.status != TrialStatus.PENDING:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO trial_attempts VALUES (?, ?, ?)",
+                    (trial.id, trial.attempt, payload),
+                )
             self._conn.commit()
         return trial
+
+    def attempts(self, trial_id: str) -> list[TrialRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM trial_attempts WHERE trial_id=? ORDER BY attempt", (trial_id,)
+            ).fetchall()
+        return [TrialRecord.model_validate_json(row[0]) for row in rows]
+
+    @contextmanager
+    def run_lock(self, run_id: str):
+        """Release automatically on process death. Never recover an active owner."""
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", run_id):
+            raise ValueError("Invalid run identifier")
+        with (self.paths.db_path.parent / f"{run_id}.lock").open("a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("Run is owned by another active executor") from exc
+            yield
 
     def bulk_create_trials(self, trials: list[TrialRecord]) -> None:
         now = utc_now_iso()
@@ -195,7 +245,7 @@ class BenchStore:
                     t.repeat_index,
                     t.status.value,
                     t.failure_category.value,
-                    t.model_dump_json(),
+                    json.dumps(redact_obj(t.model_dump(mode="json")), ensure_ascii=False),
                     t.updated_at,
                 )
             )
@@ -257,6 +307,13 @@ class BenchStore:
                     TrialStatus.CANCELLED,
                 }
             if should_reset:
+                if t.attempt:
+                    self.upsert_trial(t)
+                t.trace_path = None
+                t.diff_excerpt = t.verifier_output = t.last_output = t.last_tool = ""
+                t.warnings.clear()
+                t.metrics = type(t.metrics)()
+                t.termination_reason = t.verifier_status = t.telemetry_status = "unknown"
                 t.status = TrialStatus.PENDING
                 t.failure_category = FailureCategory.NONE
                 t.failure_reason = ""
@@ -271,19 +328,22 @@ class BenchStore:
         run = self.get_run(run_id)
         if run is None:
             return None
-        trials = self.list_trials(run_id)
-        run.total_trials = len(trials)
-        run.passed_trials = sum(1 for t in trials if t.status == TrialStatus.PASSED)
-        run.failed_trials = sum(1 for t in trials if t.status == TrialStatus.FAILED)
-        run.infra_error_trials = sum(1 for t in trials if t.status == TrialStatus.INFRA_ERROR)
-        run.completed_trials = sum(
-            1
-            for t in trials
-            if t.status in {TrialStatus.PASSED, TrialStatus.FAILED, TrialStatus.INFRA_ERROR, TrialStatus.SKIPPED}
-        )
+        with self._lock:
+            counts = dict(
+                self._conn.execute(
+                    "SELECT status,COUNT(*) FROM trials WHERE run_id=? GROUP BY status", (run_id,)
+                ).fetchall()
+            )
+        run.total_trials = sum(counts.values())
+        run.passed_trials = counts.get("passed", 0)
+        run.failed_trials = counts.get("failed", 0)
+        run.infra_error_trials = counts.get("infra_error", 0)
+        run.completed_trials = sum(counts.get(s, 0) for s in ("passed", "failed", "infra_error", "skipped"))
         return self.save_run(run)
 
-    def append_event(self, run_id: str, kind: str, message: str, payload: dict[str, Any] | None = None) -> int:
+    def append_event(
+        self, run_id: str, kind: str, message: str, payload: dict[str, Any] | None = None
+    ) -> int:
         now = utc_now_iso()
         clean_msg = redact_text(message)
         clean_payload = redact_obj(payload or {})
@@ -324,10 +384,12 @@ class BenchStore:
             )
         return out
 
-    def trace_file_path(self, run_id: str, trial_id: str) -> Path:
+    def trace_file_path(self, run_id: str, trial_id: str, attempt: int | None = None) -> Path:
+        if not all(re.fullmatch(r"[a-zA-Z0-9_-]+", key) for key in (run_id, trial_id)):
+            raise ValueError("Invalid trace identifier")
         folder = self.paths.traces_dir / run_id
-        folder.mkdir(parents=True, exist_ok=True)
-        return folder / f"{trial_id}.jsonl"
+        suffix = f".a{attempt}" if attempt else ""
+        return folder / f"{trial_id}{suffix}.jsonl"
 
     def write_trace_events(
         self,
@@ -336,28 +398,39 @@ class BenchStore:
         events: list[dict[str, Any]],
         *,
         extra_secrets: tuple[str, ...] = (),
+        attempt: int | None = None,
     ) -> str:
-        path = self.trace_file_path(run_id, trial_id)
+        path = self.trace_file_path(run_id, trial_id, attempt)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with path.open("w", encoding="utf-8") as fh:
             for ev in events:
                 clean = redact_obj(ev, extra_secrets)
                 fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
         return str(path)
 
-    def read_trace_events(self, run_id: str, trial_id: str, limit: int = 500) -> list[dict[str, Any]]:
-        path = self.trace_file_path(run_id, trial_id)
+    def read_trace_events(
+        self, run_id: str, trial_id: str, limit: int = 500, *, offset: int = 0, attempt: int | None = None
+    ) -> list[dict[str, Any]]:
+        trial = self.get_trial(trial_id)
+        if not trial or trial.run_id != run_id:
+            return []
+        path = self.trace_file_path(run_id, trial_id, attempt or trial.attempt)
+        if not path.is_file() and (not attempt or attempt == trial.attempt and trial.metrics_version == 1):
+            path = self.trace_file_path(run_id, trial_id)
         if not path.is_file():
             return []
         items: list[dict[str, Any]] = []
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for idx, line in enumerate(fh):
-                if idx >= limit:
+                if idx < offset:
+                    continue
+                if idx >= offset + limit:
                     break
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    items.append(json.loads(line))
+                    items.append(redact_obj(json.loads(line)))
                 except json.JSONDecodeError:
                     items.append({"type": "raw", "text": redact_text(line)})
         return items
@@ -365,14 +438,32 @@ class BenchStore:
     def mark_interrupted_runs_paused(self) -> int:
         """On server restart, convert stranded RUNNING runs/trials cleanly to PAUSED/PENDING."""
         count = 0
-        for run in self.list_runs(limit=200):
-            if run.status == RunStatus.RUNNING:
-                for t in self.list_trials(run.id, status=TrialStatus.RUNNING):
-                    t.status = TrialStatus.PENDING
-                    self.upsert_trial(t)
-                run.status = RunStatus.PAUSED
-                self.recompute_run_counts(run.id)
-                self.save_run(run)
-                self.append_event(run.id, "run_paused", "Server restarted; stranded running trials reset to pending.")
-                count += 1
+        for run in self.list_runs(limit=-1):
+            if run.status not in (RunStatus.RUNNING, RunStatus.PAUSED):
+                continue
+            try:
+                with self.run_lock(run.id):
+                    if self._recover_run(run.id):
+                        count += 1
+            except ValueError:
+                continue
         return count
+
+    def _recover_run(self, run_id: str) -> bool:
+        run = self.get_run(run_id)
+        if not run or run.status not in (RunStatus.RUNNING, RunStatus.PAUSED):
+            return False
+        running = self.list_trials(run.id, status=TrialStatus.RUNNING)
+        if run.status == RunStatus.PAUSED and not running:
+            return False
+        for trial in running:
+            trial.status = TrialStatus.CANCELLED
+            trial.termination_reason = "interrupted"
+            self.upsert_trial(trial)
+            trial.status = TrialStatus.PENDING
+            self.upsert_trial(trial)
+        run.status = RunStatus.PAUSED
+        self.save_run(run)
+        self.recompute_run_counts(run.id)
+        self.append_event(run.id, "run_paused", "Server restarted; stranded running trials reset to pending.")
+        return True

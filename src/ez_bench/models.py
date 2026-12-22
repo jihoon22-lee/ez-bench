@@ -59,6 +59,7 @@ class FailureCategory(StrEnum):
     INFRA_AUTH = "infra_auth"
     INFRA_PROXY = "infra_proxy"
     INFRA_CONTAINER = "infra_container"
+    INFRA_VERIFIER = "infra_verifier"
     INFRA_UNKNOWN = "infra_unknown"
     MODEL_TEST_FAIL = "model_test_fail"
     MODEL_EDIT_ERROR = "model_edit_error"
@@ -175,6 +176,17 @@ class TrialMetrics(BaseModel):
     passed: bool = False
     reward: float = 0.0
     duration_sec: float = 0.0
+    agent_duration_sec: float | None = None
+    setup_duration_sec: float | None = None
+    verifier_duration_sec: float | None = None
+    completed_turns: int = 0
+    usage_samples: int = 0
+    reasoning_tokens: int = 0
+    cache_write_tokens: int = 0
+    usage_source: str = "unknown"
+    http_auth_error_count: int = 0
+    ttft_samples: int = 0
+    measured_requests: int = 0
     ttft_ms: float | None = None
     tokens_per_sec: float | None = None
     input_tokens: int = 0
@@ -211,6 +223,16 @@ class TrialRecord(BaseModel):
     failure_category: FailureCategory = FailureCategory.NONE
     failure_reason: str = ""
     attempt: int = 0
+    metrics_version: int = 1
+    termination_reason: str = "unknown"
+    verifier_status: str = "unknown"
+    telemetry_status: str = "legacy"
+    effective_timeout_sec: float | None = None
+    task_checksum: str | None = None
+    harness_version: str | None = None
+    last_output: str = ""
+    last_tool: str = ""
+    warnings: list[str] = Field(default_factory=list)
     metrics: TrialMetrics = Field(default_factory=TrialMetrics)
     trace_path: str | None = None
     diff_excerpt: str = ""
@@ -238,6 +260,8 @@ class RunRecord(BaseModel):
     guardrails: GuardrailConfig = Field(default_factory=GuardrailConfig)
     notes: str = ""
     total_trials: int = 0
+    metrics_version: int = 1
+    reanalysis_of: str | None = None
     completed_trials: int = 0
     passed_trials: int = 0
     failed_trials: int = 0

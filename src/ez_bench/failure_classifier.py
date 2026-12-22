@@ -7,16 +7,16 @@ import re
 from ez_bench.models import FailureCategory, TrialMetrics
 
 AUTH_PATTERNS = re.compile(
-    r"(401\b|403\b|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication failed|"
+    r"(\b(?:http|status|code)\s*[:=]?\s*(?:401|403)\b|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication failed|"
     r"oauth|sso|token expired|certificate verify failed|self-signed certificate)",
     re.IGNORECASE,
 )
 RATE_LIMIT_PATTERNS = re.compile(
-    r"(429\b|rate[_\s-]?limit|too many requests|quota exceeded|tokens per min|requests per min)",
+    r"(\b(?:http|status|code)\s*[:=]?\s*429\b|rate[_\s-]?limit|too many requests|quota exceeded|tokens per min|requests per min)",
     re.IGNORECASE,
 )
 UPSTREAM_PATTERNS = re.compile(
-    r"(500\b|502\b|503\b|504\b|bad gateway|service unavailable|gateway timeout|overloaded_error|internal server error)",
+    r"(\b(?:http|status|code)\s*[:=]?\s*5\d\d\b|bad gateway|service unavailable|gateway timeout|overloaded_error|internal server error)",
     re.IGNORECASE,
 )
 PROXY_PATTERNS = re.compile(
@@ -44,22 +44,26 @@ def classify_trial_failure(
     timed_out: bool = False,
     max_turns: int = 60,
     verifier_ran: bool = False,
+    verifier_invalid: bool = False,
+    terminal_status: int | None = None,
 ) -> tuple[FailureCategory, str]:
     """Return (FailureCategory, concise explanation) with deterministic infra-first priority."""
+    if verifier_invalid:
+        return FailureCategory.INFRA_VERIFIER, _summarize(verifier_output, "Invalid verifier result")
     if passed:
         return FailureCategory.NONE, ""
 
     # 1. Infrastructure errors take precedence so retry --infra-only recovers them cleanly
-    if AUTH_PATTERNS.search(error_text):
+    if terminal_status in (401, 403) or AUTH_PATTERNS.search(error_text):
         return FailureCategory.INFRA_AUTH, _summarize(error_text, "Authentication/TLS/CA error")
 
-    if metrics.http_429_count > 0 or RATE_LIMIT_PATTERNS.search(error_text):
+    if terminal_status == 429 or RATE_LIMIT_PATTERNS.search(error_text):
         return (
             FailureCategory.INFRA_RATE_LIMIT,
             _summarize(error_text, f"Rate limited (429 count={metrics.http_429_count})"),
         )
 
-    if metrics.http_5xx_count > 0 and not verifier_ran:
+    if terminal_status is not None and terminal_status >= 500:
         return (
             FailureCategory.INFRA_UPSTREAM,
             _summarize(error_text, f"Upstream 5xx error (count={metrics.http_5xx_count})"),
@@ -80,7 +84,7 @@ def classify_trial_failure(
             _summarize(error_text, f"Agent timed out after {metrics.duration_sec:.1f}s"),
         )
 
-    if metrics.turns >= max_turns and max_turns > 0:
+    if metrics.turns >= max_turns and max_turns > 0 and not verifier_ran:
         return (
             FailureCategory.MODEL_LOOP,
             f"Reached max turn limit ({metrics.turns}/{max_turns}) without solving task",

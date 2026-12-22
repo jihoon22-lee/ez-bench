@@ -47,3 +47,11 @@ Docker 컨테이너에는 `host.docker.internal:host-gateway` 컴포즈 오버�
 - **Paired Bootstrap 95% Delta CI**: 두 타깃이 공통으로 평가한 태스크의 승패 차이(`A - B`)를 고정 시드(`seed=42`) 2,000회 리샘플링해 95% 신뢰구간을 계산합니다.
 - **Exact McNemar p-value**: 불일치 쌍(`A만 통과`, `B만 통과`)에 대해 정확한 양측 이항 검정을 수행해 `p < 0.05` 유의성을 판정합니다.
 - **효율성 요약**: `p50`/`p95` 소요 시간·TTFT, 해결당 토큰(`tokens_per_solved = total_evaluated_tokens / passed_trials`)을 함께 산출합니다.
+
+## 5. 계측 규격 v2와 이전 실행
+
+`metrics_version=2`의 `turns`는 시작한 단계, `completed_turns`는 완료한 단계, `usage_samples`는 사용량이 확인된 응답 수다. OpenCode의 step 이벤트와 Pi·OMP의 turn 이벤트를 기준으로 센다. 동일한 응답의 usage를 중복 합산하지 않는다. 입력은 비캐시 부분, 캐시 읽기·쓰기는 별도이며 출력은 추론을 포함한다. 전체 토큰은 비캐시 입력 + 캐시 읽기 + 캐시 쓰기 + 출력이다. 하네스별 과금 단가는 포함하지 않는다.
+
+Harbor가 채점한 결과와 에이전트 종료 사유는 서로 독립적이다. 예를 들어 타임아웃이라도 그 전에 작성한 답안이 채점을 통과하면 통과로 기록한다. 채점기 자체가 준비되지 않았으면 `infra_verifier`로 분리한다. 임시 Harbor 실행 공간에서 동기화한 뒤 마스킹한 결과, 채점 요약, Diff와 정규화한 트레이스만 시도별로 저장한다.
+
+종료한 이전 버전의 실행은 `ez-bench reanalyze RUN_ID` 또는 `POST /api/runs/{id}/reanalyze`로 다시 집계한다. 새 모델 호출이 없는 읽기 전용 분석본이며 원본은 유지된다. `GET /api/runs/{id}/trials/{trial_id}/trace`의 `attempt`, `offset`, `limit`으로 개별 시도의 전체 타임라인을 읽는다.

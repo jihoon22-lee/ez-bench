@@ -136,9 +136,11 @@ def resolve_ez_code_instance_root(explicit: str | Path | None = None) -> Path | 
     """Locate ez-code instance root read-only without mutating anything."""
     candidates: list[Path] = []
     if explicit:
-        candidates.append(Path(explicit).expanduser())
+        root = Path(explicit).expanduser()
+        return root if (root / "providers.json").is_file() else None
     if env_root := os.environ.get("EZ_CODE_INSTANCE_ROOT"):
-        candidates.append(Path(env_root).expanduser())
+        root = Path(env_root).expanduser()
+        return root if (root / "providers.json").is_file() else None
     for base in dict.fromkeys((Path.home(), _real_os_home())):
         candidates.extend(
             [

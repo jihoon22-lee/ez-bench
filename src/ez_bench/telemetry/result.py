@@ -1,0 +1,235 @@
+"""Interpret Harbor evidence identically for fresh trials and offline reanalysis."""
+
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from ez_bench.failure_classifier import classify_trial_failure
+from ez_bench.models import FailureCategory, TrialMetrics, TrialRecord, TrialStatus
+from ez_bench.redaction import redact_obj, redact_text
+from ez_bench.telemetry.parser import ParsedHarnessTelemetry, parse_log
+
+VERIFIER_SETUP = re.compile(
+    r"dpkg was interrupted|(?:uvx|uv|pytest|python3): command not found|failed to download|"
+    r"could not resolve host|unable to locate package|no module named ['\"]?pytest|"
+    r"error setting certificate file|failed to fetch .*registry",
+    re.I,
+)
+
+
+def read_tail(path: Path, size: int = 16000) -> str:
+    if not path.is_file() or path.is_symlink():
+        return ""
+    with path.open("rb") as f:
+        f.seek(max(0, path.stat().st_size - size))
+        return f.read(size).decode("utf-8", "replace")
+
+
+def elapsed(timing: dict | None) -> float | None:
+    if not timing or not timing.get("finished_at") or not timing.get("started_at"):
+        return None
+    return round(
+        (
+            datetime.fromisoformat(timing["finished_at"]) - datetime.fromisoformat(timing["started_at"])
+        ).total_seconds(),
+        3,
+    )
+
+
+def merge_metrics(
+    tel: ParsedHarnessTelemetry, result: dict, duration: float, proxy: dict | None
+) -> TrialMetrics:
+    p = proxy or {}
+    requests = p.get("http_requests", 0)
+    # Prefer the complete network sequence. Do not mix fields from different populations.
+    use_proxy = bool(
+        p.get("usage_samples")
+        and p["usage_samples"] >= tel.usage_samples
+        and p["usage_samples"] == p.get("successful_requests")
+    )
+    inp, out, cached, written, reasoning = (
+        p[k] if use_proxy else getattr(tel, k)
+        for k in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
+    )
+    setup = [elapsed(result.get(k)) for k in ("environment_setup", "agent_setup")]
+    return TrialMetrics(
+        duration_sec=duration,
+        agent_duration_sec=elapsed(result.get("agent_execution")),
+        setup_duration_sec=sum(x for x in setup if x is not None)
+        if any(x is not None for x in setup)
+        else None,
+        verifier_duration_sec=elapsed(result.get("verifier")),
+        turns=tel.turns,
+        completed_turns=tel.completed_turns,
+        tool_calls=tel.tool_calls,
+        tool_errors=tel.tool_errors,
+        edit_calls=tel.edit_calls,
+        edit_errors=tel.edit_errors,
+        cost_usd=tel.cost_usd,
+        usage_samples=p["usage_samples"] if use_proxy else tel.usage_samples,
+        usage_source="proxy" if use_proxy else ("harness_json" if tel.usage_samples else "unknown"),
+        input_tokens=inp,
+        output_tokens=out,
+        cached_tokens=cached,
+        cache_write_tokens=written,
+        reasoning_tokens=reasoning,
+        total_tokens=inp + cached + written + out,
+        http_requests=requests,
+        metering_source=("hybrid" if tel.turns else "proxy") if requests else "harness_json",
+        **{
+            key: p[key]
+            for key in (
+                "tokens_per_sec",
+                "ttft_ms",
+                "ttft_samples",
+                "measured_requests",
+                "prompt_bytes_total",
+                "system_prompt_bytes",
+                "http_auth_error_count",
+                "http_429_count",
+                "http_5xx_count",
+                "http_retries",
+            )
+            if key in p
+        },
+    )
+
+
+def finalize_trial(
+    trial: TrialRecord,
+    directory: Path,
+    result: dict,
+    *,
+    duration: float,
+    max_turns: int,
+    proxy: dict | None = None,
+    error: str = "",
+    secrets: tuple[str, ...] = (),
+    cancelled: bool = False,
+) -> list[dict[str, Any]]:
+    agent = directory / "agent"
+    verifier = directory / "verifier"
+    if agent.is_symlink() or verifier.is_symlink():
+        raise ValueError("Invalid Harbor evidence directory")
+    tel = parse_log(agent / "ez-bench-stream.jsonl", trial.harness)
+    trial.metrics_version = 2
+    trial.metrics = m = merge_metrics(tel, result, duration, proxy)
+    trial.task_checksum = result.get("task_checksum") or trial.task_checksum
+    trial.harness_version = (result.get("agent_info") or {}).get("version") or None
+    trial.last_output = redact_text(tel.last_output, secrets)
+    trial.last_tool = redact_text(tel.last_tool, secrets)
+    trial.diff_excerpt = redact_text(read_tail(agent / "ez-bench.diff", 64000), secrets)
+    exc = result.get("exception_info") or {}
+    kind = exc.get("exception_type", "")
+    timed_out = kind == "AgentTimeoutError" or error.startswith("TimeoutError:")
+    if tel.error_messages:
+        error = tel.error_messages[-1]
+    elif kind == "NonZeroAgentExitCodeError" and tel.diagnostic:
+        error = tel.diagnostic
+    elif kind:
+        error = f"{kind}: {exc.get('exception_message', '')[:400]}"
+    trial.termination_reason = (
+        "cancelled"
+        if cancelled
+        else "agent_timeout"
+        if timed_out
+        else "nonzero_exit"
+        if kind == "NonZeroAgentExitCodeError"
+        else kind or ("runtime_error" if error else "completed")
+    )
+    rewards = (result.get("verifier_result") or {}).get("rewards") or {}
+    m.reward = float(rewards.get("reward") or 0)
+    output = read_tail(verifier / "test-stdout.txt") + read_tail(verifier / "test-stderr.txt", 4000)
+    ran = bool(result.get("verifier") or rewards)
+    invalid = ran and (
+        not result.get("reward_valid", True)
+        or "reward" not in rewards
+        or (m.reward < 1 and not (verifier / "ctrf.json").is_file() and bool(VERIFIER_SETUP.search(output)))
+    )
+    trial.verifier_status = "invalid" if invalid else "valid" if ran else "not_run"
+    m.passed = m.reward >= 1 and not invalid
+    trial.verifier_output = redact_text(output.strip() or (json.dumps(rewards) if rewards else ""), secrets)
+    if not m.http_requests:
+        trial.warnings.append("프록시 요청 미관측 · 네트워크 지표 없음")
+    if error:
+        trial.warnings.append(redact_text(error[:400], secrets))
+    if tel.incomplete_lines:
+        trial.warnings.append(f"미완성 JSON 이벤트 {tel.incomplete_lines}건")
+    if not trial.diff_excerpt:
+        trial.warnings.append("변경 없음 또는 Diff 미수집")
+    trial.telemetry_status = (
+        "missing"
+        if not tel.events and not m.http_requests
+        else (
+            "partial"
+            if error
+            or cancelled
+            or tel.incomplete_lines
+            or not m.usage_samples
+            or not m.http_requests
+            or m.completed_turns < m.turns
+            else "complete"
+        )
+    )
+    cat, reason = classify_trial_failure(
+        passed=m.passed,
+        metrics=m,
+        error_text=error,
+        verifier_output=trial.verifier_output,
+        timed_out=timed_out,
+        max_turns=max_turns,
+        verifier_ran=ran,
+        verifier_invalid=invalid,
+        terminal_status=(proxy or {}).get("terminal_status"),
+    )
+    if not m.passed and not cat.is_infra and kind == "NonZeroAgentExitCodeError":
+        cat, reason = FailureCategory.MODEL_RUNTIME_ERROR, error
+    trial.status = (
+        TrialStatus.PASSED if m.passed else (TrialStatus.INFRA_ERROR if cat.is_infra else TrialStatus.FAILED)
+    )
+    trial.failure_category = cat
+    trial.failure_reason = redact_text(reason[:500], secrets)
+    if cancelled:
+        trial.status = TrialStatus.CANCELLED
+        trial.failure_category = FailureCategory.NONE
+        trial.failure_reason = "Cancelled"
+    events = tel.events
+    for row in (proxy or {}).get("request_logs", []):
+        events.append({"type": "http", **row})
+    events.append(
+        {
+            "type": "termination",
+            "reason": trial.termination_reason,
+            "verifier": trial.verifier_status,
+            "detail": trial.failure_reason,
+        }
+    )
+    return redact_obj(events, secrets)
+
+
+def publish_evidence(destination: Path, trial: TrialRecord, result: dict, secrets: tuple[str, ...]) -> None:
+    """Publish only the safe projection, never the raw config, credentials or complete stdout."""
+    destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+    clean = {
+        k: result[k]
+        for k in (
+            "agent_execution",
+            "agent_setup",
+            "environment_setup",
+            "verifier",
+            "task_checksum",
+            "agent_info",
+            "reward_valid",
+            "verifier_result",
+        )
+        if k in result
+    }
+    clean["termination_reason"] = trial.termination_reason
+    clean["metrics"] = trial.metrics.model_dump()
+    (destination / "result.json").write_text(
+        json.dumps(redact_obj(clean, secrets), ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (destination / "verifier.txt").write_text(trial.verifier_output, encoding="utf-8")
+    (destination / "ez-bench.diff").write_text(trial.diff_excerpt, encoding="utf-8")

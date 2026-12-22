@@ -10,6 +10,7 @@ from typing import Annotated
 import typer
 import uvicorn
 
+from ez_bench.analysis.replay import reanalyze
 from ez_bench.catalog import list_benchmarks, list_presets
 from ez_bench.config import BenchPaths
 from ez_bench.ez_code_loader import discover_all_targets, load_yaml_targets, save_yaml_targets
@@ -200,6 +201,19 @@ def cli_retry(
             asyncio.run(scheduler.execute_run(run_id))
     finally:
         scheduler.shutdown()
+        store.close()
+
+
+@app.command("reanalyze")
+def cli_reanalyze(run_id: str) -> None:
+    """Rebuild telemetry from a finished legacy Run without model calls."""
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        analysis = reanalyze(store, run_id)
+        typer.echo(f"{analysis.id}: {analysis.passed_trials}/{analysis.total_trials} passed")
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    finally:
         store.close()
 
 

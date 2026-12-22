@@ -2,26 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import shlex
 from dataclasses import dataclass, field
-from typing import Any
 
 from ez_bench.models import HarnessKind, ProfileMode
-
-EDIT_TOOL_NAMES = frozenset(
-    {
-        "edit",
-        "write",
-        "patch",
-        "apply_patch",
-        "str_replace",
-        "hashline",
-        "replace_file_content",
-        "multi_edit",
-        "create_file",
-    }
-)
+from ez_bench.telemetry.parser import ParsedHarnessTelemetry as ParsedHarnessTelemetry
+from ez_bench.telemetry.parser import parse_harness_jsonl as parse_harness_jsonl
 
 
 @dataclass(slots=True)
@@ -33,23 +19,6 @@ class HarnessInvocation:
     shell_command: str
     env: dict[str, str] = field(default_factory=dict)
     fairness_notes: list[str] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class ParsedHarnessTelemetry:
-    """Normalized execution telemetry extracted from opencode / pi / omp JSONL event streams."""
-
-    turns: int = 0
-    tool_calls: int = 0
-    tool_errors: int = 0
-    edit_calls: int = 0
-    edit_errors: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cached_tokens: int = 0
-    cost_usd: float = 0.0
-    error_messages: list[str] = field(default_factory=list)
-    events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _format_opencode_model(model: str, thinking_level: str | None) -> str:
@@ -215,107 +184,3 @@ def build_harness_invocation(
         env=env,
         fairness_notes=notes,
     )
-
-
-def _is_edit_tool(name: str) -> bool:
-    norm = name.strip().lower().split(".")[-1].split("__")[-1]
-    return norm in EDIT_TOOL_NAMES or "edit" in norm or "patch" in norm or norm == "write"
-
-
-def parse_harness_jsonl(raw_text: str, harness: HarnessKind) -> ParsedHarnessTelemetry:
-    """Parse structured JSONL output from opencode, pi, or omp into normalized metrics."""
-    tel = ParsedHarnessTelemetry()
-    seen_turns = 0
-
-    for line in raw_text.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        if not s.startswith("{"):
-            # Capture non-JSON error lines for failure classification
-            low = s.lower()
-            if any(k in low for k in ("error", "exception", "429", "401", "403", "502", "503", "failed")):
-                tel.error_messages.append(s[:400])
-            continue
-        try:
-            ev = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(ev, dict):
-            continue
-
-        tel.events.append(ev)
-        ev_type = str(ev.get("type") or ev.get("event") or "").lower()
-
-        # Turn / step counting
-        if ev_type in ("step_start", "step-start", "turn_start", "turn-start", "message_start"):
-            seen_turns += 1
-
-        # OpenCode V2 event shapes: part.type == tool / step-finish
-        part = ev.get("part") if isinstance(ev.get("part"), dict) else None
-        if part is not None:
-            ptype = str(part.get("type") or "").lower()
-            if ptype == "step-start":
-                seen_turns += 1
-            elif ptype == "tool":
-                tname = str(part.get("tool") or part.get("name") or "")
-                state = part.get("state") if isinstance(part.get("state"), dict) else {}
-                status = str(state.get("status") or "").lower()
-                if status in ("completed", "error", "failed") or ev_type == "tool_use":
-                    tel.tool_calls += 1
-                    is_err = status in ("error", "failed") or bool(state.get("error"))
-                    if is_err:
-                        tel.tool_errors += 1
-                        if state.get("error"):
-                            tel.error_messages.append(str(state.get("error"))[:400])
-                    if _is_edit_tool(tname):
-                        tel.edit_calls += 1
-                        if is_err:
-                            tel.edit_errors += 1
-            elif ptype == "step-finish":
-                tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
-                tel.input_tokens += int(tokens.get("input") or 0)
-                tel.output_tokens += int(tokens.get("output") or 0)
-                cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-                tel.cached_tokens += int(cache.get("read") or 0)
-                tel.cost_usd += float(part.get("cost") or 0.0)
-
-        # Pi / OMP event shapes
-        if ev_type in ("tool_execution_end", "tool_result"):
-            tname = str(ev.get("toolName") or ev.get("tool") or ev.get("name") or "")
-            is_err = bool(ev.get("isError") or ev.get("error") or str(ev.get("status", "")).lower() == "error")
-            tel.tool_calls += 1
-            if is_err:
-                tel.tool_errors += 1
-                err_val = ev.get("error") or ev.get("result")
-                if err_val:
-                    tel.error_messages.append(str(err_val)[:400])
-            if _is_edit_tool(tname):
-                tel.edit_calls += 1
-                if is_err:
-                    tel.edit_errors += 1
-
-        # Generic usage extraction (Pi message_end / OMP / Codex / Claude)
-        for container in (ev, ev.get("message") if isinstance(ev.get("message"), dict) else None):
-            if not isinstance(container, dict):
-                continue
-            usage = container.get("usage")
-            if isinstance(usage, dict):
-                tel.input_tokens += int(usage.get("input") or usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-                tel.output_tokens += int(usage.get("output") or usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-                tel.cached_tokens += int(
-                    usage.get("cacheRead") or usage.get("cache_read_input_tokens") or usage.get("cached_tokens") or 0
-                )
-                cost = usage.get("cost")
-                if isinstance(cost, dict):
-                    tel.cost_usd += float(cost.get("total") or 0.0)
-                elif isinstance(cost, (int, float)):
-                    tel.cost_usd += float(cost)
-
-        # Explicit error events
-        if ev_type in ("error", "turn_error", "session.error"):
-            err_obj = ev.get("error") or ev.get("message") or ev
-            tel.error_messages.append(str(err_obj)[:400])
-
-    tel.turns = max(seen_turns, 1 if tel.events else 0)
-    return tel
