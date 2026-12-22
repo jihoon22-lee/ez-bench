@@ -18,7 +18,6 @@ import httpx
 from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
 from harbor.trial.trial import Trial
 
-from ez_bench.adapters.harness import parse_harness_jsonl
 from ez_bench.catalog import (
     benchmark_cache_dir,
     discover_cached_tasks,
@@ -41,6 +40,7 @@ from ez_bench.models import (
 from ez_bench.proxy import MeteringProxyServer, TrialProxyRoute
 from ez_bench.redaction import redact_text
 from ez_bench.storage import BenchStore
+from ez_bench.telemetry.result import finalize_trial, publish_evidence
 
 
 def _collect_allow_env_values(target: TargetSpec) -> tuple[dict[str, str], tuple[str, ...]]:
@@ -291,8 +291,9 @@ async def execute_trial_harbor(
         proxy_url_for_container = proxy.trial_base_url(trial.id, for_docker=True)
         proxy_active = True
 
-    run_trials_dir = paths.trials_dir / trial.run_id
-    run_trials_dir.mkdir(parents=True, exist_ok=True)
+    trial.effective_timeout_sec = guardrails.task_timeout_sec
+    trial.metrics_version = 2
+    destination = paths.trials_dir / trial.run_id / trial.id / f"attempt-{trial.attempt}"
 
     # Extra docker-compose overlay: allow host.docker.internal on Linux/WSL2 so container reaches metering proxy
     overlay_path = paths.cache_dir / "docker-host-gateway-overlay.yaml"
@@ -308,172 +309,57 @@ async def execute_trial_harbor(
         "profile_mode": profile_mode.value,
         "pin_single_model": pin_single_model,
         "thinking_level": thinking_level or target.thinking_level,
-        "proxy_base_url": proxy_url_for_container,
         "corp_ca_path": net.ca_bundle_path,
-        "corp_proxy_env": net.proxy_env if not proxy_active else {},
         "user_profile_dir": target.profile_dir,
         "native_config_path": target.native_config,
-        "allow_env_values": allow_env_vals,
         "extra_args": target.extra_args,
         "task_timeout_sec": guardrails.task_timeout_sec,
     }
 
-    cfg = TrialConfig(
-        task=TaskConfig(path=task_dir),
-        trial_name=trial.id,
-        trials_dir=run_trials_dir,
-        agent=AgentConfig(
-            import_path="ez_bench.adapters.harbor_agent:EzBenchOfflineAgent",
-            model_name=target.model,
-            override_timeout_sec=guardrails.task_timeout_sec,
-            kwargs=agent_kwargs,
-        ),
-        environment=EnvironmentConfig(
-            type="docker",
-            delete=True,
-            extra_docker_compose=[overlay_path],
-        ),
-    )
-
-    error_text = ""
-    verifier_output = ""
-    verifier_ran = False
-    passed = False
-    reward = 0.0
-    timed_out = False
-    ez_meta: dict[str, Any] = {}
-    diff_excerpt = ""
-    trace_events: list[dict[str, Any]] = []
-
-    try:
-        harbor_trial = await Trial.create(cfg)
-        result = await harbor_trial.run()
-
-        if result.exception_info is not None:
-            error_text = f"{result.exception_info.exception_type}: {result.exception_info.exception_message}"
-            if "timeout" in error_text.lower():
-                timed_out = True
-
-        if result.verifier_result is not None:
-            verifier_ran = True
-            rewards = result.verifier_result.rewards or {}
-            reward = float(rewards.get("reward", 0.0) if isinstance(rewards, dict) else 0.0)
-            passed = reward >= 1.0
-            verifier_output = json.dumps(rewards, ensure_ascii=False)
-
-        if result.agent_result is not None:
-            if isinstance(result.agent_result.metadata, dict):
-                ez_meta = dict(result.agent_result.metadata.get("ez_bench") or {})
-            ez_meta.setdefault("input_tokens", result.agent_result.n_input_tokens or 0)
-            ez_meta.setdefault("output_tokens", result.agent_result.n_output_tokens or 0)
-            ez_meta.setdefault("cached_tokens", result.agent_result.n_cache_tokens or 0)
-            ez_meta.setdefault("cost_usd", result.agent_result.cost_usd or 0.0)
-
-        # Load stream log & diff written by EzBenchOfflineAgent
-        stream_path = ez_meta.get("stream_path")
-        if stream_path and Path(stream_path).is_file():
-            raw = Path(stream_path).read_text(encoding="utf-8", errors="replace")
-            parsed = parse_harness_jsonl(raw, target.harness)
-            trace_events.extend(parsed.events[:400])
-            if parsed.error_messages and not error_text:
-                error_text = "; ".join(parsed.error_messages[:3])
-        diff_path = ez_meta.get("diff_path")
-        if diff_path and Path(diff_path).is_file():
-            diff_excerpt = Path(diff_path).read_text(encoding="utf-8", errors="replace")[:16_000]
-    except TimeoutError as exc:
-        timed_out = True
-        error_text = f"TimeoutError: {exc}"
-    except Exception as exc:
-        error_text = f"{type(exc).__name__}: {exc}"
-    finally:
-        proxy_summary = proxy.unregister_trial(trial.id) if (proxy is not None and proxy_active) else None
-
-    duration = round(time.perf_counter() - t0, 2)
-
-    # Merge proxy metrics + harness JSON metrics (hybrid dual collection)
-    p_req = int(proxy_summary["http_requests"]) if proxy_summary else 0
-    if proxy_summary and p_req > 0:
-        metering_source = "hybrid" if ez_meta else "proxy"
-        input_tok = max(int(proxy_summary["input_tokens"]), int(ez_meta.get("input_tokens") or 0))
-        output_tok = max(int(proxy_summary["output_tokens"]), int(ez_meta.get("output_tokens") or 0))
-        cached_tok = max(int(proxy_summary["cached_tokens"]), int(ez_meta.get("cached_tokens") or 0))
-        ttft_ms = proxy_summary["ttft_ms"]
-        tps = proxy_summary["tokens_per_sec"]
-        sys_bytes = int(proxy_summary["system_prompt_bytes"])
-        prompt_bytes = int(proxy_summary["prompt_bytes_total"])
-        http_429 = int(proxy_summary["http_429_count"])
-        http_5xx = int(proxy_summary["http_5xx_count"])
-        http_retries = int(proxy_summary["http_retries"])
-        if proxy_summary.get("request_logs"):
-            trace_events.append({"type": "proxy_summary", "requests": proxy_summary["request_logs"][:50]})
-    else:
-        metering_source = "harness_json"
-        input_tok = int(ez_meta.get("input_tokens") or 0)
-        output_tok = int(ez_meta.get("output_tokens") or 0)
-        cached_tok = int(ez_meta.get("cached_tokens") or 0)
-        ttft_ms = None
-        tps = None
-        sys_bytes = 0
-        prompt_bytes = 0
-        http_429 = 0
-        http_5xx = 0
-        http_retries = 0
-
-    metrics = TrialMetrics(
-        passed=passed,
-        reward=reward,
-        duration_sec=duration,
-        ttft_ms=ttft_ms,
-        tokens_per_sec=tps,
-        input_tokens=input_tok,
-        output_tokens=output_tok,
-        cached_tokens=cached_tok,
-        total_tokens=input_tok + output_tok,
-        prompt_bytes_total=prompt_bytes,
-        system_prompt_bytes=sys_bytes,
-        turns=int(ez_meta.get("turns") or 0),
-        tool_calls=int(ez_meta.get("tool_calls") or 0),
-        tool_errors=int(ez_meta.get("tool_errors") or 0),
-        edit_calls=int(ez_meta.get("edit_calls") or 0),
-        edit_errors=int(ez_meta.get("edit_errors") or 0),
-        http_requests=p_req,
-        http_retries=http_retries,
-        http_429_count=http_429,
-        http_5xx_count=http_5xx,
-        cost_usd=float(ez_meta.get("cost_usd") or 0.0),
-        metering_source=metering_source,
-    )
-
-    category, reason = classify_trial_failure(
-        passed=passed,
-        metrics=metrics,
-        error_text=error_text,
-        verifier_output=verifier_output,
-        timed_out=timed_out,
-        max_turns=guardrails.max_turns,
-        verifier_ran=verifier_ran,
-    )
-
-    trial.metrics = metrics
-    trial.failure_category = category
-    trial.failure_reason = redact_text(reason, extra_secrets)
-    trial.diff_excerpt = redact_text(diff_excerpt, extra_secrets)
-    trial.verifier_output = redact_text(verifier_output, extra_secrets)
-    trial.finished_at = utc_now_iso()
-
-    if passed:
-        trial.status = TrialStatus.PASSED
-    elif category.is_infra:
-        trial.status = TrialStatus.INFRA_ERROR
-    else:
-        trial.status = TrialStatus.FAILED
-
-    if trace_events:
-        trial.trace_path = store.write_trace_events(
-            trial.run_id, trial.id, trace_events, extra_secrets=extra_secrets
+    error = ""
+    cancelled = False
+    result_data: dict[str, Any] = {}
+    # Keep Harbor's raw files in a private temporary workspace. Only publish
+    # the redacted projection; never serialize secret env values in AgentConfig.
+    with tempfile.TemporaryDirectory(prefix="ez-bench-trial-") as tmp:
+        trial_name = f"{trial.id}-a{trial.attempt}"
+        try:
+            cfg = TrialConfig(
+                task=TaskConfig(path=task_dir),
+                trial_name=trial_name,
+                trials_dir=Path(tmp),
+                agent=AgentConfig(
+                    import_path="ez_bench.adapters.harbor_agent:EzBenchOfflineAgent",
+                    model_name=target.model,
+                    override_timeout_sec=guardrails.task_timeout_sec,
+                    kwargs=agent_kwargs,
+                ),
+                environment=EnvironmentConfig(type="docker", delete=True, extra_docker_compose=[overlay_path]),
+            )
+            harbor_trial = await Trial.create(cfg)
+            harbor_trial.agent.allow_env_values = allow_env_vals
+            harbor_trial.agent.corp_proxy_env = net.proxy_env if not proxy_active else {}
+            harbor_trial.agent.proxy_base_url = proxy_url_for_container
+            result = await harbor_trial.run()
+            result_data = result.model_dump(mode="json", exclude={"config"})
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            summary = proxy.unregister_trial(trial.id) if proxy and proxy_active else None
+        events = await asyncio.to_thread(
+            finalize_trial, trial, Path(tmp) / trial_name, result_data,
+            duration=round(time.perf_counter() - t0, 2), max_turns=guardrails.max_turns,
+            proxy=summary, error=error, secrets=extra_secrets, cancelled=cancelled,
         )
-
-    return store.upsert_trial(trial)
+        publish_evidence(destination, trial, result_data, extra_secrets)
+        trial.trace_path = store.write_trace_events(trial.run_id, trial.id, events, attempt=trial.attempt)
+        trial.finished_at = utc_now_iso()
+        store.upsert_trial(trial)
+        if cancelled:
+            raise asyncio.CancelledError
+        return trial
 
 
 async def execute_trial_mock(
@@ -486,6 +372,11 @@ async def execute_trial_mock(
     """Fast deterministic simulator for testing UI, scheduler, stats, and retry flows without LLM calls."""
     trial.started_at = utc_now_iso()
     trial.attempt += 1
+    trial.metrics_version = 2
+    trial.telemetry_status = "simulated"
+    trial.termination_reason = "completed"
+    trial.verifier_status = "valid"
+    trial.effective_timeout_sec = guardrails.task_timeout_sec
     trial.status = TrialStatus.RUNNING
     store.upsert_trial(trial)
 
@@ -518,7 +409,7 @@ async def execute_trial_mock(
         trial.trace_path = store.write_trace_events(
             trial.run_id,
             trial.id,
-            [{"type": "error", "status": 429, "detail": "Rate limit exceeded (mock)"}],
+            [{"type": "error", "status": 429, "detail": "Rate limit exceeded (mock)"}], attempt=trial.attempt,
         )
         return store.upsert_trial(trial)
 
@@ -546,7 +437,8 @@ async def execute_trial_mock(
         total_tokens=in_tok + out_tok,
         prompt_bytes_total=in_tok * 4,
         system_prompt_bytes=sys_tax,
-        turns=turns,
+        turns=turns, completed_turns=turns, usage_samples=turns, usage_source="mock",
+        measured_requests=turns, ttft_samples=turns,
         tool_calls=tool_calls,
         tool_errors=tool_errors,
         edit_calls=edit_calls,
@@ -580,7 +472,7 @@ async def execute_trial_mock(
             {"type": "step_start", "harness": target.harness.value, "model": target.model, "task": trial.task_id},
             {"type": "tool_result", "tool": "edit", "isError": bool(edit_errors)},
             {"type": "verifier", "passed": passed, "reward": metrics.reward},
-        ],
+        ], attempt=trial.attempt,
     )
     return store.upsert_trial(trial)
 

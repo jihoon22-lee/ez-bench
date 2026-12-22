@@ -22,6 +22,7 @@ from ez_bench.models import (
     utc_now_iso,
 )
 from ez_bench.proxy import MeteringProxyServer
+from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.runner import execute_trial
 from ez_bench.sampling import stratified_sample_tasks
 from ez_bench.storage import BenchStore
@@ -81,6 +82,14 @@ class RunScheduler:
             self._proxy.stop()
             self._proxy = None
 
+    async def close(self) -> None:
+        tasks = [t for t in self._tasks.values() if not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.shutdown()
+
     def subscribe(self, run_id: str) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         self._subscribers[run_id].append(q)
@@ -92,6 +101,8 @@ class RunScheduler:
             subs.remove(q)
 
     def _emit(self, run_id: str, kind: str, message: str, payload: dict[str, Any] | None = None) -> None:
+        payload = redact_obj(payload or {})
+        message = redact_text(message)
         seq = self.store.append_event(run_id, kind, message, payload)
         event = {
             "seq": seq,
@@ -175,6 +186,7 @@ class RunScheduler:
                         trials.append(
                             TrialRecord(
                                 id=trial_id,
+                                metrics_version=2,
                                 run_id=run_id,
                                 target_id=tgt.id,
                                 harness=tgt.harness,
@@ -188,6 +200,7 @@ class RunScheduler:
 
         run = RunRecord(
             id=run_id,
+            metrics_version=2,
             name=run_name,
             status=RunStatus.QUEUED,
             preset=req.preset,
@@ -217,16 +230,47 @@ class RunScheduler:
         run = self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
-        if run_id in self._tasks and not self._tasks[run_id].done():
+        if self.is_active(run_id):
             return run
+        if run.reanalysis_of:
+            raise ValueError("Reanalysis is read-only")
+        with self.store.run_lock(run_id):
+            if run.status == RunStatus.RUNNING:
+                raise ValueError("This Run already has an active owner")
         self._cancel_flags[run_id] = False
         ev = self._pause_flags.setdefault(run_id, asyncio.Event())
         ev.set()
         task = asyncio.create_task(self.execute_run(run_id), name=f"ez-bench-{run_id}")
         self._tasks[run_id] = task
+        def cleanup(done: asyncio.Task) -> None:
+            if self._tasks.get(run_id) is done:
+                self._tasks.pop(run_id, None)
+                self._pause_flags.pop(run_id, None)
+                self._cancel_flags.pop(run_id, None)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(cleanup)
         return run
 
+    def is_active(self, run_id: str) -> bool:
+        return run_id in self._tasks and not self._tasks[run_id].done()
+
     async def execute_run(self, run_id: str) -> RunRecord:
+        with self.store.run_lock(run_id):
+            run = self.store.get_run(run_id)
+            if not run or run.reanalysis_of:
+                raise ValueError("Unknown or read-only Run")
+            try:
+                return await self._execute_owned(run_id)
+            except Exception as exc:
+                run = self.store.recompute_run_counts(run_id) or run
+                run.status = RunStatus.FAILED
+                run.finished_at = utc_now_iso()
+                self.store.save_run(run)
+                self._emit(run.id, "run_failed", f"{type(exc).__name__}: {exc}")
+                return run
+
+    async def _execute_owned(self, run_id: str) -> RunRecord:
         """Execute all PENDING trials of a run respecting concurrency, rate limits, pause, and backoff."""
         run = self.store.get_run(run_id)
         if run is None:
@@ -237,6 +281,7 @@ class RunScheduler:
         pause_ev.set()
 
         run.status = RunStatus.RUNNING
+        run.finished_at = None
         if not run.started_at:
             run.started_at = utc_now_iso()
         self.store.save_run(run)
@@ -291,6 +336,10 @@ class RunScheduler:
                         {"trial_id": trial.id, "target_id": target.id, "task_id": trial.task_id},
                     )
 
+                    if trial.attempt and trial.status == TrialStatus.INFRA_ERROR:
+                        trial = TrialRecord(**{k: getattr(trial, k) for k in (
+                            "id", "run_id", "target_id", "harness", "model", "benchmark_id", "task_id",
+                            "repeat_index", "attempt", "task_checksum", "effective_timeout_sec")})
                     updated = await execute_trial(
                         trial=trial,
                         target=target,
@@ -344,9 +393,17 @@ class RunScheduler:
                 break
 
         try:
-            await asyncio.gather(*(_worker(t) for t in pending))
+            async with asyncio.TaskGroup() as group:
+                for t in pending:
+                    group.create_task(_worker(t))
         except asyncio.CancelledError:
             self._cancel_flags[run_id] = True
+            for t in self.store.list_trials(run_id):
+                if t.status in (TrialStatus.RUNNING, TrialStatus.PENDING):
+                    t.status = TrialStatus.CANCELLED
+                    t.termination_reason = "cancelled"
+                    t.finished_at = utc_now_iso()
+                    self.store.upsert_trial(t)
 
         final = self.store.recompute_run_counts(run_id) or run
         if self._cancel_flags.get(run_id):
@@ -374,6 +431,8 @@ class RunScheduler:
         run = self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
+        if run.status != RunStatus.RUNNING or not self.is_active(run_id):
+            raise ValueError("Pause using the active Run executor")
         ev = self._pause_flags.setdefault(run_id, asyncio.Event())
         ev.clear()
         run.status = RunStatus.PAUSED
@@ -385,7 +444,9 @@ class RunScheduler:
         run = self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
-        if run_id in self._tasks and not self._tasks[run_id].done():
+        if run.status not in (RunStatus.PAUSED, RunStatus.QUEUED):
+            raise ValueError("Only a paused or queued Run can be resumed")
+        if self.is_active(run_id):
             ev = self._pause_flags.setdefault(run_id, asyncio.Event())
             ev.set()
             run.status = RunStatus.RUNNING
@@ -398,6 +459,13 @@ class RunScheduler:
         run = self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
+        if run.status not in (RunStatus.PAUSED, RunStatus.QUEUED, RunStatus.RUNNING):
+            raise ValueError("This Run is already finished")
+        if not self.is_active(run_id):
+            with self.store.run_lock(run_id):
+                for t in self.store.list_trials(run_id, status=TrialStatus.PENDING):
+                    t.status = TrialStatus.CANCELLED
+                    self.store.upsert_trial(t)
         self._cancel_flags[run_id] = True
         ev = self._pause_flags.setdefault(run_id, asyncio.Event())
         ev.set()
@@ -414,7 +482,10 @@ class RunScheduler:
         run = self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
-        reset = self.store.reset_trials_for_retry(run_id, infra_only=infra_only)
+        if run.reanalysis_of or self.is_active(run_id) or run.status in (RunStatus.RUNNING, RunStatus.QUEUED, RunStatus.PAUSED):
+            raise ValueError("Only a finished, original Run can be retried")
+        with self.store.run_lock(run_id):
+            reset = self.store.reset_trials_for_retry(run_id, infra_only=infra_only)
         mode_lbl = "infra-only" if infra_only else "all-failed"
         self._emit(run_id, "run_retry", f"Reset {len(reset)} trials ({mode_lbl}) for retry")
         if reset and auto_start:

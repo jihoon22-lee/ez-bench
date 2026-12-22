@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import uuid
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,12 @@ from ez_bench.storage import BenchStore
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker not available")
 @pytest.mark.asyncio
-async def test_harbor_offline_agent_real_docker_roundtrip(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("tail", "reason"), [("", "completed"), ("exit 7", "nonzero_exit"), ("sleep 30", "agent_timeout")]
+)
+async def test_harbor_offline_agent_real_docker_roundtrip(
+    tmp_path: Path, monkeypatch, tail: str, reason: str
+) -> None:
     paths = BenchPaths.resolve(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
     store = BenchStore(paths)
     try:
@@ -37,8 +43,8 @@ async def test_harbor_offline_agent_real_docker_roundtrip(tmp_path: Path) -> Non
         fake_cli.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
-            "if [[ \"${1:-}\" == \"--version\" ]]; then\n"
-            "  echo \"opencode 2.6.3-mock\"\n"
+            'if [[ "${1:-}" == "--version" ]]; then\n'
+            '  echo "opencode 2.6.3-mock"\n'
             "  exit 0\n"
             "fi\n"
             "cat > /workspace/calc.py <<'PY'\n"
@@ -53,11 +59,14 @@ async def test_harbor_offline_agent_real_docker_roundtrip(tmp_path: Path) -> Non
             "            total += int(parts[1])\n"
             "    return total\n"
             "PY\n"
-            "printf '%s\\n' '{\"part\":{\"type\":\"step-start\"}}'\n"
-            "printf '%s\\n' '{\"part\":{\"type\":\"tool\",\"tool\":\"edit\",\"state\":{\"status\":\"completed\"}}}'\n"
-            "printf '%s\\n' '{\"part\":{\"type\":\"step-finish\",\"cost\":0.001,\"tokens\":{\"input\":420,\"output\":95,\"cache\":{\"read\":50}}}}'\n",
+            'printf \'%s\\n\' \'{"part":{"type":"step-start"}}\'\n'
+            'printf \'%s\\n\' \'{"part":{"type":"tool","tool":"edit","state":{"status":"completed"}}}\'\n'
+            'printf \'%s\\n\' \'{"part":{"type":"step-finish","cost":0.001,"tokens":{"input":420,"output":95,"cache":{"read":50}}}}\'\n',
             encoding="utf-8",
         )
+        with fake_cli.open("a") as stream:
+            stream.write('echo "error-free: $MOCK_API_KEY"\n' + tail + "\n")
+        monkeypatch.setenv("MOCK_API_KEY", "synthetic-fixture-secret")
         fake_cli.chmod(0o755)
 
         run = RunRecord(
@@ -76,9 +85,10 @@ async def test_harbor_offline_agent_real_docker_roundtrip(tmp_path: Path) -> Non
             harness=HarnessKind.OPENCODE,
             model="mock/local",
             executable=str(fake_cli),
+            allow_env=["MOCK_API_KEY"],
         )
         trial = TrialRecord(
-            id="tr-docker-01",
+            id=f"tr-docker-{uuid.uuid4().hex[:8]}",
             run_id=run.id,
             target_id=target.id,
             harness=target.harness,
@@ -94,14 +104,22 @@ async def test_harbor_offline_agent_real_docker_roundtrip(tmp_path: Path) -> Non
             task_dir=task_dir,
             paths=paths,
             store=store,
-            guardrails=GuardrailConfig(task_timeout_sec=120, use_metering_proxy=False),
+            guardrails=GuardrailConfig(task_timeout_sec=10 if tail else 120, use_metering_proxy=False),
             profile_mode=ProfileMode.STOCK,
             thinking_level=None,
             pin_single_model=True,
         )
 
         assert res.status == TrialStatus.PASSED, f"Expected PASSED, got {res.status}: {res.failure_reason}"
+        assert res.termination_reason == reason, res.warnings
+        assert res.verifier_status == "valid"
         assert res.metrics.reward == 1.0
+        assert res.metrics.turns == res.metrics.completed_turns == 1
+        assert store.read_trace_events(run.id, trial.id)[-1]["reason"] == reason
+        for root in (paths.trials_dir, paths.traces_dir, paths.db_path.parent):
+            for path in root.rglob("*"):
+                if path.is_file():
+                    assert b"synthetic-fixture-secret" not in path.read_bytes()
         assert res.metrics.tool_calls == 1
         assert res.metrics.edit_calls == 1
         assert res.metrics.input_tokens == 420

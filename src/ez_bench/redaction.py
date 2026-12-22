@@ -26,6 +26,13 @@ SENSITIVE_KEY_PATTERN = re.compile(
 
 # Common credential shapes (OpenAI, Anthropic, GitHub, Slack, Google, Bearer, JWT, URL creds)
 SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\b((?:set-cookie|cookie):\s*)[^\r\n]+"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"""(?i)(\b(?:api[_-]?key|access[_-]?token|password|secret|authorization)["']?\s*[:=]\s*["']?)(?!bearer |basic )[^\s,;"'&}]+"""
+        ),
+        r"\1[REDACTED]",
+    ),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(basic\s+)[A-Za-z0-9+/=]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
@@ -61,6 +68,28 @@ def redact_headers(headers: dict[str, str], extra_secrets: tuple[str, ...] = ())
     return clean
 
 
+NUMERIC_METRICS = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+        "tokens_per_sec",
+        "avg_tokens_per_sec",
+        "avg_total_tokens",
+        "tokens_per_solved",
+        "prompt_tokens",
+        "completion_tokens",
+        "max_tokens",
+        "n_input_tokens",
+        "n_output_tokens",
+        "n_cache_tokens",
+    }
+)
+
+
 def redact_obj(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
     """Recursively redact nested JSON-like structures."""
     if isinstance(value, str):
@@ -69,7 +98,22 @@ def redact_obj(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
         out: dict[str, Any] = {}
         for k, v in value.items():
             ks = str(k)
-            if ks.lower() in SENSITIVE_HEADER_NAMES or SENSITIVE_KEY_PATTERN.search(ks):
+            if ks in NUMERIC_METRICS and (v is None or isinstance(v, (int, float))):
+                out[ks] = v
+            elif ks == "tokens" and isinstance(v, dict):
+                out[ks] = redact_obj(
+                    {
+                        key: item
+                        for key, item in v.items()
+                        if key in ("input", "output", "reasoning", "cache", "total")
+                    },
+                    extra_secrets,
+                )
+            elif ks == "api_key_env" and (
+                v is None or isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v)
+            ):
+                out[ks] = v
+            elif ks.lower() in SENSITIVE_HEADER_NAMES or SENSITIVE_KEY_PATTERN.search(ks):
                 out[ks] = "[REDACTED]"
             else:
                 out[ks] = redact_obj(v, extra_secrets)

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
-import os
-import pwd
 import shlex
 import tempfile
 from pathlib import Path
@@ -14,8 +14,9 @@ from harbor.agents.installed.base import BaseInstalledAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-from ez_bench.adapters.harness import build_harness_invocation, parse_harness_jsonl
+from ez_bench.adapters.harness import build_harness_invocation
 from ez_bench.models import HarnessKind, ProfileMode
+from ez_bench.telemetry.parser import parse_log
 
 CONTAINER_BIN_DIR = "/opt/ez-bench/bin"
 CONTAINER_CERT_PATH = "/opt/ez-bench/certs/corp-ca.crt"
@@ -128,10 +129,6 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
     async def _stage_profile(self, environment: BaseEnvironment) -> None:
         """Stage read-only config/profile copies inside /tmp/ez-bench-profile (never touches host)."""
         os_home = Path.home()
-        try:
-            os_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-        except Exception:
-            pass
 
         if self.harness == HarnessKind.OPENCODE:
             await environment.exec(
@@ -248,67 +245,30 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         run_cmd = (
             f"set -o pipefail; ({inv.shell_command}) 2>&1 | tee {shlex.quote(CONTAINER_STREAM_LOG)}"
         )
-        res = await self.exec_as_agent(
-            environment,
-            command=f"bash -lc {shlex.quote(run_cmd)}",
-            env=inv.env,
-            timeout_sec=self.task_timeout_sec,
-        )
-        self._last_exit_code = int(getattr(res, "return_code", 0) or 0)
-
-        # Capture workspace git diff if the task workspace is a git repo
-        await environment.exec(
-            command=(
-                f"(git diff --stat && echo '---DIFF---' && git diff) > {shlex.quote(CONTAINER_DIFF_FILE)} 2>/dev/null "
-                f"|| true"
-            ),
-            user="root",
-        )
-
-        # Download logs back to host trial log directory
-        local_stream = self.logs_dir / "ez-bench-stream.jsonl"
-        local_diff = self.logs_dir / "ez-bench.diff"
         try:
-            await environment.download_file(CONTAINER_STREAM_LOG, local_stream)
-        except Exception:
-            # Fallback to stdout returned by exec
-            raw_fallback = f"{getattr(res, 'stdout', '') or ''}\n{getattr(res, 'stderr', '') or ''}"
-            local_stream.write_text(raw_fallback, encoding="utf-8")
+            await self.exec_as_agent(
+                environment,
+                command=f"bash -lc {shlex.quote(run_cmd)}",
+                env=inv.env,
+                timeout_sec=self.task_timeout_sec,
+            )
+        finally:
+            # Capture before the shared verifier changes the workspace. The outer
+            # Harbor sync still fetches /logs/agent if execution was cancelled.
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(5):
+                    await environment.exec(
+                        command=f"git diff HEAD > {CONTAINER_DIFF_FILE} 2>/dev/null || true",
+                        user="root",
+                    )
 
-        try:
-            await environment.download_file(CONTAINER_DIFF_FILE, local_diff)
-        except Exception:
-            pass
-
-        raw_stream = local_stream.read_text(encoding="utf-8", errors="replace") if local_stream.is_file() else ""
-        parsed = parse_harness_jsonl(raw_stream, self.harness)
-
-        context.n_input_tokens = parsed.input_tokens
-        context.n_output_tokens = parsed.output_tokens
-        context.n_cache_tokens = parsed.cached_tokens
-        context.cost_usd = parsed.cost_usd
-        context.metadata = {
-            **(context.metadata or {}),
-            "ez_bench": {
-                "harness": self.harness.value,
-                "exit_code": self._last_exit_code,
-                "libc_warning": self._libc_warning,
-                "fairness_notes": inv.fairness_notes,
-                "turns": parsed.turns,
-                "tool_calls": parsed.tool_calls,
-                "tool_errors": parsed.tool_errors,
-                "edit_calls": parsed.edit_calls,
-                "edit_errors": parsed.edit_errors,
-                "input_tokens": parsed.input_tokens,
-                "output_tokens": parsed.output_tokens,
-                "cached_tokens": parsed.cached_tokens,
-                "cost_usd": parsed.cost_usd,
-                "error_messages": parsed.error_messages[:20],
-                "stream_path": str(local_stream),
-                "diff_path": str(local_diff) if local_diff.is_file() else None,
-            },
-        }
-        (self.logs_dir / "ez-bench-meta.json").write_text(
-            json.dumps(context.metadata["ez_bench"], ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        """Harbor invokes this after log sync, including nonzero exits and timeouts."""
+        stream = self.logs_dir / "ez-bench-stream.jsonl"
+        tel = parse_log(stream, self.harness, keep_events=False)
+        context.n_input_tokens = tel.input_tokens + tel.cached_tokens + tel.cache_write_tokens
+        context.n_cache_tokens = tel.cached_tokens
+        context.n_output_tokens = tel.output_tokens
+        context.cost_usd = tel.cost_usd
+        context.metadata = {"ez_bench": {"turns": tel.turns, "tool_calls": tel.tool_calls,
+                                          "libc_warning": self._libc_warning}}

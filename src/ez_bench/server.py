@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from ez_bench import __version__
+from ez_bench.analysis.replay import reanalyze
 from ez_bench.catalog import list_benchmarks, list_presets
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.ez_code_loader import (
@@ -23,6 +24,7 @@ from ez_bench.ez_code_loader import (
     save_yaml_targets,
 )
 from ez_bench.models import RunCreateRequest, TargetSpec, TrialStatus
+from ez_bench.redaction import redact_text
 from ez_bench.report import render_static_html_report
 from ez_bench.runner import export_offline_bundle, import_offline_bundle, prefetch_benchmark
 from ez_bench.scheduler import RunScheduler
@@ -64,7 +66,7 @@ def create_app(
         try:
             yield
         finally:
-            scheduler.shutdown()
+            await scheduler.close()
             store.close()
 
     app = FastAPI(title="ez-bench", version=__version__, lifespan=lifespan)
@@ -133,9 +135,9 @@ def create_app(
                 prefetch_benchmark, benchmark_id, resolved_paths, pull_images=pull_images
             )
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            raise HTTPException(status_code=500, detail=redact_text(str(exc))) from exc
 
     @app.get("/api/runs")
     async def list_runs_route(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
@@ -150,7 +152,7 @@ def create_app(
         try:
             run = scheduler.create_run(req, discovered["targets"])
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
         if autostart:
             scheduler.start_run_background(run.id)
         return {"run": (store.get_run(run.id) or run).model_dump(mode="json")}
@@ -166,8 +168,10 @@ def create_app(
     async def delete_run_route(run_id: str) -> dict[str, Any]:
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        scheduler.cancel_run(run_id)
-        store.delete_run(run_id)
+        if scheduler.is_active(run_id) or store.get_run(run_id).status.value in ("running", "queued", "paused"):
+            raise HTTPException(status_code=409, detail="Finish or cancel this Run before deleting it")
+        with store.run_lock(run_id):
+            store.delete_run(run_id)
         return {"ok": True, "deleted": run_id}
 
     @app.post("/api/runs/{run_id}/pause")
@@ -175,28 +179,36 @@ def create_app(
         try:
             return {"run": scheduler.pause_run(run_id).model_dump(mode="json")}
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
 
     @app.post("/api/runs/{run_id}/resume")
     async def resume_run_route(run_id: str) -> dict[str, Any]:
         try:
             return {"run": scheduler.resume_run(run_id).model_dump(mode="json")}
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
 
     @app.post("/api/runs/{run_id}/cancel")
     async def cancel_run_route(run_id: str) -> dict[str, Any]:
         try:
             return {"run": scheduler.cancel_run(run_id).model_dump(mode="json")}
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
 
     @app.post("/api/runs/{run_id}/retry")
     async def retry_run_route(run_id: str, infra_only: bool = Query(default=True)) -> dict[str, Any]:
         try:
             return scheduler.retry_run(run_id, infra_only=infra_only, auto_start=True)
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
+
+    @app.post("/api/runs/{run_id}/reanalyze")
+    async def reanalyze_run_route(run_id: str) -> dict[str, Any]:
+        try:
+            result = await asyncio.to_thread(reanalyze, store, run_id)
+            return {"run": result.model_dump(mode="json")}
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=redact_text(str(exc))) from exc
 
     @app.get("/api/runs/{run_id}/trials")
     async def list_trials_route(
@@ -211,14 +223,21 @@ def create_app(
         return {"trials": [t.model_dump(mode="json") for t in trials]}
 
     @app.get("/api/runs/{run_id}/trials/{trial_id}/trace")
-    async def get_trial_trace_route(run_id: str, trial_id: str, limit: int = Query(default=500, ge=1, le=5000)) -> dict[str, Any]:
+    async def get_trial_trace_route(run_id: str, trial_id: str, limit: int = Query(default=500, ge=1, le=5000), offset: int = Query(0, ge=0), attempt: int | None = Query(None, ge=1)) -> dict[str, Any]:
         trial = store.get_trial(trial_id)
         if trial is None or trial.run_id != run_id:
             raise HTTPException(status_code=404, detail="Trial not found")
-        events = store.read_trace_events(run_id, trial_id, limit=limit)
+        attempts = store.attempts(trial_id)
+        if attempt is not None and attempt != trial.attempt:
+            trial = next((a for a in attempts if a.attempt == attempt), None)
+            if trial is None:
+                raise HTTPException(status_code=404, detail="Attempt not found")
+        events = store.read_trace_events(run_id, trial_id, limit=limit + 1, offset=offset, attempt=attempt)
         return {
             "trial": trial.model_dump(mode="json"),
-            "events": events,
+            "events": events[:limit],
+            "next_offset": offset + limit if len(events) > limit else None,
+            "attempts": [a.attempt for a in attempts],
         }
 
     @app.get("/api/runs/{run_id}/matrix")
@@ -271,7 +290,7 @@ def create_app(
                 include_docker_images=req.docker_images or None,
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.post("/api/bundles/import")
     async def import_bundle_route(req: BundleImportRequest) -> dict[str, Any]:
@@ -279,7 +298,7 @@ def create_app(
             in_path = Path(req.bundle_path).expanduser().resolve()
             return await asyncio.to_thread(import_offline_bundle, in_path, resolved_paths)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.get("/api/runs/{run_id}/report.html")
     async def get_html_report_route(run_id: str) -> HTMLResponse:
