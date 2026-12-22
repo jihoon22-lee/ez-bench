@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import json
+import math
 import shlex
 import tempfile
 from pathlib import Path
@@ -16,6 +15,8 @@ from harbor.models.agent.context import AgentContext
 
 from ez_bench.adapters.harness import build_harness_invocation
 from ez_bench.adapters.native import NativeProfile, auth_entry, prepare_native
+from ez_bench.artifacts.workspace import snapshot
+from ez_bench.execution.offline import with_relay
 from ez_bench.models import HarnessKind, ProfileMode, TargetSpec
 from ez_bench.telemetry.parser import parse_log
 
@@ -70,11 +71,12 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         self.native_config_path = native_config_path
         self.allow_env_values = dict(allow_env_values or {})
         self.extra_args = list(extra_args or [])
-        self.task_timeout_sec = int(task_timeout_sec)
+        self.task_timeout_sec = float(task_timeout_sec)
         self._container_binary = f"{CONTAINER_BIN_DIR}/{self.harness.value}"
         self._container_ca: str | None = None
         self.native: NativeProfile | None = None
         self.target: TargetSpec | None = None
+        self.use_relay = False
         self._libc_warning: str = ""
 
     @staticmethod
@@ -127,6 +129,7 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
 
         # Inject minimal config (stock) or profile snapshot (user) into ephemeral sandbox dir
         await self._stage_profile(environment)
+        await snapshot(environment, "before")
 
     async def _stage_profile(self, environment: BaseEnvironment) -> None:
         """Stage read-only config/profile copies inside /tmp/ez-bench-profile (never touches host)."""
@@ -214,22 +217,18 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
 
         # Capture full stdout/stderr into structured log file inside /logs/agent
         run_cmd = f"({inv.shell_command}) > {shlex.quote(CONTAINER_STREAM_LOG)} 2>&1"
+        if self.use_relay:
+            run_cmd = with_relay(run_cmd)
         try:
             await self.exec_as_agent(
                 environment,
                 command=f"bash -lc {shlex.quote(run_cmd)}",
                 env=inv.env,
-                timeout_sec=self.task_timeout_sec,
+                timeout_sec=math.ceil(self.task_timeout_sec),
             )
         finally:
-            # Capture before the shared verifier changes the workspace. The outer
-            # Harbor sync still fetches /logs/agent if execution was cancelled.
-            with contextlib.suppress(Exception):
-                async with asyncio.timeout(5):
-                    await environment.exec(
-                        command=f"git diff HEAD > {CONTAINER_DIFF_FILE} 2>/dev/null || true",
-                        user="root",
-                    )
+            # Do not attribute verifier writes to the harness.
+            await snapshot(environment, "after")
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Harbor invokes this after log sync, including nonzero exits and timeouts."""

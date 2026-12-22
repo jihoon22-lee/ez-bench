@@ -92,12 +92,15 @@ uv run ez-bench targets link pi 'pics/PICS LLM' --id my-pi
 uv run ez-bench prefetch terminal-bench
 uv run ez-bench prefetch aider-polyglot
 
-# 완전 폐쇄망 반입용 오프라인 번들 생성 및 가져오기
-uv run ez-bench bundle export /tmp/ez-bench-bundle.tar.gz -b ez-sanity -b terminal-bench
+# 폐쇄망용 이미지 포함 번들 생성 및 반입
+uv run ez-bench bundle export /tmp/ez-bench-bundle.tar.gz -b ez-sanity --prepare-images
 uv run ez-bench bundle import /tmp/ez-bench-bundle.tar.gz
+uv run ez-bench doctor --offline -b ez-sanity
 ```
 
 ### 3. 벤치마크 실행 및 리포트
+
+실행 전에 `--dry-run`으로 태스크·시간 및 계측 준비 상태를 확인할 수 있습니다. 새 실행은 과제별 공식 시간 제한을 적용합니다. `--offline`은 미리 반입한 이미지와 모델 프록시가 필요합니다. [폐쇄망 검증과 시간 정책](docs/benchmarks.md)에 상세 예시가 있습니다.
 
 ```bash
 # 내장 오프라인 sanity(3문제)로 어댑터·인증·채점기 사전 점검

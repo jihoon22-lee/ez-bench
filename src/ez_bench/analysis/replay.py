@@ -42,6 +42,9 @@ def reanalyze(store: BenchStore, run_id: str) -> RunRecord:
                     continue
                 try:
                     data = json.loads(report.read_text(encoding="utf-8"))
+                    lock = directory / "lock.json"
+                    if lock.is_file() and not lock.is_symlink():
+                        t.task_checksum = json.loads(lock.read_text("utf-8")).get("task", {}).get("digest")
                     events = finalize_trial(
                         t,
                         directory,

@@ -114,6 +114,8 @@ async def test_harbor_offline_agent_real_docker_roundtrip(
         assert res.termination_reason == reason, res.warnings
         assert res.verifier_status == "valid"
         assert res.metrics.reward == 1.0
+        assert res.diff_status == "workspace", res.warnings
+        assert "calc.py" in res.diff_excerpt and "test_calc.py" not in res.diff_excerpt
         assert res.metrics.turns == res.metrics.completed_turns == 1
         assert store.read_trace_events(run.id, trial.id)[-1]["reason"] == reason
         for root in (paths.trials_dir, paths.traces_dir, paths.db_path.parent):
@@ -135,14 +137,18 @@ async def test_harbor_offline_agent_real_docker_roundtrip(
 async def test_native_metering_docker(tmp_path: Path, harness: HarnessKind):
     """Exercise staged URLs through the real container/host boundary with a fake upstream."""
     import json
+    import subprocess
 
     import httpx
 
+    from ez_bench.artifacts.bundle import image_id, image_ref, prepare_image
     from ez_bench.proxy import MeteringProxyServer
 
     paths = BenchPaths.resolve()
     store = BenchStore(paths)
     proxy = MeteringProxyServer(host="0.0.0.0")
+    offline = harness == HarnessKind.PI
+    prepared = None
     selected = {
         HarnessKind.OPENCODE: "config/opencode/opencode.json",
         HarnessKind.PI: "agent/models.json",
@@ -173,7 +179,9 @@ if "--version" in sys.argv:
     sys.exit()
 text = pathlib.Path("/tmp/ez-bench-profile/PROFILE").read_text()
 assert "synthetic-credential" not in text
-url = re.search(r'http://host[.]docker[.]internal:[0-9]+/t/[a-z0-9_-]+/[A-Za-z0-9_-]+', text)[0]
+if "127.0.0.1:19171" in text:
+    assert [p.name for p in pathlib.Path("/sys/class/net").iterdir()] == ["lo"]
+url = re.search(r'http://(?:host[.]docker[.]internal|127[.]0[.]0[.]1):[0-9]+/t/[a-z0-9_-]+/[A-Za-z0-9_-]+', text)[0]
 data = json.dumps({"model": "chosen", "messages": [{"role":"system","content":"hello"}]}).encode()
 req = urllib.request.Request(url+"/chat/completions", data=data, headers={"Authorization":"Bearer placeholder"})
 assert json.loads(urllib.request.urlopen(req, timeout=8).read())["usage"]["prompt_tokens"] == 87
@@ -183,6 +191,10 @@ print('{"type":"turn_end"}')
         )
         fake.chmod(0o755)
         task = discover_cached_tasks(paths, "ez-sanity")[0]
+        if offline:
+            if not image_id(image_ref(task)):
+                ref = prepare_image(task)
+                prepared = ref, image_id(ref)
         run = RunRecord(
             id="run-fake", name="Fake", preset="sanity", benchmarks=["ez-sanity"], target_ids=["test"]
         )
@@ -211,7 +223,7 @@ print('{"type":"turn_end"}')
             paths=paths,
             store=store,
             proxy=proxy,
-            guardrails=GuardrailConfig(task_timeout_sec=30, strict_metering=True),
+            guardrails=GuardrailConfig(task_timeout_sec=30, strict_metering=True, block_container_internet=offline),
             profile_mode=ProfileMode.STOCK,
             thinking_level=None,
             pin_single_model=True,
@@ -225,3 +237,5 @@ print('{"type":"turn_end"}')
     finally:
         proxy.stop()
         store.close()
+        if prepared and image_id(prepared[0]) == prepared[1]:
+            subprocess.run(["docker", "image", "rm", prepared[0]], check=True)

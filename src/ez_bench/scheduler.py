@@ -7,10 +7,13 @@ import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
+from statistics import median
 from typing import Any
 
+from ez_bench.artifacts.bundle import check_task
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, get_preset
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
+from ez_bench.execution.policy import describe_task
 from ez_bench.execution.targets import select_targets
 from ez_bench.models import (
     ExecutionMode,
@@ -128,6 +131,12 @@ class RunScheduler:
         self, req: RunCreateRequest
     ) -> tuple[list[str], dict[str, list[tuple[str, Path | None]]], int]:
         preset = get_preset(req.preset)
+        if preset is None:
+            raise ValueError("Unknown preset")
+        if req.preset == "custom" and not req.benchmarks:
+            raise ValueError("커스텀 실행에 사용할 벤치마크를 선택하세요.")
+        if len(set(req.benchmarks)) != len(req.benchmarks):
+            raise ValueError("중복 벤치마크입니다.")
         benchmarks = (
             list(req.benchmarks) if req.benchmarks else (list(preset.benchmarks) if preset else ["ez-sanity"])
         )
@@ -137,13 +146,13 @@ class RunScheduler:
         explicit_ids = set(req.task_ids)
 
         for bid in benchmarks:
-            spec = get_benchmark(bid, self.paths)
+            spec = get_benchmark(bid)
             if spec is None:
                 raise ValueError(f"Unknown benchmark: {bid}")
 
             cached = discover_cached_tasks(self.paths, bid)
             limit = req.max_tasks_per_benchmark
-            if limit is None and preset and bid in preset.tasks_per_benchmark:
+            if limit is None and not explicit_ids and preset and bid in preset.tasks_per_benchmark:
                 limit = preset.tasks_per_benchmark[bid]
 
             if cached:
@@ -154,50 +163,117 @@ class RunScheduler:
                 # Generate deterministic virtual task IDs for mock/UI testing
                 count = min(limit or 6, 20)
                 if explicit_ids:
-                    names = sorted(explicit_ids)
+                    names = sorted(explicit_ids)[:limit]
                 else:
                     names = [f"{bid}-task-{i + 1:03d}" for i in range(count)]
                 plan[bid] = [(n, None) for n in names]
             else:
-                # Uncached external dataset: still create task entries if explicit task_ids given, else fail cleanly
-                if explicit_ids:
-                    plan[bid] = [(tid, None) for tid in sorted(explicit_ids)]
-                else:
-                    raise ValueError(
-                        f"Benchmark '{bid}' has no cached tasks in {self.paths.cache_dir / 'datasets' / bid}. "
-                        f"Run `ez-bench prefetch {bid}` or use `ez-sanity` / mock mode."
-                    )
+                raise ValueError(f"{bid}: 데이터셋을 먼저 캐시에 준비하세요.")
+        missing = explicit_ids - {name for items in plan.values() for name, _ in items}
+        if missing:
+            raise ValueError("선택에 포함되지 않은 태스크 · " + ", ".join(sorted(missing)))
+        if not any(plan.values()):
+            raise ValueError("선택된 과제가 없습니다.")
         return benchmarks, plan, repeats
 
+    def plan_run(self, req: RunCreateRequest, targets: list[TargetSpec]) -> tuple[list[TargetSpec], dict]:
+        selected = select_targets(req, targets)
+        benchmarks, plan, repeats = self._resolve_task_plan(req)
+        guard = req.guardrails
+        tasks = []
+        warnings = []
+        blockers = []
+        for bid in benchmarks:
+            for task_id, path in plan[bid]:
+                task = describe_task(bid, task_id, path, guard)
+                if (
+                    guard.block_container_internet
+                    and path
+                    and req.execution_mode == ExecutionMode.HARBOR_OFFLINE
+                ):
+                    ready = check_task(path)
+                    task["image_digest"] = ready["image_digest"]
+                    if not ready["ready"]:
+                        blockers.extend(f"{task_id} · {s}" for s in ready["reasons"])
+                tasks.append(task)
+        seconds = sum(task["effective_timeout_sec"] for task in tasks) * repeats
+        estimates = []
+        target_rows = []
+        for target in selected:
+            concurrency = min(guard.default_concurrency, target.concurrency)
+            measured = self.store.recent_timings(
+                target.id, target.model, req.profile_mode, req.execution_mode
+            )
+            estimate = None
+            if all(len(measured.get(task["benchmark_id"], [])) >= 3 for task in tasks):
+                work = [median(measured[task["benchmark_id"]]) for task in tasks for _ in range(repeats)]
+                lanes = [0.0] * concurrency
+                for w in work:
+                    lanes[lanes.index(min(lanes))] += w
+                estimate = round(max(lanes), 1)
+                estimates.append(estimate)
+            if req.execution_mode == ExecutionMode.HARBOR_OFFLINE and (
+                not guard.use_metering_proxy or not target.proxy_ready
+            ):
+                message = f"{target.name} · 공통 네트워크 계측 불가"
+                (blockers if guard.block_container_internet else warnings).append(message)
+            target_rows.append(
+                {
+                    "id": target.id,
+                    "name": target.name,
+                    "harness": target.harness,
+                    "model": target.model,
+                    "thinking_level": target.thinking_level,
+                    "concurrency": concurrency,
+                    "proxy_ready": target.proxy_ready,
+                    "estimated_duration_sec": estimate,
+                    "provider_version": target.provider_version,
+                    "binary_digest": target.binary_digest,
+                    "config_digest": target.config_digest,
+                }
+            )
+        return selected, {
+            "benchmarks": benchmarks,
+            "repeats": repeats,
+            "tasks": tasks,
+            "targets": target_rows,
+            "total_trials": len(tasks) * len(selected) * repeats,
+            "agent_budget_sec": seconds * len(selected),
+            "estimated_duration_sec": max(estimates) if len(estimates) == len(selected) else None,
+            "warnings": warnings,
+            "blockers": blockers,
+            "ready": not blockers,
+            "observational_limits": ["max_tokens", "max_turns", "tpm_limit"],
+        }
+
     def create_run(self, req: RunCreateRequest, targets: list[TargetSpec]) -> RunRecord:
-        """Create run + pending trial matrix in SQLite (checkpoint ready)."""
-        selected_targets = select_targets(req, targets)
-        benchmarks, task_plan, repeats = self._resolve_task_plan(req)
+        """Use exactly the same task selection and validation as preview."""
+        selected_targets, preview = self.plan_run(req, targets)
+        if not preview["ready"]:
+            raise ValueError(" / ".join(preview["blockers"][:5]))
+        benchmarks, repeats = preview["benchmarks"], preview["repeats"]
         run_id = f"run-{uuid.uuid4().hex[:10]}"
         run_name = (
             req.name.strip() or f"{req.preset} · {len(selected_targets)} targets × {len(benchmarks)} benches"
         )
 
         trials: list[TrialRecord] = []
-        for bid in benchmarks:
-            for task_id, _ in task_plan[bid]:
-                for tgt in selected_targets:
-                    for rep in range(repeats):
-                        trial_id = f"{run_id}-{uuid.uuid4().hex[:8]}"
-                        trials.append(
-                            TrialRecord(
-                                id=trial_id,
-                                metrics_version=2,
-                                run_id=run_id,
-                                target_id=tgt.id,
-                                harness=tgt.harness,
-                                model=tgt.model,
-                                benchmark_id=bid,
-                                task_id=task_id,
-                                repeat_index=rep,
-                                status=TrialStatus.PENDING,
-                            )
+        for item in preview["tasks"]:
+            for tgt in selected_targets:
+                for rep in range(repeats):
+                    trials.append(
+                        TrialRecord(
+                            id=f"{run_id}-{uuid.uuid4().hex[:12]}",
+                            metrics_version=2,
+                            run_id=run_id,
+                            target_id=tgt.id,
+                            harness=tgt.harness,
+                            model=tgt.model,
+                            repeat_index=rep,
+                            status=TrialStatus.PENDING,
+                            **{k: v for k, v in item.items() if k in TrialRecord.model_fields},
                         )
+                    )
 
         run = RunRecord(
             id=run_id,
@@ -359,6 +435,10 @@ class RunScheduler:
                                     "attempt",
                                     "task_checksum",
                                     "effective_timeout_sec",
+                                    "dataset_version",
+                                    "network_policy",
+                                    "image_digest",
+                                    "task_timeout_sec",
                                 )
                             }
                         )
