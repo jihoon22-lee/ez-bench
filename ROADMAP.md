@@ -1,0 +1,43 @@
+# 로드맵
+
+진행 중인 릴리스의 계획, Phase별 검증 결과, 결정과 한계를 이 문서에 기록합니다. 남은 작업은 [이슈](https://github.com/jihoon22-lee/ez-bench/issues)로 관리하며, 일부러 남긴 한계는 각 릴리스 절의 '한계'에 그대로 기록합니다.
+
+## v0.1.0 · Harbor 오프라인 멀티하네스 벤치마크 플랫폼 초기 릴리스
+
+### Phase 1 · 핵심 엔진, `ez-code` 하이브리드 연동, 오프라인 ELF 어댑터 및 계측 프록시
+
+- **독립 아키텍처 및 데이터 격리 (`config.py`, `storage.py`, `redaction.py`)**: `ez-code`와 저장소·릴리스·CI를 분리하고 모든 런타임 SQLite WAL DB·JSONL 트레이스·데이터셋 캐시를 소스 저장소 밖(`~/.local/share/ez-bench` 또는 `EZ_BENCH_DATA_DIR`)에 보관한다. Authorization·Cookie 헤더, Bearer/API 키, JWT, URL 자격증명을 자동 마스킹한다.
+- **`ez-code` 하이브리드 타깃 로더 (`ez_code_loader.py`)**: `$EZ_CODE_INSTANCE_ROOT/providers.json` 읽기 전용 정적 임포트(실제 OS 홈 폴백 포함), 실행 중 `ez-code` Daemon 실시간 조회, 독립 `targets.yaml` 오버라이드, 로컬 ELF 바이너리 최대 GLIBC 버전(`readelf -V`) 자동 검사를 구현했다.
+- **Harbor 0.31.0 오프라인 ELF 어댑터 (`adapters/harness.py`, `adapters/harbor_agent.py`)**: 인터넷 패키지 설치 없이 호스트의 `opencode`·`pi`·`omp` 단일 ELF 바이너리(`GLIBC_2.17`)를 컨테이너에 주입한다. `stock`(순정 격리: 모델/인증 최소 스테이징, OpenCode 사용자 플러그인·MCP 키 제거, Pi `--no-extensions --no-mcp --no-skills --no-context-files`, OMP `--no-extensions`)과 `user`(실사용 스냅샷) 프로필을 분리하고, `pin_single_model=true` 시 OMP의 `--smol`/`--slow`/`--plan`/`--offline`/`--no-prewalk`/`--no-judge`/`--no-spotlight`를 강제 고정한다.
+- **호스트 투명 계측·인증 브리지 프록시 (`proxy.py`)**: `/t/<trial_id>` 경로별 역프록시로 SSE 스트리밍·비스트리밍 요청의 TTFT, tok/s, 입출력·캐시 토큰, 턴당 시스템 프롬프트·도구 스키마 크기(harness tax), 429·5xx·재시도를 3개 하네스 공통 기준으로 계측한다.
+- **스케줄러·가드레일·자동 오류 분리 (`scheduler.py`, `failure_classifier.py`, `server.py`, `cli.py`)**: 타깃별 동시성·RPM 제한·지수 백오프, 일시정지·재개·중단·서버 재시작 복구, `infra_*` vs `model_*` 자동 분류 및 `retry --infra-only`를 구현하고 웹 REST/SSE API와 100% 동등한 Typer CLI를 제공한다.
+
+### Phase 2 · 6대 벤치마크 공식 레지스트리 정렬, 층화 통계, 나란히 Diff 뷰어 및 에어갭 번들
+
+- **Harbor 공식 레지스트리 정렬 및 층화 샘플링 (`catalog.py`, `sampling.py`)**: Harbor 공식 `registry.json`에서 확인한 6대 벤치마크(`terminal-bench@2.0`, `aider-polyglot@1.0`, `swebench-verified@1.0`, `swebench_multilingual@1.0`, `swebenchpro@1.0`, `featurebench@1.0`, `livecodebench@6.0`)와 내장 `ez-sanity`를 정렬하고, 중첩 `--export` 디렉터리 탐색과 `task.toml` 메타데이터·언어·레포 기반 결정적 시드(42) 층화 샘플링을 구현했다.
+- **확장 통계 엔진 및 단일 HTML 리포트 (`stats.py`, `report.py`)**: Wilson 95% 신뢰구간, unbiased `pass@k`, `mean@k`, 태스크 표준편차, Paired Bootstrap 95% Delta CI(2,000 리샘플), exact McNemar p-value, `p50`/`p95` 소요 시간·TTFT, `tokens/solved`를 계산하고 외부 CDN 0의 단일 정적 HTML 리포트로 내보낸다.
+- **`ez-code` Daemon 경유 모드 & 에어갭 번들 (`runner.py`, `server.py`)**: 살아있는 `ez-code` Daemon을 통해 세션을 생성·실행·채점하는 `ExecutionMode.EZ_CODE_DAEMON`과 오프라인 `.tar.gz` 데이터셋·Docker 이미지 번들 Export/Import CLI·API를 구현했다.
+- **CDN 0 React/TypeScript 웹 콕핏 (`web/`)**: 타깃·프리셋 런처, 실시간 SSE 모니터, 벤치마크 필터 탭, Wilson 95% CI 시각화 바, Paired Bootstrap/McNemar 표, 태스크별 타깃 나란히 Diff·채점기·트레이스 비교 뷰어(`SideBySideCompare.tsx`), 에어갭 번들 관리 UI를 구축했다.
+
+### 검증 결과 (`v0.1.0`)
+
+- **자동화 테스트·린트·빌드**: `ruff check` 오류 0건, `pytest` **17/17 통과**(실제 Harbor 0.31.0 + Docker `EzBenchOfflineAgent` E2E, 투명 계측 프록시 SSE/JSON/429 테스트, 모의 `ez-code` Daemon E2E, 층화 샘플링, Bootstrap/McNemar 통계, 비밀값 마스킹, 에어갭 번들 왕복 포함), `tsc --noEmit` 오류 0건, Vite 프로덕션 번들(`web/dist`, CDN 요청 0건) 통과.
+- **Harbor 공식 데이터셋 Prefetch 실검증**: `terminal-bench@2.0`(89문제) 및 `aider-polyglot@1.0`(225문제) 로컬 캐시 다운로드·층화 추출(6개 언어 각 2문제 균형 추출) 확인.
+- **실모델 검증 (`pics/PICS LLM` · `ez-sanity` 3문제 × 3하네스 = 9트라이얼, `stock` 순정 격리, OMP 단일 모델 고정)**:
+  - **전량 통과 (9/9 · 인프라 오류 0건, 총 2분 30초)**:
+    - `OpenCode · pics/PICS LLM`: 3/3 통과, 평균 44.6s, 평균 14.0턴, 평균 12,622 토큰, 툴 오류율 13.0%, 편집 오류율 0.0%.
+    - `OMP · pics/PICS LLM`: 3/3 통과, 평균 49.1s, 평균 18.7턴, 평균 19,510 토큰(높은 캐시 적중), 툴 오류율 0.0%, 편집 오류율 0.0%.
+    - `Pi · pics/PICS LLM`: 3/3 통과, 평균 48.4s, 평균 25.3턴, 평균 28,416 토큰, 툴 오류율 20.8%, 편집 오류율 0.0%.
+- **격리 웹 UI 실화면 검증 (Playwright headless Chromium)**: 데스크톱(`1440×900`) 3개 화면(런처·매트릭스·나란히 Diff) 및 모바일(`390×844`) 화면에서 가로 넘침 `0px`, 콘솔 오류 `0건`, 외부 CDN 요청 `0건` 확인.
+
+### 알려진 한계 (`v0.1.0`)
+
+- **Alpine/musl 컨테이너**: 호스트 `opencode`·`pi`·`omp` ELF 바이너리는 `GLIBC_2.17` 기반이므로 musl 전용 이미지에서는 실행 전 경고(`libc_warning`)를 남기며 `gcompat` 또는 별도 호환 레이어가 필요하다(현재 검증된 `terminal-bench@2.0` 및 `aider-polyglot@1.0` 주요 이미지는 모두 Ubuntu/Debian glibc 기반).
+- **네이티브 설정 직접 통신 시 프록시 지표**: `opencode.json`/`models.json`/`models.yml`에 하드코딩된 업스트림 URL을 그대로 사용할 때는 호스트 계측 프록시를 우회해 하네스 JSON 로그 지표(`metering_source="harness_json"`)로 수집된다. 3개 하네스 공통 TTFT·하네스 세금까지 프록시로 잡으려면 타깃의 `base_url`을 지정하거나 스테이징 시 업스트림 URL을 호스트 프록시로 리라이트하는 기능(v0.2.0 예정)이 필요하다.
+- **본게임 대형 스위트 검증**: `terminal-bench@2.0` 10문제 중간 실행(13/30 완료 시점 `Pi 5/6`, `OpenCode 1/4`, `OMP 0/3`, 인프라 오류 0)까지 동작을 확인했으며, 전체 10문제·`aider-polyglot` 12문제 완주 및 SWE-bench/FeatureBench 실모델 벤치마크는 후속 검증으로 이어간다.
+
+## 향후 계획 (`v0.2.0` 후보)
+
+- 스테이징된 `opencode.json` · `models.json` · `models.yml` 내 커스텀 provider `baseURL`을 호스트 투명 계측 프록시로 자동 리라이트(인증 헤더 유지 + 100% 프록시 TTFT·하네스 세금 계측).
+- CLI `ez-bench run`에 `--max-tasks`·`--task-id` 플래그 추가 및 시계열(버전/날짜별) 추세 비교 대시보드.
+- `codex` · `claude` · Raw OpenAI API 기준선 어댑터의 실Docker E2E 검증 확장.

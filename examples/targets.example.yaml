@@ -1,0 +1,52 @@
+# ez-bench standalone target configuration example
+# Copy to ~/.config/ez-bench/targets.yaml (or $EZ_BENCH_CONFIG_DIR/targets.yaml)
+# IMPORTANT: Never store raw API keys or tokens here; specify env var names only.
+
+targets:
+  - id: pics-opencode
+    name: "OpenCode · pics/PICS LLM"
+    harness: opencode
+    model: "pics/PICS LLM"
+    executable: "/home/user/.opencode/bin/opencode"
+    profile_dir: "/home/user/.local/share/ez-code-dev/profiles/opencode"
+    native_config: "/home/user/.config/opencode/opencode.json"
+    profile_mode: stock
+    pin_single_model: true
+    concurrency: 1
+    rpm_limit: 20
+    notes: "사내 모델 OpenCode V2 순정 격리 비교"
+
+  - id: pics-pi
+    name: "Pi · pics/PICS LLM"
+    harness: pi
+    model: "pics/PICS LLM"
+    executable: "/home/user/.local/bin/pi"
+    profile_dir: "/home/user/.pi/agent"
+    profile_mode: stock
+    pin_single_model: true
+    concurrency: 1
+    rpm_limit: 20
+    notes: "사내 모델 Pi 순정 격리 비교"
+
+  - id: pics-omp
+    name: "OMP · pics/PICS LLM"
+    harness: omp
+    model: "pics/PICS LLM"
+    executable: "/home/user/.local/bin/omp"
+    profile_dir: "/home/user/.omp/agent"
+    profile_mode: stock
+    pin_single_model: true
+    concurrency: 1
+    rpm_limit: 20
+    notes: "사내 모델 OMP 단일 모델 고정 비교"
+
+  - id: openai-compat-proxied
+    name: "OpenCode · Local vLLM (Proxy Metered)"
+    harness: opencode
+    model: "openai/qwen3-coder-32b"
+    base_url: "http://host.docker.internal:8000/v1"
+    api_key_env: "LOCAL_LLM_API_KEY"
+    profile_mode: stock
+    thinking_level: "medium"
+    concurrency: 2
+    notes: "호스트 투명 계측 프록시로 TTFT·tok/s·하네스 세금 정밀 측정"

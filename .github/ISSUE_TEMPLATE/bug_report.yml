@@ -1,0 +1,35 @@
+name: 버그 리포트
+description: ez-bench 어댑터, 프록시, 스케줄러, 웹 대시보드 결함을 제보합니다.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "**주의**: API 키, 사내 토큰, Authorization 헤더 원문은 절대 첨부하지 마세요."
+  - type: textarea
+    id: summary
+    attributes:
+      label: 증상 및 재현 절차
+      placeholder: 실행한 명령(또는 웹 UI 조작), 예상 동작, 실제 오류를 적어 주세요.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 환경 정보
+      placeholder: "예: Ubuntu 24.04 WSL2, Docker 29.10, opencode 2.6.3 / pi 1.10.0 / omp 19.8.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: 관련 영역
+      options:
+        - Harbor 오프라인 ELF 어댑터 (opencode / pi / omp)
+        - 호스트 투명 계측 프록시 / 사내 CA·프록시
+        - 스케줄러 / 가드레일 / 오류 분류
+        - 통계 엔진 / 정적 HTML 리포트
+        - 웹 대시보드 (React/Vite)
+        - 프리페치 / 에어갭 번들
+        - ez-code 연동
+    validations:
+      required: true

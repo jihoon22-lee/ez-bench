@@ -1,0 +1,318 @@
+"""Core Pydantic domain models for ez-bench."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class HarnessKind(StrEnum):
+    OPENCODE = "opencode"
+    PI = "pi"
+    OMP = "omp"
+    CODEX = "codex"
+    CLAUDE = "claude"
+    CUSTOM = "custom"
+
+
+class ProfileMode(StrEnum):
+    STOCK = "stock"
+    USER = "user"
+
+
+class ExecutionMode(StrEnum):
+    HARBOR_OFFLINE = "harbor_offline"
+    EZ_CODE_DAEMON = "ez_code_daemon"
+    MOCK = "mock"
+
+
+class RunStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class TrialStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    PASSED = "passed"
+    FAILED = "failed"
+    INFRA_ERROR = "infra_error"
+    CANCELLED = "cancelled"
+    SKIPPED = "skipped"
+
+
+class FailureCategory(StrEnum):
+    NONE = "none"
+    INFRA_RATE_LIMIT = "infra_rate_limit"
+    INFRA_UPSTREAM = "infra_upstream"
+    INFRA_AUTH = "infra_auth"
+    INFRA_PROXY = "infra_proxy"
+    INFRA_CONTAINER = "infra_container"
+    INFRA_UNKNOWN = "infra_unknown"
+    MODEL_TEST_FAIL = "model_test_fail"
+    MODEL_EDIT_ERROR = "model_edit_error"
+    MODEL_LOOP = "model_loop"
+    MODEL_TIMEOUT = "model_timeout"
+    MODEL_TOOL_ERROR = "model_tool_error"
+    MODEL_RUNTIME_ERROR = "model_runtime_error"
+
+    @property
+    def is_infra(self) -> bool:
+        return self.value.startswith("infra_")
+
+    @property
+    def is_model(self) -> bool:
+        return self.value.startswith("model_")
+
+
+class TargetSpec(BaseModel):
+    """A concrete (Harness x Model) evaluation target."""
+
+    id: str
+    name: str
+    harness: HarnessKind
+    model: str
+    executable: str = ""
+    source: str = "yaml"  # ez_code_static | ez_code_daemon | yaml | cli
+    ez_code_provider_id: str | None = None
+    profile_dir: str | None = None
+    native_config: str | None = None
+    env_paths: dict[str, str] = Field(default_factory=dict)
+    allow_env: list[str] = Field(default_factory=list)
+    base_url: str | None = None
+    api_key_env: str | None = None
+    thinking_level: str | None = None
+    profile_mode: ProfileMode = ProfileMode.STOCK
+    pin_single_model: bool = True
+    concurrency: int = Field(default=2, ge=1, le=32)
+    rpm_limit: int | None = Field(default=None, ge=1)
+    tpm_limit: int | None = Field(default=None, ge=1000)
+    extra_args: list[str] = Field(default_factory=list)
+    available_models: list[str] = Field(default_factory=list)
+    binary_exists: bool = False
+    binary_glibc_max: str | None = None
+    notes: str = ""
+
+
+class BenchmarkSpec(BaseModel):
+    """Definition of a coding or agentic benchmark in the ez-bench catalog."""
+
+    id: str
+    name: str
+    family: str
+    harbor_dataset: str
+    version: str = "latest"
+    phase: int = 1
+    description: str = ""
+    languages: list[str] = Field(default_factory=list)
+    default_timeout_sec: int = 600
+    total_tasks_estimate: int = 0
+    metrics_focus: list[str] = Field(default_factory=list)
+    local_builtin: bool = False
+    cached: bool = False
+    cached_task_count: int = 0
+
+
+class PresetSpec(BaseModel):
+    """Preconfigured execution tier."""
+
+    id: str
+    name: str
+    description: str
+    benchmarks: list[str]
+    tasks_per_benchmark: dict[str, int] = Field(default_factory=dict)
+    repeats: int = 1
+    target_total_tasks: int = 0
+    recommended_use: str = ""
+
+
+class GuardrailConfig(BaseModel):
+    """Safety, budget, rate-limit, and isolation controls."""
+
+    task_timeout_sec: int = Field(default=600, ge=10, le=7200)
+    max_turns: int = Field(default=60, ge=1, le=500)
+    max_tokens: int = Field(default=500_000, ge=1_000, le=20_000_000)
+    default_concurrency: int = Field(default=2, ge=1, le=32)
+    max_infra_retries: int = Field(default=3, ge=0, le=10)
+    backoff_base_sec: float = Field(default=5.0, ge=0.1, le=120.0)
+    backoff_max_sec: float = Field(default=120.0, ge=1.0, le=900.0)
+    block_container_internet: bool = True
+    use_metering_proxy: bool = True
+
+
+class RunCreateRequest(BaseModel):
+    """Request to create and launch a benchmark matrix run."""
+
+    name: str = ""
+    target_ids: list[str] = Field(min_length=1)
+    preset: str = "sanity"
+    benchmarks: list[str] = Field(default_factory=list)
+    task_ids: list[str] = Field(default_factory=list)
+    max_tasks_per_benchmark: int | None = Field(default=None, ge=1)
+    repeats: int | None = Field(default=None, ge=1, le=10)
+    profile_mode: ProfileMode = ProfileMode.STOCK
+    thinking_level: str | None = None
+    pin_single_model: bool = True
+    execution_mode: ExecutionMode = ExecutionMode.HARBOR_OFFLINE
+    guardrails: GuardrailConfig = Field(default_factory=GuardrailConfig)
+    notes: str = ""
+
+
+class TrialMetrics(BaseModel):
+    """Unified accuracy + harness efficiency telemetry for one trial."""
+
+    passed: bool = False
+    reward: float = 0.0
+    duration_sec: float = 0.0
+    ttft_ms: float | None = None
+    tokens_per_sec: float | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    prompt_bytes_total: int = 0
+    system_prompt_bytes: int = 0  # "harness tax" proxy
+    turns: int = 0
+    tool_calls: int = 0
+    tool_errors: int = 0
+    edit_calls: int = 0
+    edit_errors: int = 0
+    http_requests: int = 0
+    http_retries: int = 0
+    http_429_count: int = 0
+    http_5xx_count: int = 0
+    cost_usd: float = 0.0
+    metering_source: str = "harness_json"  # proxy | harness_json | hybrid
+
+
+class TrialRecord(BaseModel):
+    """Persistent state of a single (target, benchmark, task, repeat) execution."""
+
+    id: str
+    run_id: str
+    target_id: str
+    harness: HarnessKind
+    model: str
+    benchmark_id: str
+    task_id: str
+    repeat_index: int = 0
+    status: TrialStatus = TrialStatus.PENDING
+    failure_category: FailureCategory = FailureCategory.NONE
+    failure_reason: str = ""
+    attempt: int = 0
+    metrics: TrialMetrics = Field(default_factory=TrialMetrics)
+    trace_path: str | None = None
+    diff_excerpt: str = ""
+    verifier_output: str = ""
+    started_at: str | None = None
+    finished_at: str | None = None
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class RunRecord(BaseModel):
+    """Persistent state of a benchmark matrix run."""
+
+    id: str
+    name: str
+    status: RunStatus = RunStatus.QUEUED
+    preset: str
+    benchmarks: list[str]
+    target_ids: list[str]
+    targets_snapshot: list[TargetSpec] = Field(default_factory=list)
+    repeats: int = 1
+    profile_mode: ProfileMode = ProfileMode.STOCK
+    thinking_level: str | None = None
+    pin_single_model: bool = True
+    execution_mode: ExecutionMode = ExecutionMode.HARBOR_OFFLINE
+    guardrails: GuardrailConfig = Field(default_factory=GuardrailConfig)
+    notes: str = ""
+    total_trials: int = 0
+    completed_trials: int = 0
+    passed_trials: int = 0
+    failed_trials: int = 0
+    infra_error_trials: int = 0
+    created_at: str = Field(default_factory=utc_now_iso)
+    started_at: str | None = None
+    finished_at: str | None = None
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class CellStats(BaseModel):
+    """Aggregated statistics for one (target_id, benchmark_id) matrix cell."""
+
+    target_id: str
+    target_name: str
+    harness: HarnessKind
+    model: str
+    benchmark_id: str
+    total_trials: int = 0
+    evaluated_trials: int = 0  # excludes infra_error for clean model quality
+    passed_trials: int = 0
+    model_failed_trials: int = 0
+    infra_error_trials: int = 0
+    pass_rate: float = 0.0
+    wilson_low: float = 0.0
+    wilson_high: float = 0.0
+    mean_at_k: float = 0.0
+    pass_at_1: float = 0.0
+    task_std: float = 0.0
+    avg_duration_sec: float = 0.0
+    p50_duration_sec: float = 0.0
+    p95_duration_sec: float = 0.0
+    avg_ttft_ms: float | None = None
+    p50_ttft_ms: float | None = None
+    p95_ttft_ms: float | None = None
+    avg_tokens_per_sec: float | None = None
+    avg_total_tokens: float = 0.0
+    tokens_per_solved: float | None = None
+    avg_system_prompt_bytes: float = 0.0
+    avg_turns: float = 0.0
+    tool_error_rate: float = 0.0
+    edit_error_rate: float = 0.0
+    total_cost_usd: float = 0.0
+    failure_breakdown: dict[str, int] = Field(default_factory=dict)
+
+
+class PairwiseComparison(BaseModel):
+    """Paired McNemar + Bootstrap 95% CI comparison between two targets on shared tasks."""
+
+    target_a: str
+    target_b: str
+    benchmark_id: str
+    shared_tasks: int
+    a_pass_rate: float
+    b_pass_rate: float
+    delta_pass_rate: float
+    delta_ci_low: float = 0.0
+    delta_ci_high: float = 0.0
+    both_pass: int
+    a_only_pass: int
+    b_only_pass: int
+    both_fail: int
+    mcnemar_p_value: float
+    significant_005: bool
+
+
+class ComparisonMatrix(BaseModel):
+    """Full comparison summary returned to the dashboard and HTML exporter."""
+
+    run_id: str
+    run_name: str
+    preset: str
+    status: RunStatus
+    cells: list[CellStats] = Field(default_factory=list)
+    overall_by_target: list[CellStats] = Field(default_factory=list)
+    pairwise: list[PairwiseComparison] = Field(default_factory=list)
+    task_matrix: list[dict[str, Any]] = Field(default_factory=list)
+    generated_at: str = Field(default_factory=utc_now_iso)

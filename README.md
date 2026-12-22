@@ -1,0 +1,123 @@
+# ez-bench
+
+**ez-bench**는 실제 서빙되는 사내·로컬·무료/상용 모델과 코딩 에이전트 하네스(`opencode`, `pi`, `omp`)의 **결합 성능(실전 코딩·에이전트 수행력 + 하네스 효율성)**을 격리된 Harbor Docker 샌드박스에서 공정하고 재현 가능하게 비교·측정하는 독립 벤치마크 플랫폼입니다.
+
+[v0.1.0 릴리스 노트](release-notes/v0.1.0.md) · [로드맵 및 검증 기록](ROADMAP.md) · [아키텍처](docs/architecture.md) · [벤치마크 카탈로그](docs/benchmarks.md) · [개발 지침](AGENTS.md)
+
+## 왜 ez-bench인가?
+
+같은 LLM이라도 **서빙 환경(양자화·컨텍스트·툴콜 파서) + 에이전트 하네스(시스템 프롬프트·편집 도구·서브에이전트 루프)** 조합에 따라 실전 통과율·턴 수·토큰 소모·도구 오류율이 크게 달라집니다. `ez-bench`는 외부 벤치마크 점수에 의존하지 않고, **내가 실제로 쓰는 하네스 바이너리와 서빙 모델 조합**을 표준 벤치마크 위에서 직접 측정합니다.
+
+## v0.1.0 핵심 기능
+
+- **`ez-code` 하이브리드 연동 (읽기 전용)** · `$EZ_CODE_INSTANCE_ROOT/providers.json` 정적 임포트 + 실행 중인 `ez-code` Daemon 실시간 모델 조회 + 독립 `targets.yaml` 오버라이드와 선택적 `ez-code` Daemon 경유 실행(`ExecutionMode.EZ_CODE_DAEMON`)을 지원합니다.
+- **Harbor 0.31.0 백엔드 + 오프라인 ELF 어댑터** · 컨테이너 내부에서 외부 인터넷으로 CLI를 설치하지 않고, 호스트의 `opencode` · `pi` · `omp` 단일 ELF 바이너리(`GLIBC_2.17`)를 오프라인 주입합니다.
+- **하네스 공정성 통제** · 기본 `stock`(순정 격리: 사용자 스킬·플러그인·확장·MCP 제외, 모델·인증 정의만 최소 스테이징)과 `user`(실사용 프로필 스냅샷) 모드를 분리하고, `omp`의 보조 모델(`--smol`·`--slow`·`--plan`)까지 대상 모델에 강제 고정(`--offline`·`--no-prewalk`·`--no-judge`·`--no-spotlight`)합니다.
+- **호스트 투명 계측 프록시 + JSON 이중 수집** · `/t/<trial_id>` 경로 기반 역프록시로 3개 하네스 공통 TTFT(평균·p95), tok/s, 입출력·캐시 토큰, 해결당 토큰(`tokens/solved`), 턴당 시스템 프롬프트 오버헤드(harness tax), 툴콜·편집 오류율, 429·5xx 재시도를 계측합니다.
+- **6대 벤치마크 · 5단 프리셋 · 결정적 층화 샘플링** · Harbor 공식 레지스트리의 6대 벤치마크(`terminal-bench@2.0`, `aider-polyglot@1.0`, `swebench-verified@1.0`, `swebench_multilingual@1.0`, `swebenchpro@1.0`, `featurebench@1.0`, `livecodebench@6.0`)와 내장 오프라인 `ez-sanity`를 `sanity` · `balanced` · `precision` · `deep` · `custom` 프리셋으로 실행합니다.
+- **통계 신뢰도 & 자동 오류 분리** · Wilson 95% 신뢰구간, unbiased `pass@k`, `mean@k`, Paired Bootstrap 95% Delta CI, exact McNemar p-value를 계산하며, 인프라 장애(`infra_*`)와 모델 실패(`model_*`)를 자동 분리해 `retry --infra-only`로 인프라 오류만 재시도합니다.
+- **폐쇄망 사전 캐싱 · 에어갭 번들 · 풀 컨트롤 웹 콕핏 (CDN 0)** · `prefetch` 사전 캐시와 `bundle export/import` `.tar.gz` 반입, 실시간 SSE 모니터링·나란히 Diff/트레이스 비교가 가능한 CDN 0 React/TypeScript 웹 대시보드, 단일 정적 HTML 리포트 내보내기를 제공합니다.
+
+## 아키텍처 개요
+
+```mermaid
+flowchart TB
+  subgraph SRC["타깃 소스 (읽기 전용)"]
+    EZ["ez-code providers.json / Daemon API"]
+    YAML["~/.config/ez-bench/targets.yaml"]
+  end
+  subgraph CORE["ez-bench (Python uv · FastAPI · SQLite WAL)"]
+    API["REST + SSE API & CLI"]
+    SCHED["매트릭스 스케줄러 (동시성 · 백오프 · 재개 · 층화 샘플링)"]
+    PXY["호스트 투명 계측·인증 브리지 프록시"]
+    STAT["통계(Wilson · Bootstrap · McNemar) & infra/model 분류"]
+  end
+  subgraph SANDBOX["Harbor Docker 격리 샌드박스"]
+    AGT["EzBenchOfflineAgent (로컬 ELF 마운트 · stock/user)"]
+    VER["6대 벤치마크 + 공식 채점기"]
+  end
+  UI["React/TS 웹 콕핏 (CDN 0) & 정적 HTML 리포트"]
+  SRC --> SCHED
+  API <--> UI
+  API --> SCHED
+  SCHED --> AGT
+  AGT <--> VER
+  AGT <--> PXY
+  PXY --> STAT
+  VER --> STAT
+  STAT --> API
+```
+
+자세한 프로토콜·프록시·실패 분류·통계 공식은 [docs/architecture.md](docs/architecture.md)를 참고하세요.
+
+## 설치 및 빠른 시작
+
+지원 환경은 Linux(x86_64, Ubuntu 24.04 / WSL2 검증)이며 Python 3.12+, `uv`, `bun`(프런트 빌드 시), Docker가 필요합니다.
+
+```bash
+git clone https://github.com/jihoon22-lee/ez-bench.git
+cd ez-bench
+make setup
+make build
+```
+
+### 1. 타깃·벤치마크·프리셋 확인
+
+```bash
+uv run ez-bench targets list
+uv run ez-bench benchmarks list
+uv run ez-bench presets
+```
+
+커스텀 타깃 정의 예제는 [examples/targets.example.yaml](examples/targets.example.yaml)을 참고해 `~/.config/ez-bench/targets.yaml`에 작성합니다(API 키 원문이 아닌 환경변수 이름만 기록합니다).
+
+### 2. 데이터셋 사전 캐싱 및 에어갭 번들
+
+```bash
+# 온라인/사내 프록시 환경에서 사전 캐싱
+uv run ez-bench prefetch terminal-bench
+uv run ez-bench prefetch aider-polyglot
+
+# 완전 폐쇄망 반입용 오프라인 번들 생성 및 가져오기
+uv run ez-bench bundle export /tmp/ez-bench-bundle.tar.gz -b ez-sanity -b terminal-bench
+uv run ez-bench bundle import /tmp/ez-bench-bundle.tar.gz
+```
+
+### 3. 벤치마크 실행 및 리포트
+
+```bash
+# 내장 오프라인 sanity(3문제)로 어댑터·인증·채점기 사전 점검
+uv run ez-bench run -t local:opencode -t local:pi -t local:omp -p sanity --mode harbor_offline
+
+# LLM 비용 없이 전체 UI/통계/재시도 파이프라인 점검 (Mock 모드)
+uv run ez-bench run -t local:opencode -t local:pi -t local:omp -p balanced --mode mock
+
+# 인프라 오류(429/5xx/프록시/컨테이너)만 선택 재실행
+uv run ez-bench retry <run_id> --infra-only
+
+# 외부 CDN 없는 단일 HTML 리포트 생성
+uv run ez-bench report <run_id> -o /tmp/report.html
+```
+
+### 4. 웹 대시보드 실행 (PC & 모바일 Tailnet)
+
+```bash
+# 로컬 PC 전용
+uv run ez-bench serve --host 127.0.0.1 --port 8785
+
+# 사내망 / Tailnet 모바일 접속 (신뢰된 사설망 내부에서만 사용)
+uv run ez-bench serve --host 0.0.0.0 --port 8785
+
+# Tailscale HTTPS 프록시(tailnet only) 선택 등록
+sudo tailscale serve --bg --https=8785 http://127.0.0.1:8785
+```
+
+## 데이터 저장과 보안
+
+- 모든 런타임 데이터(SQLite DB, 마스킹된 JSONL 트레이스, Harbor 트라이얼 로그, 데이터셋 캐시, HTML 리포트)는 소스 저장소 밖 `~/.local/share/ez-bench`(또는 `EZ_BENCH_DATA_DIR`)에 저장됩니다.
+- 설정 파일은 `~/.config/ez-bench/targets.yaml`(또는 `EZ_BENCH_CONFIG_DIR`)을 사용합니다.
+- 보안 정책과 비밀값 마스킹 규칙은 [SECURITY.md](SECURITY.md)를 확인하세요.
+
+## 라이선스
+
+[MIT License](LICENSE)

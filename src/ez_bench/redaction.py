@@ -1,0 +1,81 @@
+"""Secret, credential, and PII redaction for traces, logs, and persisted metadata."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+SENSITIVE_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "cookie",
+        "set-cookie",
+        "x-csrf-token",
+        "x-session-token",
+    }
+)
+
+SENSITIVE_KEY_PATTERN = re.compile(
+    r"(api[_-]?key|secret|token|password|passwd|credential|cookie|authorization|private[_-]?key)",
+    re.IGNORECASE,
+)
+
+# Common credential shapes (OpenAI, Anthropic, GitHub, Slack, Google, Bearer, JWT, URL creds)
+SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(basic\s+)[A-Za-z0-9+/=]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@"), r"\1***:***@"),
+)
+
+
+def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Mask known token formats and any explicitly supplied secret literals."""
+    if not text:
+        return text
+    out = text
+    for secret in extra_secrets:
+        if secret and len(secret) >= 6:
+            out = out.replace(secret, "[REDACTED]")
+    for pattern, repl in SECRET_VALUE_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def redact_headers(headers: dict[str, str], extra_secrets: tuple[str, ...] = ()) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for k, v in headers.items():
+        if k.lower() in SENSITIVE_HEADER_NAMES or SENSITIVE_KEY_PATTERN.search(k):
+            clean[k] = "[REDACTED]"
+        else:
+            clean[k] = redact_text(str(v), extra_secrets)
+    return clean
+
+
+def redact_obj(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
+    """Recursively redact nested JSON-like structures."""
+    if isinstance(value, str):
+        return redact_text(value, extra_secrets)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            if ks.lower() in SENSITIVE_HEADER_NAMES or SENSITIVE_KEY_PATTERN.search(ks):
+                out[ks] = "[REDACTED]"
+            else:
+                out[ks] = redact_obj(v, extra_secrets)
+        return out
+    if isinstance(value, list):
+        return [redact_obj(item, extra_secrets) for item in value]
+    if isinstance(value, tuple):
+        return [redact_obj(item, extra_secrets) for item in value]
+    return value

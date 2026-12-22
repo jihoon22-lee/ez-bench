@@ -1,0 +1,21 @@
+name: 벤치마크 / 하네스 추가 요청
+description: 새로운 코딩·에이전트 벤치마크 또는 CLI 하네스 어댑터 지원을 제안합니다.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 제안 유형
+      options:
+        - 외부 벤치마크 데이터셋 (Harbor 레지스트리)
+        - 새 CLI 하네스 어댑터 (예: codex, claude 등)
+        - 통계/리포트/대시보드 지표
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 상세 내용 및 공정성 고려사항
+      placeholder: 데이터셋 ID(버전 포함) 또는 하네스 헤드리스 JSON 실행 플래그·격리 조건을 적어 주세요.
+    validations:
+      required: true

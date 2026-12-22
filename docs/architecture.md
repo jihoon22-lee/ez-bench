@@ -1,0 +1,49 @@
+# 아키텍처 (Architecture)
+
+## 1. 설계 원칙
+
+1. **실제 하네스 바이너리 충실도 (Offline Host ELF Mount)**: Harbor 기본 어댑터는 컨테이너 실행마다 공개 인터넷에서 CLI를 설치하려 해 폐쇄망에서 실패하고 로컬 버전과 어긋납니다. `ez-bench`의 `EzBenchOfflineAgent`([harbor_agent.py](../src/ez_bench/adapters/harbor_agent.py))는 호스트의 단일 ELF 바이너리(`opencode`·`pi`·`omp`, 모두 `GLIBC_2.17` 확인)를 컨테이너 `/opt/ez-bench/bin/`으로 오프라인 주입합니다.
+2. **하네스 공정성 통제**:
+   - `stock` 모드: 사용자 스킬·확장·플러그인·MCP·컨텍스트 파일을 배제하고 모델·인증 정의 파일만 `/tmp/ez-bench-profile`에 최소 스테이징합니다(`opencode.json`은 `plugin`/`mcp`/`instructions` 키 제거, `pi`는 `--no-extensions --no-mcp --no-skills --no-context-files`, `omp`는 `--no-extensions`).
+   - `pin_single_model=true`(기본): `omp`가 내부적으로 보조 모델(`smol`·`slow`·`plan`)이나 judge/spotlight로 다른 모델을 호출하지 못하도록 `--smol <model> --slow <model> --plan <model> --offline --no-prewalk --no-judge --no-spotlight`를 강제합니다.
+   - `user` 모드: 호스트 프로필을 컨테이너 내부 임시 디렉터리로 복사해 실사용 체감 성능을 측정하며 호스트 원본 파일은 절대 수정하지 않습니다.
+3. **데이터·비밀값 격리**: SQLite WAL DB(`ez-bench.sqlite3`), 마스킹된 JSONL 트레이스, Harbor 트라이얼 로그, 데이터셋 캐시는 모두 소스 저장소 밖(`~/.local/share/ez-bench` 또는 `EZ_BENCH_DATA_DIR`)에 저장합니다.
+
+## 2. 호스트 투명 계측·인증 브리지 프록시 (`proxy.py`)
+
+Docker 컨테이너에는 `host.docker.internal:host-gateway` 컴포즈 오버레이가 자동 주입됩니다. 타깃에 `base_url`이 설정되고 `use_metering_proxy=true`이면 트라이얼별 경로 `/t/<trial_id>/<upstream_path>`를 등록해 다음을 3개 하네스 동일 기준으로 측정합니다.
+
+- **TTFT (`ttft_ms`)**: 업스트림 요청 전송부터 첫 비어있지 않은 응답/SSE 청크 수신까지 시간.
+- **생성 속도 (`tokens_per_sec`)**: 첫 청크 이후 생성 구간 대비 출력 토큰 수.
+- **하네스 세금 (`system_prompt_bytes`)**: 매 요청 JSON의 `system`/`developer` 메시지·`instructions`·`tools` 스키마 바이트 합계.
+- **토큰 및 HTTP 신뢰성**: OpenAI Chat/Responses·Anthropic Messages JSON 및 SSE 스트림에서 `input`/`output`/`cached` 토큰과 429·5xx·재시도 횟수를 수집합니다.
+- **사내 CA·프록시 승계**: 호스트의 `SSL_CERT_FILE`·`REQUESTS_CA_BUNDLE`·`NODE_EXTRA_CA_CERTS`·시스템 CA 번들과 `HTTP(S)_PROXY`를 자동 감지해 `ssl.create_default_context(cafile=...)` 및 컨테이너 환경에 전달합니다.
+
+프록시를 거치지 않는 네이티브 직접 통신 시에는 각 하네스의 JSONL 스트림 파서(`parse_harness_jsonl`)로 자동 폴백해 턴·툴콜·편집 오류·토큰을 수집합니다.
+
+## 3. 자동 실패 분류기 (`failure_classifier.py`)
+
+인프라 장애와 모델 실력 실패가 뒤섞이지 않도록 인프라 우선 규칙으로 분류합니다.
+
+| 분류 코드 | 구분 | 트리거 조건 | `retry --infra-only` 대상 |
+|---|---|---|---|
+| `infra_auth` | 인프라 | 401/403, API 키 오류, OAuth/SSO 만료, TLS/CA 검증 실패 | 예 |
+| `infra_rate_limit` | 인프라 | HTTP 429, rate limit / quota exceeded | 예 |
+| `infra_upstream` | 인프라 | 채점기 미실행 상태의 HTTP 5xx / overloaded | 예 |
+| `infra_proxy` | 인프라 | 프록시/DNS/연결 거부 오류 | 예 |
+| `infra_container` | 인프라 | Docker·이미지·GLIBC·환경 설정 실패 | 예 |
+| `model_timeout` | 모델/하네스 | 인프라 오류 없이 `task_timeout_sec` 초과 | 아니오 |
+| `model_loop` | 모델/하네스 | `max_turns` 상한 도달 | 아니오 |
+| `model_edit_error` | 모델/하네스 | 편집 호출 실패율 ≥ 40% 또는 패치 적용 오류 | 아니오 |
+| `model_tool_error` | 모델/하네스 | 전체 툴 호출 오류율 ≥ 50% | 아니오 |
+| `model_test_fail` | 모델/하네스 | 채점기 정상 실행 후 테스트 불통과 | 아니오 |
+
+## 4. 통계 엔진 (`stats.py`)
+
+평가 통과율 계산 시 `infra_*` 트라이얼은 분모에서 분리해 별도 카운트로 노출합니다.
+
+- **Wilson 95% 신뢰구간**: 소표본(10~30문제)에서도 정규근사 왜곡 없이 통과율 신뢰구간을 계산합니다.
+- **Unbiased `pass@k` & `mean@k`**: 다회 반복(`repeats >= 2`) 시 태스크별 편향 없는 `pass@1` 추정치와 태스크 평균·표준편차(`task_std`)를 산출합니다.
+- **Paired Bootstrap 95% Delta CI**: 두 타깃이 공통으로 평가한 태스크의 승패 차이(`A - B`)를 고정 시드(`seed=42`) 2,000회 리샘플링해 95% 신뢰구간을 계산합니다.
+- **Exact McNemar p-value**: 불일치 쌍(`A만 통과`, `B만 통과`)에 대해 정확한 양측 이항 검정을 수행해 `p < 0.05` 유의성을 판정합니다.
+- **효율성 요약**: `p50`/`p95` 소요 시간·TTFT, 해결당 토큰(`tokens_per_solved = total_evaluated_tokens / passed_trials`)을 함께 산출합니다.

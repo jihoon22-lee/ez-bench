@@ -1,0 +1,422 @@
+"""Matrix run scheduler with per-target concurrency, RPM backoff, pause/resume, and SSE event bus."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from ez_bench.catalog import discover_cached_tasks, get_benchmark, get_preset
+from ez_bench.config import BenchPaths, CorporateNetworkConfig
+from ez_bench.models import (
+    ExecutionMode,
+    RunCreateRequest,
+    RunRecord,
+    RunStatus,
+    TargetSpec,
+    TrialRecord,
+    TrialStatus,
+    utc_now_iso,
+)
+from ez_bench.proxy import MeteringProxyServer
+from ez_bench.runner import execute_trial
+from ez_bench.sampling import stratified_sample_tasks
+from ez_bench.storage import BenchStore
+
+
+class _TargetRateLimiter:
+    """Simple async token-spacing limiter for per-target RPM constraints."""
+
+    def __init__(self, rpm_limit: int | None) -> None:
+        self.min_interval = (60.0 / rpm_limit) if rpm_limit and rpm_limit > 0 else 0.0
+        self._lock = asyncio.Lock()
+        self._last_ts = 0.0
+
+    async def acquire(self) -> None:
+        if self.min_interval <= 0.0:
+            return
+        async with self._lock:
+            now = time.monotonic()
+            wait = self.min_interval - (now - self._last_ts)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_ts = time.monotonic()
+
+
+class RunScheduler:
+    """Orchestrates benchmark matrix runs with full pause/resume/cancel/retry and SSE events."""
+
+    def __init__(
+        self,
+        *,
+        paths: BenchPaths,
+        store: BenchStore,
+        corp_net: CorporateNetworkConfig | None = None,
+    ) -> None:
+        self.paths = paths
+        self.store = store
+        self.corp_net = corp_net or CorporateNetworkConfig.discover()
+        self._proxy: MeteringProxyServer | None = None
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._pause_flags: dict[str, asyncio.Event] = {}
+        self._cancel_flags: dict[str, bool] = {}
+        self._subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = defaultdict(list)
+
+    def ensure_proxy_started(self) -> MeteringProxyServer:
+        if self._proxy is None:
+            # Bind 0.0.0.0 so Docker containers reaching host.docker.internal can connect on WSL2/Linux
+            self._proxy = MeteringProxyServer(host="0.0.0.0", port=0, corp_net=self.corp_net)
+            self._proxy.start()
+        return self._proxy
+
+    def shutdown(self) -> None:
+        for run_id, task in list(self._tasks.items()):
+            self._cancel_flags[run_id] = True
+            if not task.done():
+                task.cancel()
+        if self._proxy is not None:
+            self._proxy.stop()
+            self._proxy = None
+
+    def subscribe(self, run_id: str) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        self._subscribers[run_id].append(q)
+        return q
+
+    def unsubscribe(self, run_id: str, q: asyncio.Queue[dict[str, Any]]) -> None:
+        subs = self._subscribers.get(run_id)
+        if subs and q in subs:
+            subs.remove(q)
+
+    def _emit(self, run_id: str, kind: str, message: str, payload: dict[str, Any] | None = None) -> None:
+        seq = self.store.append_event(run_id, kind, message, payload)
+        event = {
+            "seq": seq,
+            "run_id": run_id,
+            "kind": kind,
+            "message": message,
+            "payload": payload or {},
+            "created_at": utc_now_iso(),
+        }
+        for q in list(self._subscribers.get(run_id, [])):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+    def _resolve_task_plan(self, req: RunCreateRequest) -> tuple[list[str], dict[str, list[tuple[str, Path | None]]], int]:
+        preset = get_preset(req.preset)
+        benchmarks = list(req.benchmarks) if req.benchmarks else (list(preset.benchmarks) if preset else ["ez-sanity"])
+        repeats = req.repeats if req.repeats is not None else (preset.repeats if preset else 1)
+
+        plan: dict[str, list[tuple[str, Path | None]]] = {}
+        explicit_ids = set(req.task_ids)
+
+        for bid in benchmarks:
+            spec = get_benchmark(bid, self.paths)
+            if spec is None:
+                raise ValueError(f"Unknown benchmark: {bid}")
+
+            cached = discover_cached_tasks(self.paths, bid)
+            limit = req.max_tasks_per_benchmark
+            if limit is None and preset and bid in preset.tasks_per_benchmark:
+                limit = preset.tasks_per_benchmark[bid]
+
+            if cached:
+                filtered = [p for p in cached if not explicit_ids or p.name in explicit_ids]
+                selected = stratified_sample_tasks(filtered, limit, seed=42)
+                plan[bid] = [(p.name, p) for p in selected]
+            elif req.execution_mode == ExecutionMode.MOCK:
+                # Generate deterministic virtual task IDs for mock/UI testing
+                count = min(limit or 6, 20)
+                if explicit_ids:
+                    names = sorted(explicit_ids)
+                else:
+                    names = [f"{bid}-task-{i + 1:03d}" for i in range(count)]
+                plan[bid] = [(n, None) for n in names]
+            else:
+                # Uncached external dataset: still create task entries if explicit task_ids given, else fail cleanly
+                if explicit_ids:
+                    plan[bid] = [(tid, None) for tid in sorted(explicit_ids)]
+                else:
+                    raise ValueError(
+                        f"Benchmark '{bid}' has no cached tasks in {self.paths.cache_dir / 'datasets' / bid}. "
+                        f"Run `ez-bench prefetch {bid}` or use `ez-sanity` / mock mode."
+                    )
+        return benchmarks, plan, repeats
+
+    def create_run(self, req: RunCreateRequest, targets: list[TargetSpec]) -> RunRecord:
+        """Create run + pending trial matrix in SQLite (checkpoint ready)."""
+        target_map = {t.id: t for t in targets}
+        selected_targets: list[TargetSpec] = []
+        for tid in req.target_ids:
+            if tid not in target_map:
+                raise ValueError(f"Target not found: {tid}")
+            selected_targets.append(target_map[tid])
+
+        benchmarks, task_plan, repeats = self._resolve_task_plan(req)
+        run_id = f"run-{uuid.uuid4().hex[:10]}"
+        run_name = req.name.strip() or f"{req.preset} · {len(selected_targets)} targets × {len(benchmarks)} benches"
+
+        trials: list[TrialRecord] = []
+        for bid in benchmarks:
+            for task_id, _ in task_plan[bid]:
+                for tgt in selected_targets:
+                    for rep in range(repeats):
+                        trial_id = f"{run_id}-{uuid.uuid4().hex[:8]}"
+                        trials.append(
+                            TrialRecord(
+                                id=trial_id,
+                                run_id=run_id,
+                                target_id=tgt.id,
+                                harness=tgt.harness,
+                                model=tgt.model,
+                                benchmark_id=bid,
+                                task_id=task_id,
+                                repeat_index=rep,
+                                status=TrialStatus.PENDING,
+                            )
+                        )
+
+        run = RunRecord(
+            id=run_id,
+            name=run_name,
+            status=RunStatus.QUEUED,
+            preset=req.preset,
+            benchmarks=benchmarks,
+            target_ids=[t.id for t in selected_targets],
+            targets_snapshot=selected_targets,
+            repeats=repeats,
+            profile_mode=req.profile_mode,
+            thinking_level=req.thinking_level,
+            pin_single_model=req.pin_single_model,
+            execution_mode=req.execution_mode,
+            guardrails=req.guardrails,
+            notes=req.notes,
+            total_trials=len(trials),
+        )
+        self.store.create_run(run)
+        self.store.bulk_create_trials(trials)
+        self._emit(
+            run_id,
+            "run_created",
+            f"Created run '{run_name}' ({len(trials)} trials across {len(selected_targets)} targets)",
+            {"total_trials": len(trials), "benchmarks": benchmarks},
+        )
+        return run
+
+    def start_run_background(self, run_id: str) -> RunRecord:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        if run_id in self._tasks and not self._tasks[run_id].done():
+            return run
+        self._cancel_flags[run_id] = False
+        ev = self._pause_flags.setdefault(run_id, asyncio.Event())
+        ev.set()
+        task = asyncio.create_task(self.execute_run(run_id), name=f"ez-bench-{run_id}")
+        self._tasks[run_id] = task
+        return run
+
+    async def execute_run(self, run_id: str) -> RunRecord:
+        """Execute all PENDING trials of a run respecting concurrency, rate limits, pause, and backoff."""
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+
+        self._cancel_flags[run_id] = False
+        pause_ev = self._pause_flags.setdefault(run_id, asyncio.Event())
+        pause_ev.set()
+
+        run.status = RunStatus.RUNNING
+        if not run.started_at:
+            run.started_at = utc_now_iso()
+        self.store.save_run(run)
+        self._emit(run_id, "run_started", f"Run started ({run.execution_mode.value})")
+
+        proxy: MeteringProxyServer | None = None
+        if run.execution_mode == ExecutionMode.HARBOR_OFFLINE and run.guardrails.use_metering_proxy:
+            proxy = self.ensure_proxy_started()
+
+        target_map = {t.id: t for t in run.targets_snapshot}
+        sems: dict[str, asyncio.Semaphore] = {}
+        limiters: dict[str, _TargetRateLimiter] = {}
+        for tid, tgt in target_map.items():
+            conc = max(1, min(tgt.concurrency, run.guardrails.default_concurrency or tgt.concurrency))
+            sems[tid] = asyncio.Semaphore(conc)
+            limiters[tid] = _TargetRateLimiter(tgt.rpm_limit)
+
+        # Map cached task paths per benchmark
+        task_path_map: dict[tuple[str, str], Path] = {}
+        for bid in run.benchmarks:
+            for p in discover_cached_tasks(self.paths, bid):
+                task_path_map[(bid, p.name)] = p
+
+        pending = self.store.list_trials(run_id, status=TrialStatus.PENDING)
+
+        async def _worker(trial: TrialRecord) -> None:
+            target = target_map[trial.target_id]
+            sem = sems[trial.target_id]
+            limiter = limiters[trial.target_id]
+            task_dir = task_path_map.get((trial.benchmark_id, trial.task_id))
+
+            max_attempts = 1 + (run.guardrails.max_infra_retries if run.execution_mode != ExecutionMode.MOCK else 0)
+            for attempt_idx in range(max_attempts):
+                await pause_ev.wait()
+                if self._cancel_flags.get(run_id):
+                    trial.status = TrialStatus.CANCELLED
+                    self.store.upsert_trial(trial)
+                    return
+
+                async with sem:
+                    await pause_ev.wait()
+                    if self._cancel_flags.get(run_id):
+                        trial.status = TrialStatus.CANCELLED
+                        self.store.upsert_trial(trial)
+                        return
+
+                    await limiter.acquire()
+                    self._emit(
+                        run_id,
+                        "trial_started",
+                        f"[{target.name}] {trial.benchmark_id}/{trial.task_id} (rep {trial.repeat_index + 1})",
+                        {"trial_id": trial.id, "target_id": target.id, "task_id": trial.task_id},
+                    )
+
+                    updated = await execute_trial(
+                        trial=trial,
+                        target=target,
+                        task_dir=task_dir,
+                        paths=self.paths,
+                        store=self.store,
+                        guardrails=run.guardrails,
+                        profile_mode=run.profile_mode,
+                        thinking_level=run.thinking_level,
+                        pin_single_model=run.pin_single_model,
+                        execution_mode=run.execution_mode,
+                        proxy=proxy,
+                        corp_net=self.corp_net,
+                    )
+
+                refreshed_run = self.store.recompute_run_counts(run_id)
+                self._emit(
+                    run_id,
+                    "trial_finished",
+                    f"[{target.name}] {trial.task_id} -> {updated.status.value} ({updated.failure_category.value})",
+                    {
+                        "trial_id": updated.id,
+                        "status": updated.status.value,
+                        "failure_category": updated.failure_category.value,
+                        "duration_sec": updated.metrics.duration_sec,
+                        "completed_trials": refreshed_run.completed_trials if refreshed_run else 0,
+                        "total_trials": refreshed_run.total_trials if refreshed_run else 0,
+                    },
+                )
+
+                # Retry transient 429/5xx automatically with exponential backoff
+                if (
+                    updated.status == TrialStatus.INFRA_ERROR
+                    and updated.failure_category.value in ("infra_rate_limit", "infra_upstream")
+                    and attempt_idx + 1 < max_attempts
+                    and not self._cancel_flags.get(run_id)
+                ):
+                    delay = min(
+                        run.guardrails.backoff_max_sec,
+                        run.guardrails.backoff_base_sec * (2**attempt_idx),
+                    )
+                    self._emit(
+                        run_id,
+                        "trial_backoff",
+                        f"Transient {updated.failure_category.value} on {trial.task_id}; retrying in {delay:.1f}s",
+                        {"trial_id": updated.id, "delay_sec": delay},
+                    )
+                    await asyncio.sleep(delay)
+                    trial = updated
+                    continue
+                break
+
+        try:
+            await asyncio.gather(*(_worker(t) for t in pending))
+        except asyncio.CancelledError:
+            self._cancel_flags[run_id] = True
+
+        final = self.store.recompute_run_counts(run_id) or run
+        if self._cancel_flags.get(run_id):
+            final.status = RunStatus.CANCELLED
+            final.finished_at = utc_now_iso()
+            self.store.save_run(final)
+            self._emit(run_id, "run_cancelled", "Run cancelled by user")
+        else:
+            final.status = RunStatus.COMPLETED
+            final.finished_at = utc_now_iso()
+            self.store.save_run(final)
+            self._emit(
+                run_id,
+                "run_completed",
+                f"Run completed: {final.passed_trials}/{final.total_trials} passed, {final.infra_error_trials} infra errors",
+                {
+                    "passed_trials": final.passed_trials,
+                    "failed_trials": final.failed_trials,
+                    "infra_error_trials": final.infra_error_trials,
+                },
+            )
+        return final
+
+    def pause_run(self, run_id: str) -> RunRecord:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        ev = self._pause_flags.setdefault(run_id, asyncio.Event())
+        ev.clear()
+        run.status = RunStatus.PAUSED
+        self.store.save_run(run)
+        self._emit(run_id, "run_paused", "Run paused (active trials will finish cleanly, queued trials held)")
+        return run
+
+    def resume_run(self, run_id: str) -> RunRecord:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        if run_id in self._tasks and not self._tasks[run_id].done():
+            ev = self._pause_flags.setdefault(run_id, asyncio.Event())
+            ev.set()
+            run.status = RunStatus.RUNNING
+            self.store.save_run(run)
+            self._emit(run_id, "run_resumed", "Run resumed")
+            return run
+        return self.start_run_background(run_id)
+
+    def cancel_run(self, run_id: str) -> RunRecord:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        self._cancel_flags[run_id] = True
+        ev = self._pause_flags.setdefault(run_id, asyncio.Event())
+        ev.set()
+        task = self._tasks.get(run_id)
+        if task and not task.done():
+            task.cancel()
+        run.status = RunStatus.CANCELLED
+        run.finished_at = utc_now_iso()
+        self.store.save_run(run)
+        self._emit(run_id, "run_cancelled", "Run cancel requested")
+        return run
+
+    def retry_run(self, run_id: str, *, infra_only: bool = True, auto_start: bool = True) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Run not found: {run_id}")
+        reset = self.store.reset_trials_for_retry(run_id, infra_only=infra_only)
+        mode_lbl = "infra-only" if infra_only else "all-failed"
+        self._emit(run_id, "run_retry", f"Reset {len(reset)} trials ({mode_lbl}) for retry")
+        if reset and auto_start:
+            self.start_run_background(run_id)
+        return {"run_id": run_id, "reset_count": len(reset), "infra_only": infra_only}

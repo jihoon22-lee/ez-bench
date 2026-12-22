@@ -1,0 +1,26 @@
+.venv/
+.pi/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Web frontend
+web/node_modules/
+web/dist/
+
+# Never commit runtime DBs, logs, traces, keys, or caches
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
+*.log
+.env
+.env.*
+runtime/
+data/
+cache/
+bundles/

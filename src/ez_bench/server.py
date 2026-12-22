@@ -1,0 +1,341 @@
+"""FastAPI REST + SSE server and zero-CDN static React cockpit host."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from ez_bench import __version__
+from ez_bench.catalog import list_benchmarks, list_presets
+from ez_bench.config import BenchPaths, CorporateNetworkConfig
+from ez_bench.ez_code_loader import (
+    discover_all_targets,
+    load_yaml_targets,
+    save_yaml_targets,
+)
+from ez_bench.models import RunCreateRequest, TargetSpec, TrialStatus
+from ez_bench.report import render_static_html_report
+from ez_bench.runner import export_offline_bundle, import_offline_bundle, prefetch_benchmark
+from ez_bench.scheduler import RunScheduler
+from ez_bench.stats import build_comparison_matrix
+from ez_bench.storage import BenchStore
+
+
+class BundleExportRequest(BaseModel):
+    output_path: str
+    benchmarks: list[str]
+    docker_images: list[str] = []
+
+
+class BundleImportRequest(BaseModel):
+    bundle_path: str
+
+
+def _resolve_web_dist_dir() -> Path | None:
+    # <repo>/src/ez_bench/server.py -> <repo>/web/dist
+    cand = Path(__file__).resolve().parents[2] / "web" / "dist"
+    return cand if (cand / "index.html").is_file() else None
+
+
+def create_app(
+    *,
+    paths: BenchPaths | None = None,
+    ez_code_root: Path | None = None,
+    daemon_url: str | None = None,
+) -> FastAPI:
+    resolved_paths = paths or BenchPaths.resolve()
+    resolved_paths.ensure_dirs()
+    store = BenchStore(resolved_paths)
+    store.mark_interrupted_runs_paused()
+    corp_net = CorporateNetworkConfig.discover()
+    scheduler = RunScheduler(paths=resolved_paths, store=store, corp_net=corp_net)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            scheduler.shutdown()
+            store.close()
+
+    app = FastAPI(title="ez-bench", version=__version__, lifespan=lifespan)
+    app.state.paths = resolved_paths
+    app.state.store = store
+    app.state.scheduler = scheduler
+    app.state.corp_net = corp_net
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "version": __version__,
+            "data_dir": str(resolved_paths.data_dir),
+            "docker_available": shutil.which("docker") is not None,
+            "corporate_network": {
+                "ca_bundle_detected": bool(corp_net.ca_bundle_path),
+                "proxy_keys_present": corp_net.proxy_keys_present,
+                "ca_env_keys_present": corp_net.ca_env_keys_present,
+            },
+        }
+
+    @app.get("/api/targets")
+    async def get_targets(probe_models: bool = Query(default=False)) -> dict[str, Any]:
+        info = await discover_all_targets(
+            resolved_paths,
+            ez_code_root=ez_code_root,
+            daemon_url=daemon_url,
+            probe_models=probe_models,
+        )
+        return {
+            **info,
+            "targets": [t.model_dump(mode="json") for t in info["targets"]],
+        }
+
+    @app.post("/api/targets")
+    async def upsert_target(target: TargetSpec) -> dict[str, Any]:
+        existing = load_yaml_targets(resolved_paths.targets_yaml)
+        updated = [t for t in existing if t.id != target.id]
+        target.source = "yaml"
+        updated.append(target)
+        save_yaml_targets(resolved_paths.targets_yaml, updated)
+        return {"ok": True, "target": target.model_dump(mode="json")}
+
+    @app.delete("/api/targets/{target_id:path}")
+    async def delete_target(target_id: str) -> dict[str, Any]:
+        existing = load_yaml_targets(resolved_paths.targets_yaml)
+        kept = [t for t in existing if t.id != target_id]
+        if len(kept) == len(existing):
+            raise HTTPException(status_code=404, detail="Target not found in targets.yaml")
+        save_yaml_targets(resolved_paths.targets_yaml, kept)
+        return {"ok": True, "deleted": target_id}
+
+    @app.get("/api/benchmarks")
+    async def get_benchmarks() -> dict[str, Any]:
+        return {"benchmarks": [b.model_dump(mode="json") for b in list_benchmarks(resolved_paths)]}
+
+    @app.get("/api/presets")
+    async def get_presets() -> dict[str, Any]:
+        return {"presets": [p.model_dump(mode="json") for p in list_presets()]}
+
+    @app.post("/api/benchmarks/{benchmark_id}/prefetch")
+    async def post_prefetch(benchmark_id: str, pull_images: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                prefetch_benchmark, benchmark_id, resolved_paths, pull_images=pull_images
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/runs")
+    async def list_runs_route(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        runs = store.list_runs(limit=limit)
+        return {"runs": [r.model_dump(mode="json") for r in runs]}
+
+    @app.post("/api/runs")
+    async def create_and_start_run(req: RunCreateRequest, autostart: bool = Query(default=True)) -> dict[str, Any]:
+        discovered = await discover_all_targets(
+            resolved_paths, ez_code_root=ez_code_root, daemon_url=daemon_url, probe_models=False
+        )
+        try:
+            run = scheduler.create_run(req, discovered["targets"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if autostart:
+            scheduler.start_run_background(run.id)
+        return {"run": (store.get_run(run.id) or run).model_dump(mode="json")}
+
+    @app.get("/api/runs/{run_id}")
+    async def get_run_route(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"run": run.model_dump(mode="json")}
+
+    @app.delete("/api/runs/{run_id}")
+    async def delete_run_route(run_id: str) -> dict[str, Any]:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        scheduler.cancel_run(run_id)
+        store.delete_run(run_id)
+        return {"ok": True, "deleted": run_id}
+
+    @app.post("/api/runs/{run_id}/pause")
+    async def pause_run_route(run_id: str) -> dict[str, Any]:
+        try:
+            return {"run": scheduler.pause_run(run_id).model_dump(mode="json")}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/runs/{run_id}/resume")
+    async def resume_run_route(run_id: str) -> dict[str, Any]:
+        try:
+            return {"run": scheduler.resume_run(run_id).model_dump(mode="json")}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/runs/{run_id}/cancel")
+    async def cancel_run_route(run_id: str) -> dict[str, Any]:
+        try:
+            return {"run": scheduler.cancel_run(run_id).model_dump(mode="json")}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/runs/{run_id}/retry")
+    async def retry_run_route(run_id: str, infra_only: bool = Query(default=True)) -> dict[str, Any]:
+        try:
+            return scheduler.retry_run(run_id, infra_only=infra_only, auto_start=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/runs/{run_id}/trials")
+    async def list_trials_route(
+        run_id: str,
+        status: TrialStatus | None = None,
+        target_id: str | None = None,
+        benchmark_id: str | None = None,
+    ) -> dict[str, Any]:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        trials = store.list_trials(run_id, status=status, target_id=target_id, benchmark_id=benchmark_id)
+        return {"trials": [t.model_dump(mode="json") for t in trials]}
+
+    @app.get("/api/runs/{run_id}/trials/{trial_id}/trace")
+    async def get_trial_trace_route(run_id: str, trial_id: str, limit: int = Query(default=500, ge=1, le=5000)) -> dict[str, Any]:
+        trial = store.get_trial(trial_id)
+        if trial is None or trial.run_id != run_id:
+            raise HTTPException(status_code=404, detail="Trial not found")
+        events = store.read_trace_events(run_id, trial_id, limit=limit)
+        return {
+            "trial": trial.model_dump(mode="json"),
+            "events": events,
+        }
+
+    @app.get("/api/runs/{run_id}/matrix")
+    async def get_matrix_route(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        trials = store.list_trials(run_id)
+        matrix = build_comparison_matrix(run, trials)
+        return matrix.model_dump(mode="json")
+
+    @app.get("/api/runs/{run_id}/compare-task")
+    async def compare_task_route(
+        run_id: str,
+        benchmark_id: str = Query(...),
+        task_id: str = Query(...),
+    ) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        matching = [
+            t
+            for t in store.list_trials(run_id, benchmark_id=benchmark_id)
+            if t.task_id == task_id
+        ]
+        entries = []
+        for tr in matching:
+            entries.append(
+                {
+                    "trial": tr.model_dump(mode="json"),
+                    "events": store.read_trace_events(run_id, tr.id, limit=250),
+                }
+            )
+        return {
+            "run_id": run_id,
+            "benchmark_id": benchmark_id,
+            "task_id": task_id,
+            "entries": entries,
+        }
+
+    @app.post("/api/bundles/export")
+    async def export_bundle_route(req: BundleExportRequest) -> dict[str, Any]:
+        try:
+            out_path = Path(req.output_path).expanduser().resolve()
+            return await asyncio.to_thread(
+                export_offline_bundle,
+                out_path,
+                resolved_paths,
+                benchmarks=req.benchmarks,
+                include_docker_images=req.docker_images or None,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/bundles/import")
+    async def import_bundle_route(req: BundleImportRequest) -> dict[str, Any]:
+        try:
+            in_path = Path(req.bundle_path).expanduser().resolve()
+            return await asyncio.to_thread(import_offline_bundle, in_path, resolved_paths)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/runs/{run_id}/report.html")
+    async def get_html_report_route(run_id: str) -> HTMLResponse:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        trials = store.list_trials(run_id)
+        matrix = build_comparison_matrix(run, trials)
+        html_doc = render_static_html_report(run, matrix, trials)
+        return HTMLResponse(
+            content=html_doc,
+            headers={"Content-Disposition": f'inline; filename="ez-bench-{run.id}.html"'},
+        )
+
+    @app.get("/api/runs/{run_id}/events")
+    async def stream_run_events(run_id: str, after_seq: int = Query(default=0, ge=0)) -> StreamingResponse:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        async def _sse():
+            history = store.list_events(run_id, after_seq=after_seq, limit=300)
+            last_seq = after_seq
+            for ev in history:
+                last_seq = max(last_seq, int(ev["seq"]))
+                yield f"id: {ev['seq']}\nevent: {ev['kind']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+
+            q = scheduler.subscribe(run_id)
+            try:
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                        if int(ev["seq"]) <= last_seq:
+                            continue
+                        last_seq = int(ev["seq"])
+                        yield f"id: {ev['seq']}\nevent: {ev['kind']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    except TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                scheduler.unsubscribe(run_id, q)
+
+        return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    # Mount zero-CDN built React cockpit bundle if present
+    web_dist = _resolve_web_dist_dir()
+    if web_dist is not None:
+        assets_dir = web_dist / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = (web_dist / full_path).resolve()
+            if full_path and candidate.is_file() and web_dist in candidate.parents:
+                return FileResponse(candidate)
+            return FileResponse(web_dist / "index.html")
+
+    return app
