@@ -29,11 +29,12 @@ def _start_mock_upstream() -> tuple[str, uvicorn.Server, threading.Thread]:
         if body.get("force_429") and state["calls"] == 1:
             return JSONResponse({"error": "rate_limit"}, status_code=429)
         if body.get("stream"):
+
             async def gen():
-                yield f'data: {json.dumps({"choices": [{"delta": {"content": "hello"}}]})}\n\n'.encode()
+                yield f"data: {json.dumps({'choices': [{'delta': {'content': 'hello'}}]})}\n\n".encode()
                 await asyncio.sleep(0.06)
                 yield (
-                    f'data: {json.dumps({"usage": {"prompt_tokens": 500, "completion_tokens": 60, "prompt_tokens_details": {"cached_tokens": 120}}})}\n\n'
+                    f"data: {json.dumps({'usage': {'prompt_tokens': 500, 'completion_tokens': 60, 'prompt_tokens_details': {'cached_tokens': 120}}})}\n\n"
                 ).encode()
                 yield b"data: [DONE]\n\n"
 
@@ -51,7 +52,9 @@ def _start_mock_upstream() -> tuple[str, uvicorn.Server, threading.Thread]:
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     sock.listen(16)
-    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False))
+    srv = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    )
     th = threading.Thread(target=lambda: asyncio.run(srv.serve(sockets=[sock])), daemon=True)
     th.start()
     deadline = time.monotonic() + 5.0
@@ -98,9 +101,15 @@ async def test_metering_proxy_measures_ttft_tax_usage_and_429_retries() -> None:
             r3 = await client.post(f"{base}/v1/chat/completions", json={**payload_common, "stream": True})
             assert r3.status_code == 200
             assert "[DONE]" in r3.text
+            # OMP performs several metadata GET requests after a valid response.
+            assert (await client.get(f"{base}/v1/models")).status_code == 404
 
         summary = proxy.unregister_trial("trial-xyz")
-        assert summary["http_requests"] == 3
+        assert summary["http_requests"] == 4
+        assert summary["measured_requests"] == 2
+        assert summary["terminal_status"] == 200
+        assert summary["ttft_samples"] == 1
+        assert not summary["request_logs"][-1]["inference"]
         assert summary["http_429_count"] == 1
         assert summary["http_retries"] == 1
         assert summary["input_tokens"] == 800

@@ -11,6 +11,7 @@ from typing import Any
 
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, get_preset
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
+from ez_bench.execution.targets import select_targets
 from ez_bench.models import (
     ExecutionMode,
     RunCreateRequest,
@@ -170,13 +171,7 @@ class RunScheduler:
 
     def create_run(self, req: RunCreateRequest, targets: list[TargetSpec]) -> RunRecord:
         """Create run + pending trial matrix in SQLite (checkpoint ready)."""
-        target_map = {t.id: t for t in targets}
-        selected_targets: list[TargetSpec] = []
-        for tid in req.target_ids:
-            if tid not in target_map:
-                raise ValueError(f"Target not found: {tid}")
-            selected_targets.append(target_map[tid])
-
+        selected_targets = select_targets(req, targets)
         benchmarks, task_plan, repeats = self._resolve_task_plan(req)
         run_id = f"run-{uuid.uuid4().hex[:10]}"
         run_name = (
@@ -238,6 +233,8 @@ class RunScheduler:
             raise ValueError(f"Run not found: {run_id}")
         if self.is_active(run_id):
             return run
+        if run.execution_mode == ExecutionMode.EZ_CODE_DAEMON:
+            raise ValueError("ez-code Daemon is read-only")
         if run.reanalysis_of:
             raise ValueError("Reanalysis is read-only")
         with self.store.run_lock(run_id):
@@ -373,7 +370,7 @@ class RunScheduler:
                         store=self.store,
                         guardrails=run.guardrails,
                         profile_mode=run.profile_mode,
-                        thinking_level=run.thinking_level,
+                        thinking_level=target.thinking_level or run.thinking_level,
                         pin_single_model=run.pin_single_model,
                         execution_mode=run.execution_mode,
                         proxy=proxy,
@@ -513,6 +510,8 @@ class RunScheduler:
             or run.status in (RunStatus.RUNNING, RunStatus.QUEUED, RunStatus.PAUSED)
         ):
             raise ValueError("Only a finished, original Run can be retried")
+        if run.execution_mode == ExecutionMode.EZ_CODE_DAEMON:
+            raise ValueError("ez-code Daemon is read-only")
         with self.store.run_lock(run_id):
             reset = self.store.reset_trials_for_retry(run_id, infra_only=infra_only)
         mode_lbl = "infra-only" if infra_only else "all-failed"

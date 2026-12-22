@@ -10,10 +10,10 @@
 
 ## v0.1.0 핵심 기능
 
-- **`ez-code` 하이브리드 연동 (읽기 전용)** · `$EZ_CODE_INSTANCE_ROOT/providers.json` 정적 임포트 + 실행 중인 `ez-code` Daemon 실시간 모델 조회 + 독립 `targets.yaml` 오버라이드와 선택적 `ez-code` Daemon 경유 실행(`ExecutionMode.EZ_CODE_DAEMON`)을 지원합니다.
+- **`ez-code` 읽기 전용 연계** · `$EZ_CODE_INSTANCE_ROOT/providers.json`과 Daemon의 Unix 소켓에서 모델 및 추론 옵션을 읽고 실사용 통계를 조회합니다. 독립 `targets.yaml`도 같은 Harbor 경로로 실행합니다.
 - **Harbor 0.31.0 백엔드 + 오프라인 ELF 어댑터** · 컨테이너 내부에서 외부 인터넷으로 CLI를 설치하지 않고, 호스트의 `opencode` · `pi` · `omp` 단일 ELF 바이너리(`GLIBC_2.17`)를 오프라인 주입합니다.
 - **하네스 공정성 통제** · 기본 `stock`(순정 격리: 사용자 스킬·플러그인·확장·MCP 제외, 모델·인증 정의만 최소 스테이징)과 `user`(실사용 프로필 스냅샷) 모드를 분리하고, `omp`의 보조 모델(`--smol`·`--slow`·`--plan`)까지 대상 모델에 강제 고정(`--offline`·`--no-prewalk`·`--no-judge`·`--no-spotlight`)합니다.
-- **호스트 투명 계측 프록시 + JSON 이중 수집** · `/t/<trial_id>` 경로 기반 역프록시로 3개 하네스 공통 TTFT(평균·p95), tok/s, 입출력·캐시 토큰, 해결당 토큰(`tokens/solved`), 턴당 시스템 프롬프트 오버헤드(harness tax), 툴콜·편집 오류율, 429·5xx 재시도를 계측합니다.
+- **호스트 투명 계측 프록시 + JSON 이중 수집** · `/t/<trial_id>/<임시 경로>` 기반 역프록시로 3개 하네스 공통 TTFT(평균·p95), tok/s, 입출력·캐시 토큰, 해결당 토큰(`tokens/solved`), 턴당 시스템 프롬프트 오버헤드(harness tax), 툴콜·편집 오류율, 429·5xx 재시도를 계측합니다.
 - **6대 벤치마크 · 5단 프리셋 · 결정적 층화 샘플링** · Harbor 공식 레지스트리의 6대 벤치마크(`terminal-bench@2.0`, `aider-polyglot@1.0`, `swebench-verified@1.0`, `swebench_multilingual@1.0`, `swebenchpro@1.0`, `featurebench@1.0`, `livecodebench@6.0`)와 내장 오프라인 `ez-sanity`를 `sanity` · `balanced` · `precision` · `deep` · `custom` 프리셋으로 실행합니다.
 - **통계 신뢰도 & 자동 오류 분리** · Wilson 95% 신뢰구간, unbiased `pass@k`, `mean@k`, Paired Bootstrap 95% Delta CI, exact McNemar p-value를 계산하며, 인프라 장애(`infra_*`)와 모델 실패(`model_*`)를 자동 분리해 `retry --infra-only`로 인프라 오류만 재시도합니다.
 - **폐쇄망 사전 캐싱 · 에어갭 번들 · 풀 컨트롤 웹 콕핏 (CDN 0)** · `prefetch` 사전 캐시와 `bundle export/import` `.tar.gz` 반입, 실시간 SSE 모니터링·나란히 Diff/트레이스 비교가 가능한 CDN 0 React/TypeScript 웹 대시보드, 단일 정적 HTML 리포트 내보내기를 제공합니다.
@@ -71,6 +71,20 @@ uv run ez-bench presets
 
 커스텀 타깃 정의 예제는 [examples/targets.example.yaml](examples/targets.example.yaml)을 참고해 `~/.config/ez-bench/targets.yaml`에 작성합니다(API 키 원문이 아닌 환경변수 이름만 기록합니다).
 
+#### ez-code가 있는 환경
+
+기본 인스턴스와 개발 인스턴스를 감지합니다. 여러 인스턴스가 있으면 `EZ_CODE_INSTANCE_ROOT`로 선택합니다. 로컬 Daemon이 꺼져 있어도 읽을 수 있는 네이티브 설정으로 타깃을 구성할 수 있습니다. 지정한 경로가 잘못된 경우 다른 인스턴스로 자동 전환하지 않습니다.
+
+```bash
+uv run ez-bench ez-code status
+uv run ez-bench ez-code providers
+uv run ez-bench ez-code usage --by model --days 7
+# 출력에서 확인한 Provider ID와 모델명으로 연결 타깃을 등록합니다.
+uv run ez-bench targets link pi 'pics/PICS LLM' --id my-pi
+```
+
+등록한 타깃은 새 실행에서 현재 Provider의 경로와 모델 카탈로그를 다시 읽습니다. 생성 시점에 모델, 추론 강도, 실행 파일과 비밀값을 제외한 설정 지문을 고정합니다. 실행 직전 지문이 달라지면 새 실행을 구성해야 합니다. 운영 Daemon에는 세션을 생성하지 않습니다.
+
 ### 2. 데이터셋 사전 캐싱 및 에어갭 번들
 
 ```bash
@@ -87,7 +101,9 @@ uv run ez-bench bundle import /tmp/ez-bench-bundle.tar.gz
 
 ```bash
 # 내장 오프라인 sanity(3문제)로 어댑터·인증·채점기 사전 점검
-uv run ez-bench run -t local:opencode -t local:pi -t local:omp -p sanity --mode harbor_offline
+uv run ez-bench run -t local:opencode -t local:pi -t local:omp -p sanity \
+  --model 'local:opencode=pics/PICS LLM' --model 'local:pi=pics/PICS LLM' \
+  --model 'local:omp=pics/PICS LLM' --mode harbor_offline
 
 # LLM 비용 없이 전체 UI/통계/재시도 파이프라인 점검 (Mock 모드)
 uv run ez-bench run -t local:opencode -t local:pi -t local:omp -p balanced --mode mock

@@ -14,17 +14,17 @@ import time
 from pathlib import Path
 from typing import Any
 
-import httpx
 from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
 from harbor.trial.trial import Trial
 
+from ez_bench.adapters.native import binary_digest, prepare_native
 from ez_bench.catalog import (
     benchmark_cache_dir,
     discover_cached_tasks,
     ensure_builtin_sanity_tasks,
     get_benchmark,
 )
-from ez_bench.config import BenchPaths, CorporateNetworkConfig, resolve_ez_code_daemon_url
+from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.failure_classifier import classify_trial_failure
 from ez_bench.models import (
     ExecutionMode,
@@ -90,152 +90,9 @@ async def execute_trial(
             proxy=proxy,
             corp_net=corp_net,
         )
-    if execution_mode == ExecutionMode.EZ_CODE_DAEMON:
-        return await execute_trial_ez_code_daemon(
-            trial=trial,
-            target=target,
-            task_dir=task_dir,
-            store=store,
-            guardrails=guardrails,
-        )
     trial.status = TrialStatus.INFRA_ERROR
     trial.failure_category = FailureCategory.INFRA_UNKNOWN
     trial.failure_reason = f"Unsupported execution mode: {execution_mode}"
-    trial.finished_at = utc_now_iso()
-    return store.upsert_trial(trial)
-
-
-async def execute_trial_ez_code_daemon(
-    *,
-    trial: TrialRecord,
-    target: TargetSpec,
-    task_dir: Path | None,
-    store: BenchStore,
-    guardrails: GuardrailConfig,
-    daemon_url: str | None = None,
-) -> TrialRecord:
-    """Optional pass-through execution through a live ez-code Daemon (measures full ez-code stack)."""
-    t0 = time.perf_counter()
-    trial.started_at = utc_now_iso()
-    trial.attempt += 1
-    trial.status = TrialStatus.RUNNING
-    store.upsert_trial(trial)
-
-    url = resolve_ez_code_daemon_url(daemon_url)
-    if not url:
-        trial.status = TrialStatus.INFRA_ERROR
-        trial.failure_category = FailureCategory.INFRA_PROXY
-        trial.failure_reason = "EZ_CODE_DAEMON_URL is not configured for ez_code_daemon mode."
-        trial.finished_at = utc_now_iso()
-        return store.upsert_trial(trial)
-
-    instruction = ""
-    if task_dir and (task_dir / "instruction.md").is_file():
-        instruction = (task_dir / "instruction.md").read_text(encoding="utf-8", errors="replace")
-    else:
-        instruction = f"Solve benchmark task {trial.benchmark_id}/{trial.task_id}."
-
-    provider_id = target.ez_code_provider_id or target.id.removeprefix("ezcode:")
-    error_text = ""
-    passed = False
-    verifier_output = ""
-    verifier_ran = False
-    input_tok = output_tok = cached_tok = turns = tool_calls = 0
-
-    with tempfile.TemporaryDirectory(prefix=f"ez-bench-daemon-{trial.id}-") as tmp:
-        ws_dir = Path(tmp) / "workspace"
-        if task_dir and (task_dir / "environment" / "app").is_dir():
-            shutil.copytree(task_dir / "environment" / "app", ws_dir)
-        else:
-            ws_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
-            async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
-                sess_resp = await client.post(
-                    f"{url}/api/sessions",
-                    json={
-                        "provider": provider_id,
-                        "directory": str(ws_dir),
-                        "title": f"ez-bench:{trial.id}",
-                    },
-                )
-                if sess_resp.status_code >= 400:
-                    raise RuntimeError(f"ez-code POST /api/sessions failed: HTTP {sess_resp.status_code} {sess_resp.text[:200]}")
-                sess_data = sess_resp.json()
-                sess_key = str(sess_data.get("key") or sess_data.get("id") or "")
-                if not sess_key:
-                    raise RuntimeError("ez-code /api/sessions did not return a session key")
-
-                prompt_resp = await client.post(
-                    f"{url}/api/sessions/{sess_key}/prompt",
-                    json={"text": instruction, "model": target.model},
-                )
-                if prompt_resp.status_code >= 400:
-                    raise RuntimeError(f"ez-code prompt failed: HTTP {prompt_resp.status_code} {prompt_resp.text[:200]}")
-
-                deadline = time.monotonic() + guardrails.task_timeout_sec
-                while time.monotonic() < deadline:
-                    st_resp = await client.get(f"{url}/api/sessions/{sess_key}")
-                    if st_resp.status_code != 200:
-                        raise RuntimeError(f"ez-code session poll failed: HTTP {st_resp.status_code}")
-                    st = st_resp.json()
-                    status_str = str(st.get("status") or st.get("state") or "").lower()
-                    usage = st.get("usage") if isinstance(st.get("usage"), dict) else {}
-                    input_tok = max(input_tok, int(usage.get("input") or usage.get("input_tokens") or 0))
-                    output_tok = max(output_tok, int(usage.get("output") or usage.get("output_tokens") or 0))
-                    cached_tok = max(cached_tok, int(usage.get("cached") or usage.get("cached_tokens") or 0))
-                    turns = max(turns, int(st.get("turns") or 1))
-                    tool_calls = max(tool_calls, int(st.get("tool_calls") or 0))
-                    if status_str in ("idle", "completed", "done", "error", "failed"):
-                        if status_str in ("error", "failed"):
-                            error_text = str(st.get("error") or "ez-code session ended with error")
-                        break
-                    await asyncio.sleep(0.25)
-                else:
-                    error_text = f"Timeout waiting for ez-code session {sess_key}"
-
-            # Run local python unittest if present in copied workspace
-            if not error_text and any(ws_dir.glob("test_*.py")):
-                verifier_ran = True
-                proc = subprocess.run(
-                    ["python3", "-m", "unittest", "discover", "-s", str(ws_dir)],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
-                )
-                verifier_output = f"{proc.stdout}\n{proc.stderr}".strip()
-                passed = proc.returncode == 0
-        except Exception as exc:
-            error_text = f"{type(exc).__name__}: {exc}"
-
-    dur = round(time.perf_counter() - t0, 2)
-    metrics = TrialMetrics(
-        passed=passed,
-        reward=1.0 if passed else 0.0,
-        duration_sec=dur,
-        input_tokens=input_tok,
-        output_tokens=output_tok,
-        cached_tokens=cached_tok,
-        total_tokens=input_tok + output_tok,
-        turns=turns,
-        tool_calls=tool_calls,
-        metering_source="ez_code_daemon",
-    )
-    cat, reason = classify_trial_failure(
-        passed=passed,
-        metrics=metrics,
-        error_text=error_text,
-        verifier_output=verifier_output,
-        timed_out="timeout" in error_text.lower(),
-        max_turns=guardrails.max_turns,
-        verifier_ran=verifier_ran,
-    )
-    trial.metrics = metrics
-    trial.failure_category = cat
-    trial.failure_reason = redact_text(reason)
-    trial.verifier_output = redact_text(verifier_output)
-    trial.status = TrialStatus.PASSED if passed else (TrialStatus.INFRA_ERROR if cat.is_infra else TrialStatus.FAILED)
     trial.finished_at = utc_now_iso()
     return store.upsert_trial(trial)
 
@@ -276,20 +133,44 @@ async def execute_trial_harbor(
 
     proxy_url_for_container: str | None = None
     proxy_active = False
-    if proxy is not None and guardrails.use_metering_proxy and target.base_url:
+    try:
+        native = await asyncio.to_thread(prepare_native, target, profile_mode, allow_env_vals)
+        if target.binary_digest and target.binary_digest != await asyncio.to_thread(binary_digest, target):
+            raise ValueError("하네스 바이너리가 변경됐습니다. 새 실행을 구성하세요.")
+        if target.config_digest and target.config_digest != native.digest:
+            raise ValueError("하네스 설정이 변경됐습니다. 새 실행을 구성하세요.")
+        if guardrails.strict_metering and (
+            not native.upstream or not proxy or not guardrails.use_metering_proxy
+        ):
+            raise ValueError("엄격 계측에 사용할 수 있는 프록시 경로가 없습니다.")
+    except (OSError, ValueError, TypeError) as exc:
+        trial.status = TrialStatus.INFRA_ERROR
+        trial.failure_category = FailureCategory.INFRA_CONTAINER
+        trial.termination_reason = "configuration_error"
+        trial.failure_reason = redact_text(str(exc), extra_secrets)
+        trial.finished_at = utc_now_iso()
+        return store.upsert_trial(trial)
+    if native.api_key:
+        extra_secrets = (*extra_secrets, native.api_key)
+    if proxy is not None and guardrails.use_metering_proxy and native.upstream:
         inject_headers: dict[str, str] = {}
-        if target.api_key_env and target.api_key_env in allow_env_vals:
-            inject_headers["Authorization"] = f"Bearer {allow_env_vals[target.api_key_env]}"
+        if native.api_key:
+            prefix = "Bearer " if native.auth_header == "Authorization" else ""
+            inject_headers[native.auth_header] = prefix + native.api_key
+            allow_env_vals = {k: v for k, v in allow_env_vals.items() if v != native.api_key}
         proxy.register_trial(
             TrialProxyRoute(
                 trial_id=trial.id,
-                upstream_base_url=target.base_url,
+                upstream_base_url=native.upstream,
                 inject_headers=inject_headers,
                 extra_secrets=extra_secrets,
+                model=target.model,
+                pin_single_model=pin_single_model,
             )
         )
         proxy_url_for_container = proxy.trial_base_url(trial.id, for_docker=True)
         proxy_active = True
+        extra_secrets = (*extra_secrets, proxy_url_for_container)
 
     trial.effective_timeout_sec = guardrails.task_timeout_sec
     trial.metrics_version = 2
@@ -334,9 +215,13 @@ async def execute_trial_harbor(
                     override_timeout_sec=guardrails.task_timeout_sec,
                     kwargs=agent_kwargs,
                 ),
-                environment=EnvironmentConfig(type="docker", delete=True, extra_docker_compose=[overlay_path]),
+                environment=EnvironmentConfig(
+                    type="docker", delete=True, extra_docker_compose=[overlay_path]
+                ),
             )
             harbor_trial = await Trial.create(cfg)
+            harbor_trial.agent.target = target
+            harbor_trial.agent.native = native
             harbor_trial.agent.allow_env_values = allow_env_vals
             harbor_trial.agent.corp_proxy_env = net.proxy_env if not proxy_active else {}
             harbor_trial.agent.proxy_base_url = proxy_url_for_container
@@ -349,10 +234,31 @@ async def execute_trial_harbor(
         finally:
             summary = proxy.unregister_trial(trial.id) if proxy and proxy_active else None
         events = await asyncio.to_thread(
-            finalize_trial, trial, Path(tmp) / trial_name, result_data,
-            duration=round(time.perf_counter() - t0, 2), max_turns=guardrails.max_turns,
-            proxy=summary, error=error, secrets=extra_secrets, cancelled=cancelled,
+            finalize_trial,
+            trial,
+            Path(tmp) / trial_name,
+            result_data,
+            duration=round(time.perf_counter() - t0, 2),
+            max_turns=guardrails.max_turns,
+            proxy=summary,
+            error=error,
+            secrets=extra_secrets,
+            cancelled=cancelled,
         )
+        if (
+            target.provider_version
+            and trial.harness_version
+            and target.provider_version not in trial.harness_version
+        ):
+            trial.warnings.append(f"등록 버전 {target.provider_version} · 실행 버전 {trial.harness_version}")
+        if summary and summary.get("successful_requests", 0) < trial.metrics.usage_samples:
+            trial.telemetry_status = "partial"
+            trial.warnings.append("확인된 모델 응답 수보다 프록시 성공 요청 수가 적습니다.")
+        if summary and summary.get("model_mismatch"):
+            trial.warnings.append("모델 고정 위반 · 다른 모델 요청이 감지됐습니다.")
+            trial.telemetry_status = "partial"
+        if guardrails.strict_metering and not trial.metrics.measured_requests:
+            trial.warnings.append("엄격 계측 · 요청 미관측으로 효율성 비교에서 제외")
         publish_evidence(destination, trial, result_data, extra_secrets)
         trial.trace_path = store.write_trace_events(trial.run_id, trial.id, events, attempt=trial.attempt)
         trial.finished_at = utc_now_iso()
@@ -382,7 +288,9 @@ async def execute_trial_mock(
 
     await asyncio.sleep(0.05)
 
-    seed = hashlib.sha256(f"{target.id}:{trial.benchmark_id}:{trial.task_id}:{trial.repeat_index}:{trial.attempt}".encode()).digest()
+    seed = hashlib.sha256(
+        f"{target.id}:{trial.benchmark_id}:{trial.task_id}:{trial.repeat_index}:{trial.attempt}".encode()
+    ).digest()
     score_roll = seed[0] / 255.0
 
     # Give harnesses distinct realistic profiles (prompt tax, speed, pass tendency)
@@ -409,7 +317,8 @@ async def execute_trial_mock(
         trial.trace_path = store.write_trace_events(
             trial.run_id,
             trial.id,
-            [{"type": "error", "status": 429, "detail": "Rate limit exceeded (mock)"}], attempt=trial.attempt,
+            [{"type": "error", "status": 429, "detail": "Rate limit exceeded (mock)"}],
+            attempt=trial.attempt,
         )
         return store.upsert_trial(trial)
 
@@ -437,8 +346,12 @@ async def execute_trial_mock(
         total_tokens=in_tok + out_tok,
         prompt_bytes_total=in_tok * 4,
         system_prompt_bytes=sys_tax,
-        turns=turns, completed_turns=turns, usage_samples=turns, usage_source="mock",
-        measured_requests=turns, ttft_samples=turns,
+        turns=turns,
+        completed_turns=turns,
+        usage_samples=turns,
+        usage_source="mock",
+        measured_requests=turns,
+        ttft_samples=turns,
         tool_calls=tool_calls,
         tool_errors=tool_errors,
         edit_calls=edit_calls,
@@ -469,10 +382,16 @@ async def execute_trial_mock(
         trial.run_id,
         trial.id,
         [
-            {"type": "step_start", "harness": target.harness.value, "model": target.model, "task": trial.task_id},
+            {
+                "type": "step_start",
+                "harness": target.harness.value,
+                "model": target.model,
+                "task": trial.task_id,
+            },
             {"type": "tool_result", "tool": "edit", "isError": bool(edit_errors)},
             {"type": "verifier", "passed": passed, "reward": metrics.reward},
-        ], attempt=trial.attempt,
+        ],
+        attempt=trial.attempt,
     )
     return store.upsert_trial(trial)
 
@@ -618,7 +537,9 @@ def import_offline_bundle(bundle_tar_gz: Path, paths: BenchPaths) -> dict[str, A
 
     img_tar = paths.cache_dir / "images" / "docker-images.tar"
     if img_tar.is_file() and shutil.which("docker"):
-        proc = subprocess.run(["docker", "load", "-i", str(img_tar)], capture_output=True, text=True, timeout=1200, check=False)
+        proc = subprocess.run(
+            ["docker", "load", "-i", str(img_tar)], capture_output=True, text=True, timeout=1200, check=False
+        )
         loaded_images = proc.returncode == 0
         img_tar.unlink(missing_ok=True)
 

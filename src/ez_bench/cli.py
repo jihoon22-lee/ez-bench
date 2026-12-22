@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 import uvicorn
@@ -13,7 +13,8 @@ import uvicorn
 from ez_bench.analysis.replay import reanalyze
 from ez_bench.catalog import list_benchmarks, list_presets
 from ez_bench.config import BenchPaths
-from ez_bench.ez_code_loader import discover_all_targets, load_yaml_targets, save_yaml_targets
+from ez_bench.ez_code_loader import discover_all_targets, link_target, load_yaml_targets, save_yaml_targets
+from ez_bench.integrations.ez_code.client import EzCodeClient
 from ez_bench.models import (
     ExecutionMode,
     GuardrailConfig,
@@ -22,6 +23,7 @@ from ez_bench.models import (
     RunCreateRequest,
     TargetSpec,
 )
+from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.report import render_static_html_report
 from ez_bench.runner import export_offline_bundle, import_offline_bundle, prefetch_benchmark
 from ez_bench.scheduler import RunScheduler
@@ -34,9 +36,74 @@ targets_app = typer.Typer(help="Discover and manage evaluation targets.")
 benchmarks_app = typer.Typer(help="Inspect benchmarks and presets.")
 bundle_app = typer.Typer(help="Export/import offline air-gap bundles.")
 
+ez_app = typer.Typer(help="Read-only ez-code catalog and real-world aggregates.")
+app.add_typer(ez_app, name="ez-code")
 app.add_typer(targets_app, name="targets")
 app.add_typer(benchmarks_app, name="benchmarks")
 app.add_typer(bundle_app, name="bundle")
+
+
+def _print_json(data) -> None:
+    typer.echo(json.dumps(redact_obj(data), ensure_ascii=False, indent=2))
+
+
+@ez_app.command("status")
+def cli_ez_status() -> None:
+    _print_json(asyncio.run(discover_all_targets(BenchPaths.resolve()))["ez_code_daemon"])
+
+
+@ez_app.command("providers")
+def cli_ez_providers() -> None:
+    providers = asyncio.run(discover_all_targets(BenchPaths.resolve()))["providers"]
+    _print_json([t.model_dump(mode="json") for t in providers])
+
+
+@ez_app.command("usage")
+def cli_ez_usage(
+    days: int = 7,
+    by: str = "provider",
+    start: Annotated[str | None, typer.Option("--from")] = None,
+    end: Annotated[str | None, typer.Option("--to")] = None,
+    tz: str = "Asia/Seoul",
+) -> None:
+    try:
+        _print_json(asyncio.run(EzCodeClient().usage(days=days, by=by, start=start, end=end, tz=tz)))
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+
+
+@targets_app.command("link")
+def cli_link(
+    provider: str,
+    model: str,
+    target_id: Annotated[str, typer.Option("--id")],
+    name: Annotated[str, typer.Option("--name")] = "",
+) -> None:
+    paths = BenchPaths.resolve()
+    providers = asyncio.run(discover_all_targets(paths))["providers"]
+    base = next((t for t in providers if t.ez_code_provider_id == provider or t.id == provider), None)
+    if not base:
+        raise typer.BadParameter("Unknown ez-code Provider")
+    try:
+        target = link_target(base, target_id, model, name)
+        save_yaml_targets(
+            paths.targets_yaml,
+            [t for t in load_yaml_targets(paths.targets_yaml) if t.id != target_id] + [target],
+        )
+        typer.echo(f"Linked {target.id}")
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+
+
+@targets_app.command("delete")
+def cli_delete_target(target_id: str) -> None:
+    paths = BenchPaths.resolve()
+    targets = load_yaml_targets(paths.targets_yaml)
+    kept = [t for t in targets if t.id != target_id]
+    if len(kept) == len(targets):
+        raise typer.BadParameter("Unknown YAML target")
+    save_yaml_targets(paths.targets_yaml, kept)
+    typer.echo(f"Removed {target_id}")
 
 
 @targets_app.command("list")
@@ -47,14 +114,17 @@ def cli_targets_list(
     paths = BenchPaths.resolve()
     info = asyncio.run(discover_all_targets(paths, probe_models=probe_models))
     if json_out:
-        typer.echo(json.dumps({**info, "targets": [t.model_dump(mode="json") for t in info["targets"]]}, indent=2, ensure_ascii=False))
+        info.pop("providers")
+        _print_json({**info, "targets": [t.model_dump(mode="json") for t in info["targets"]]})
         return
     typer.echo(f"ez-code root : {info['ez_code_instance_root'] or '(not detected)'}")
     typer.echo(f"ez-code live : {'connected' if info['ez_code_daemon']['connected'] else 'offline'}")
     typer.echo(f"targets.yaml : {info['targets_yaml']}\n")
     for t in info["targets"]:
         bin_status = f"OK ({t.binary_glibc_max or 'elf'})" if t.binary_exists else "MISSING"
-        typer.echo(f"  - {t.id:<26} | {t.harness.value:<8} | {t.model:<28} | src={t.source:<14} | bin={bin_status}")
+        typer.echo(
+            f"  - {t.id:<26} | {t.harness.value:<8} | {t.model:<28} | src={t.source:<14} | bin={bin_status}"
+        )
 
 
 @targets_app.command("add")
@@ -141,7 +211,11 @@ def cli_run(
     profile: Annotated[ProfileMode, typer.Option("--profile")] = ProfileMode.STOCK,
     thinking: Annotated[str | None, typer.Option("--thinking")] = None,
     pin_single_model: Annotated[bool, typer.Option("--pin-single-model/--no-pin-single-model")] = True,
-    mode: Annotated[ExecutionMode, typer.Option("--mode")] = ExecutionMode.HARBOR_OFFLINE,
+    mode: Annotated[Literal["harbor_offline", "mock"], typer.Option("--mode")] = "harbor_offline",
+    models: Annotated[list[str] | None, typer.Option("--model", help="Repeat TARGET=PROVIDER/MODEL")] = None,
+    strengths: Annotated[list[str] | None, typer.Option("--target-thinking", help="TARGET=LEVEL")] = None,
+    proxy: Annotated[bool, typer.Option("--proxy/--no-proxy")] = True,
+    strict_metering: Annotated[bool, typer.Option("--strict-metering")] = False,
     concurrency: Annotated[int, typer.Option("--concurrency")] = 2,
     timeout_sec: Annotated[int, typer.Option("--timeout-sec")] = 600,
     name: Annotated[str, typer.Option("--name")] = "",
@@ -152,8 +226,22 @@ def cli_run(
 
     async def _go() -> None:
         discovered = await discover_all_targets(paths)
+        overrides: dict[str, list[str]] = {}
+        for model in models or []:
+            tid, _, mid = model.partition("=")
+            if tid not in targets or not mid:
+                raise typer.BadParameter("--model requires TARGET=PROVIDER/MODEL")
+            overrides.setdefault(tid, []).append(mid)
+        levels = {}
+        for entry in strengths or []:
+            tid, _, level = entry.partition("=")
+            if tid not in targets or not level:
+                raise typer.BadParameter("--target-thinking requires TARGET=LEVEL")
+            levels[tid] = level
         req = RunCreateRequest(
             name=name,
+            model_overrides=overrides,
+            thinking_overrides=levels,
             target_ids=targets,
             preset=preset,
             benchmarks=benchmarks or [],
@@ -161,8 +249,13 @@ def cli_run(
             profile_mode=profile,
             thinking_level=thinking,
             pin_single_model=pin_single_model,
-            execution_mode=mode,
-            guardrails=GuardrailConfig(default_concurrency=concurrency, task_timeout_sec=timeout_sec),
+            execution_mode=ExecutionMode(mode),
+            guardrails=GuardrailConfig(
+                default_concurrency=concurrency,
+                task_timeout_sec=timeout_sec,
+                use_metering_proxy=proxy,
+                strict_metering=strict_metering,
+            ),
         )
         run = scheduler.create_run(req, discovered["targets"])
         typer.echo(f"Created {run.id}: {run.total_trials} trials")
@@ -181,6 +274,8 @@ def cli_run(
 
     try:
         asyncio.run(_go())
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:
         scheduler.shutdown()
         store.close()

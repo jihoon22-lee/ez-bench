@@ -118,7 +118,6 @@ export function RunLauncher({ targets, benchmarks, presets, onLaunched }: Props)
               onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
             >
               <option value="harbor_offline">Harbor 오프라인 Docker (표준 격리)</option>
-              <option value="ez_code_daemon">ez-code Daemon 경유 (전체 스택 비교)</option>
               <option value="mock">Mock 시뮬레이터 (UI·파이프라인 빠른 점검)</option>
             </select>
           </div>

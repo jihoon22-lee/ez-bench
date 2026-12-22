@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import getpass
 import json
 import os
@@ -9,18 +10,20 @@ import re
 import shutil
 import subprocess
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-import httpx
 import yaml
 
+from ez_bench.adapters.native import native_models
 from ez_bench.config import (
     BenchPaths,
-    resolve_ez_code_daemon_url,
     resolve_ez_code_instance_root,
 )
+from ez_bench.integrations.ez_code.client import EzCodeClient
 from ez_bench.models import HarnessKind, ProfileMode, TargetSpec
+from ez_bench.redaction import redact_obj
 
 USER_VAR_RE = re.compile(r"\$USER\b|\$\{USER\}")
 GLIBC_RE = re.compile(r"GLIBC_(\d+)\.(\d+)")
@@ -62,6 +65,12 @@ def inspect_binary_glibc_max(executable: str) -> tuple[bool, str | None]:
     if not resolved or not Path(resolved).is_file():
         return False, None
     real = str(Path(resolved).resolve())
+    stat = Path(real).stat()
+    return _inspect_binary(real, stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=64)
+def _inspect_binary(real: str, size: int, modified_ns: int) -> tuple[bool, str | None]:
     readelf = shutil.which("readelf")
     if not readelf:
         return True, None
@@ -94,15 +103,20 @@ def _build_safe_probe_env(
         "TMPDIR": tmp_dir,
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
     }
-    for k, v in env_paths.items():
-        if v:
-            env[k] = _expand_user_var(v)
+    # Model probes must never write to a real user's HOME, XDG, or agent dirs.
+    env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+    for key in (
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "PI_CODING_AGENT_DIR",
+    ):
+        env[key] = str(Path(tmp_dir) / key)
     for key in allow_env:
-        if key in os.environ:
+        if key in os.environ and key not in env and key.endswith(("_API_KEY", "_TOKEN")):
             env[key] = os.environ[key]
-    for net_key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"):
-        if net_key in os.environ:
-            env[net_key] = os.environ[net_key]
     return env
 
 
@@ -158,7 +172,7 @@ def probe_harness_models(
         token = s.split()[0]
         parts = s.split()
         if "/" in token and not token.startswith("/"):
-            cand = token
+            cand = s
         elif len(parts) >= 2 and not parts[0].startswith("-"):
             cand = f"{parts[0]}/{parts[1]}"
         else:
@@ -169,97 +183,125 @@ def probe_harness_models(
     return models[:200]
 
 
-def load_ez_code_providers_static(
-    instance_root: Path | None = None,
-    *,
-    probe_models: bool = False,
-) -> tuple[list[TargetSpec], Path | None]:
-    """Read ez-code's providers.json read-only and turn registered providers into TargetSpecs."""
-    root = resolve_ez_code_instance_root(instance_root)
-    if root is None:
-        return [], None
-    providers_file = root / "providers.json"
-    try:
-        raw = json.loads(providers_file.read_text(encoding="utf-8"))
-    except Exception:
-        return [], root
-    if not isinstance(raw, list):
-        return [], root
+PATH_KEYS = {
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "PI_CODING_AGENT_DIR",
+}
 
-    targets: list[TargetSpec] = []
-    for item in raw:
+
+def _provider_target(item: dict, previous: TargetSpec | None = None) -> TargetSpec | None:
+    fields = {k.lower(): v for k, v in item.items()}
+    pid = str(fields.get("id") or "").strip()
+    if not pid:
+        return None
+    proto = str(fields.get("protocol") or (previous.provider_protocol if previous else "") or "")
+    exe = str(fields.get("executable") or (previous.executable if previous else "") or "")
+    harness = _protocol_to_harness(proto, exe)
+    if proto.lower() == "v1":
+        return None
+    exe = exe or shutil.which(harness.value) or ""
+    management = str(fields.get("management") or (previous.management if previous else "") or "external")
+    paths = {
+        str(k): _expand_user_var(v)
+        for k, v in (fields.get("env") or {}).items()
+        if k in PATH_KEYS and isinstance(v, str) and v
+    }
+    if not paths and previous:
+        paths = previous.env_paths
+    profile = fields.get("profile")
+    native = fields.get("nativeconfig")
+    if profile:
+        root = Path(_expand_user_var(profile)).expanduser()
+        if native and not Path(native).is_absolute():
+            native = str(root / "config" / native)
+        if harness in (HarnessKind.PI, HarnessKind.OMP):
+            default = ".pi" if harness == HarnessKind.PI else ".omp"
+            if paths.get("PI_CODING_AGENT_DIR"):
+                root = Path(paths["PI_CODING_AGENT_DIR"])
+            elif paths.get("HOME") and (management != "external" or root == Path.home() / default / "agent"):
+                root = Path(paths["HOME"]) / default / "agent"
+            elif management != "external":
+                root = root / "agent"
+        profile = str(root)
+    elif previous:
+        profile = previous.profile_dir
+    models = []
+    for model in fields.get("models") or []:
+        if isinstance(model, str):
+            models.append(model)
+        elif isinstance(model, dict) and model.get("id"):
+            prefix = model.get("providerID") or model.get("provider")
+            models.append(f"{prefix}/{model['id']}" if prefix else model["id"])
+    exists, libc = inspect_binary_glibc_max(exe)
+    default = fields.get("defaultmodel")
+    target = TargetSpec(
+        id=f"ezcode:{pid}",
+        name=f"{fields.get('name') or pid} ({harness.value})",
+        harness=harness,
+        executable=exe,
+        provider_protocol=proto,
+        ez_code_provider_id=pid,
+        provider_version=fields.get("version") or (previous.provider_version if previous else None),
+        management=management,
+        linked=True,
+        lifecycle=fields.get("lifecycle"),
+        catalog_state=fields.get("catalogstate"),
+        distribution_verified=(fields.get("distribution") or {}).get("verified"),
+        default_model=default or None,
+        variants=fields.get("variants") or {},
+        source="ez_code_static",
+        model=default if default and default in models else "default",
+        native_config=native or (previous.native_config if previous else None),
+        profile_dir=profile,
+        env_paths=paths,
+        allow_env=fields.get("allowenv") or (previous.allow_env if previous else []),
+        binary_exists=exists,
+        binary_glibc_max=libc,
+        available_models=list(dict.fromkeys(models)),
+    )
+    if not target.available_models and not target.catalog_state:
+        try:
+            target.available_models = native_models(target)
+        except (ValueError, OSError, TypeError, AttributeError):
+            target.catalog_state = "error"
+    if target.model == "default" and len(target.available_models) == 1:
+        target.model = target.available_models[0]
+    return target
+
+
+def load_ez_code_providers_static(
+    instance_root: Path | None = None, *, probe_models: bool = False
+) -> tuple[list[TargetSpec], Path | None]:
+    root = resolve_ez_code_instance_root(instance_root)
+    if not root:
+        return [], None
+    try:
+        items = json.loads((root / "providers.json").read_text("utf-8"))
+    except (ValueError, OSError):
+        return [], root
+    targets = []
+    for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
             continue
-        pid = str(item.get("ID") or item.get("id") or "").strip()
-        if not pid:
+        try:
+            target = _provider_target(item)
+        except (OSError, ValueError, TypeError, AttributeError):
             continue
-        name = str(item.get("Name") or item.get("name") or pid).strip()
-        protocol = str(item.get("Protocol") or item.get("protocol") or "").strip()
-        executable = str(item.get("Executable") or item.get("executable") or "").strip()
-        profile = str(item.get("Profile") or item.get("profile") or "").strip() or None
-        native_cfg = str(item.get("nativeConfig") or item.get("NativeConfig") or "").strip() or None
-        raw_env = item.get("env") or item.get("Env") or {}
-        env_paths = {str(k): _expand_user_var(str(v)) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
-        allow_env = [str(x) for x in (item.get("allowEnv") or item.get("AllowEnv") or [])]
-
-        harness = _protocol_to_harness(protocol, executable)
-        if not executable:
-            executable = shutil.which(harness.value) or ""
-        exists, glibc_max = inspect_binary_glibc_max(executable)
-
-        avail_models: list[str] = []
-        if probe_models and exists:
-            avail_models = probe_harness_models(harness, executable, env_paths=env_paths, allow_env=allow_env)
-        default_model = avail_models[0] if avail_models else "default"
-
-        targets.append(
-            TargetSpec(
-                id=f"ezcode:{pid}",
-                name=f"{name} ({harness.value})",
-                harness=harness,
-                model=default_model,
-                executable=executable,
-                source="ez_code_static",
-                ez_code_provider_id=pid,
-                profile_dir=profile,
-                native_config=native_cfg,
-                env_paths=env_paths,
-                allow_env=allow_env,
-                available_models=avail_models,
-                binary_exists=exists,
-                binary_glibc_max=glibc_max,
-                notes=f"Imported read-only from {providers_file}",
-            )
-        )
+        if target:
+            if probe_models and not target.available_models and target.binary_exists:
+                target.available_models = probe_harness_models(target.harness, target.executable)
+            targets.append(target)
     return targets, root
 
 
-async def load_ez_code_daemon_live(daemon_url: str | None = None, timeout_sec: float = 2.5) -> dict[str, Any]:
-    """Query a live ez-code Daemon read-only for real-time provider state & models."""
-    url = resolve_ez_code_daemon_url(daemon_url)
-    if not url:
-        return {"connected": False, "url": None, "providers": [], "error": "EZ_CODE_DAEMON_URL not configured"}
-    try:
-        async with httpx.AsyncClient(timeout=timeout_sec, trust_env=False) as client:
-            health = await client.get(f"{url}/ipc/health")
-            state_resp = await client.get(f"{url}/api/state")
-            if state_resp.status_code != 200:
-                return {
-                    "connected": health.status_code == 200,
-                    "url": url,
-                    "providers": [],
-                    "error": f"/api/state returned HTTP {state_resp.status_code}",
-                }
-            state = state_resp.json()
-            providers = state.get("providers") or []
-            return {
-                "connected": True,
-                "url": url,
-                "providers": providers if isinstance(providers, list) else [],
-                "error": None,
-            }
-    except Exception as exc:
-        return {"connected": False, "url": url, "providers": [], "error": str(exc)}
+async def load_ez_code_daemon_live(
+    daemon_url: str | None = None, timeout_sec: float = 2.5, *, instance_root: Path | None = None
+) -> dict[str, Any]:
+    return await EzCodeClient(instance_root, daemon_url, timeout_sec).state()
 
 
 def load_yaml_targets(targets_yaml: Path) -> list[TargetSpec]:
@@ -297,11 +339,50 @@ def save_yaml_targets(targets_yaml: Path, targets: list[TargetSpec]) -> None:
     targets_yaml.parent.mkdir(parents=True, exist_ok=True)
     serializable = []
     for t in targets:
-        d = t.model_dump(mode="json", exclude={"binary_exists", "binary_glibc_max"})
+        d = t.model_dump(
+            mode="json",
+            exclude={
+                "binary_exists",
+                "binary_glibc_max",
+                "available_models",
+                "variants",
+                "catalog_state",
+                "lifecycle",
+                "distribution_verified",
+                "management",
+                "provider_version",
+                "provider_protocol",
+                "default_model",
+                "config_digest",
+                "binary_digest",
+                "source_target_id",
+                "proxy_ready",
+                "linked",
+            },
+        )
+        if t.ez_code_provider_id:
+            for key in ("executable", "profile_dir", "native_config", "env_paths"):
+                d.pop(key, None)
+        if any(k not in PATH_KEYS for k in t.env_paths):
+            raise ValueError("허용된 프로필 경로 변수만 지정할 수 있습니다.")
+        if redact_obj(d) != d:
+            raise ValueError("타깃에 비밀값을 저장할 수 없습니다.")
         serializable.append(d)
-    targets_yaml.write_text(
-        yaml.safe_dump({"targets": serializable}, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=targets_yaml.parent, delete=False) as out:
+        yaml.safe_dump({"targets": serializable}, out, sort_keys=False, allow_unicode=True)
+    Path(out.name).replace(targets_yaml)
+
+
+def link_target(provider: TargetSpec, target_id: str, model: str, name: str = "") -> TargetSpec:
+    if not provider.ez_code_provider_id or model not in provider.available_models:
+        raise ValueError("Provider에서 사용할 수 있는 모델을 선택하세요.")
+    return TargetSpec(
+        id=target_id,
+        name=name or f"{provider.name} · {model}",
+        model=model,
+        harness=provider.harness,
+        ez_code_provider_id=provider.ez_code_provider_id,
+        source="yaml",
     )
 
 
@@ -322,7 +403,7 @@ def discover_local_cli_defaults() -> list[TargetSpec]:
                 id=f"local:{harness.value}",
                 name=label,
                 harness=harness,
-                model="pics/PICS LLM",
+                model="default",
                 executable=str(Path(exe).resolve()),
                 source="cli",
                 profile_mode=ProfileMode.STOCK,
@@ -343,72 +424,70 @@ async def discover_all_targets(
     probe_models: bool = False,
 ) -> dict[str, Any]:
     """Hybrid discovery: ez-code static + live Daemon + targets.yaml + local CLI fallbacks."""
-    by_id: dict[str, TargetSpec] = {}
-
-    for t in discover_local_cli_defaults():
-        by_id[t.id] = t
-
-    ez_targets, detected_root = load_ez_code_providers_static(ez_code_root, probe_models=probe_models)
-    for t in ez_targets:
-        by_id[t.id] = t
-
-    daemon_info = await load_ez_code_daemon_live(daemon_url)
-    if daemon_info["connected"]:
-        for prov in daemon_info["providers"]:
-            if not isinstance(prov, dict):
-                continue
-            pid = str(prov.get("id") or "").strip()
-            if not pid:
-                continue
-            tid = f"ezcode:{pid}"
-            models_raw = prov.get("models") or []
-            live_models: list[str] = []
-            for m in models_raw:
-                if isinstance(m, str):
-                    live_models.append(m)
-                elif isinstance(m, dict):
-                    mp = str(m.get("providerID") or m.get("provider") or "").strip()
-                    mid = str(m.get("id") or "").strip()
-                    if mp and mid:
-                        live_models.append(f"{mp}/{mid}")
-                    elif mid:
-                        live_models.append(mid)
-            if tid in by_id:
-                existing = by_id[tid]
-                if live_models:
-                    existing.available_models = live_models
-                    if existing.model == "default":
-                        existing.model = live_models[0]
-                existing.source = "ez_code_daemon"
+    local, (static, detected_root), daemon_info, yaml_targets = await asyncio.gather(
+        asyncio.to_thread(discover_local_cli_defaults),
+        asyncio.to_thread(load_ez_code_providers_static, ez_code_root, probe_models=probe_models),
+        load_ez_code_daemon_live(daemon_url, instance_root=ez_code_root),
+        asyncio.to_thread(load_yaml_targets, paths.targets_yaml),
+    )
+    by_id = {t.id: t for t in local + static}
+    for t in local:
+        try:
+            t.available_models = native_models(t)
+            if probe_models and not t.available_models:
+                t.available_models = await asyncio.to_thread(probe_harness_models, t.harness, t.executable)
+        except (TypeError, ValueError, OSError, AttributeError):
+            t.catalog_state = "error"
+    for item in daemon_info.pop("providers"):
+        tid = f"ezcode:{item['id']}"
+        try:
+            target = _provider_target(item, by_id.get(tid))
+        except (TypeError, ValueError, OSError, AttributeError):
+            continue
+        if target:
+            target.source = "ez_code_daemon"
+            by_id[tid] = target
+    providers = [t for t in by_id.values() if t.ez_code_provider_id]
+    for t in yaml_targets:
+        if t.ez_code_provider_id:
+            provider = by_id.get(f"ezcode:{t.ez_code_provider_id}")
+            if provider and provider.harness == t.harness:
+                # Linked targets inherit current provider paths and catalog, but
+                # retain the explicitly selected model and benchmark settings.
+                for key in (
+                    "executable",
+                    "native_config",
+                    "profile_dir",
+                    "env_paths",
+                    "management",
+                    "catalog_state",
+                    "lifecycle",
+                    "distribution_verified",
+                    "default_model",
+                    "variants",
+                    "available_models",
+                    "provider_protocol",
+                    "provider_version",
+                    "binary_exists",
+                    "binary_glibc_max",
+                ):
+                    setattr(t, key, getattr(provider, key))
+                t.allow_env = list(dict.fromkeys([*provider.allow_env, *t.allow_env]))
+                t.linked = True
             else:
-                harness = _protocol_to_harness(str(prov.get("protocol") or ""), str(prov.get("executable") or ""))
-                exe = str(prov.get("executable") or "") or (shutil.which(harness.value) or "")
-                exists, glibc_max = inspect_binary_glibc_max(exe)
-                by_id[tid] = TargetSpec(
-                    id=tid,
-                    name=f"{prov.get('name') or pid} ({harness.value} · live)",
-                    harness=harness,
-                    model=live_models[0] if live_models else "default",
-                    executable=exe,
-                    source="ez_code_daemon",
-                    ez_code_provider_id=pid,
-                    available_models=live_models,
-                    binary_exists=exists,
-                    binary_glibc_max=glibc_max,
-                )
-
-    # Standalone targets.yaml has highest precedence (explicit overrides & custom Model x Harness combos)
-    for t in load_yaml_targets(paths.targets_yaml):
+                t.catalog_state = "unavailable"
+                t.linked = False
+                t.notes = "연결한 Provider를 찾을 수 없습니다."
+        elif not t.available_models:
+            try:
+                t.available_models = native_models(t)
+            except (ValueError, OSError, AttributeError, TypeError):
+                t.catalog_state = "error"
         by_id[t.id] = t
-
     return {
         "targets": list(by_id.values()),
+        "providers": providers,
         "ez_code_instance_root": str(detected_root) if detected_root else None,
-        "ez_code_daemon": {
-            "connected": daemon_info["connected"],
-            "url": daemon_info["url"],
-            "provider_count": len(daemon_info["providers"]),
-            "error": daemon_info["error"],
-        },
+        "ez_code_daemon": {**daemon_info, "provider_count": len(providers)},
         "targets_yaml": str(paths.targets_yaml),
     }

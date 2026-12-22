@@ -15,7 +15,8 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 from ez_bench.adapters.harness import build_harness_invocation
-from ez_bench.models import HarnessKind, ProfileMode
+from ez_bench.adapters.native import NativeProfile, auth_entry, prepare_native
+from ez_bench.models import HarnessKind, ProfileMode, TargetSpec
 from ez_bench.telemetry.parser import parse_log
 
 CONTAINER_BIN_DIR = "/opt/ez-bench/bin"
@@ -72,7 +73,8 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         self.task_timeout_sec = int(task_timeout_sec)
         self._container_binary = f"{CONTAINER_BIN_DIR}/{self.harness.value}"
         self._container_ca: str | None = None
-        self._last_exit_code: int = 0
+        self.native: NativeProfile | None = None
+        self.target: TargetSpec | None = None
         self._libc_warning: str = ""
 
     @staticmethod
@@ -128,83 +130,52 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
 
     async def _stage_profile(self, environment: BaseEnvironment) -> None:
         """Stage read-only config/profile copies inside /tmp/ez-bench-profile (never touches host)."""
-        os_home = Path.home()
-
-        if self.harness == HarnessKind.OPENCODE:
+        target = self.target or TargetSpec(
+            id="isolated",
+            name="isolated",
+            harness=self.harness,
+            model=self.model_name or "default",
+            profile_dir=self.user_profile_dir,
+            native_config=self.native_config_path,
+        )
+        native = self.native or prepare_native(target, self.profile_mode, self.allow_env_values)
+        destinations = {
+            HarnessKind.OPENCODE: "config/opencode/opencode.json",
+            HarnessKind.PI: "agent/models.json",
+            HarnessKind.OMP: "agent/models.yml"
+            if not native.path or native.path.suffix != ".json"
+            else "agent/models.json",
+        }
+        if self.harness not in destinations:
+            return
+        # Only the staged copy is mutable. No session database is uploaded.
+        with tempfile.TemporaryDirectory(prefix="ez-profile-") as tmp:
+            root = Path(tmp)
+            for source, relative in native.files:
+                dest = root / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(source.read_bytes())
+            if native.config:
+                dest = root / destinations[self.harness]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(native.render(self.proxy_base_url), encoding="utf-8")
+            auth = auth_entry(target, native)
+            if auth:
+                dest = root / auth[0]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(json.dumps(auth[1]), encoding="utf-8")
+            for file in root.rglob("*"):
+                if file.is_file():
+                    remote = f"{CONTAINER_PROFILE_ROOT}/{file.relative_to(root)}"
+                    await environment.exec(
+                        command=f"mkdir -p {shlex.quote(str(Path(remote).parent))}", user="root"
+                    )
+                    file.chmod(0o600)
+                    await environment.upload_file(file, remote)
+        if environment.default_user is not None:
             await environment.exec(
-                command=(
-                    f"mkdir -p {CONTAINER_PROFILE_ROOT}/config/opencode "
-                    f"{CONTAINER_PROFILE_ROOT}/data/opencode"
-                ),
+                command=f"chown -R {shlex.quote(str(environment.default_user))} {CONTAINER_PROFILE_ROOT}",
                 user="root",
-            )
-            cfg_candidates = [
-                Path(self.native_config_path) if self.native_config_path else None,
-                os_home / ".config" / "opencode" / "opencode.json",
-            ]
-            cfg_src = next((p for p in cfg_candidates if p and p.is_file()), None)
-            if cfg_src is not None:
-                if self.profile_mode == ProfileMode.STOCK:
-                    # Strip user plugins/mcp/instructions in stock mode while keeping provider/model definitions
-                    try:
-                        parsed_cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
-                        if isinstance(parsed_cfg, dict):
-                            for drop_k in ("plugin", "plugins", "mcp", "instructions", "agent", "command"):
-                                parsed_cfg.pop(drop_k, None)
-                            with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as tf:
-                                json.dump(parsed_cfg, tf, ensure_ascii=False, indent=2)
-                                cleaned = Path(tf.name)
-                            try:
-                                await environment.upload_file(
-                                    cleaned, f"{CONTAINER_PROFILE_ROOT}/config/opencode/opencode.json"
-                                )
-                            finally:
-                                cleaned.unlink(missing_ok=True)
-                        else:
-                            await environment.upload_file(
-                                cfg_src, f"{CONTAINER_PROFILE_ROOT}/config/opencode/opencode.json"
-                            )
-                    except Exception:
-                        await environment.upload_file(
-                            cfg_src, f"{CONTAINER_PROFILE_ROOT}/config/opencode/opencode.json"
-                        )
-                else:
-                    await environment.upload_file(
-                        cfg_src, f"{CONTAINER_PROFILE_ROOT}/config/opencode/opencode.json"
-                    )
-
-            auth_candidates = [
-                (Path(self.user_profile_dir) / "data" / "opencode" / "auth.json")
-                if self.user_profile_dir
-                else None,
-                os_home / ".local" / "share" / "opencode" / "auth.json",
-            ]
-            auth_src = next((p for p in auth_candidates if p and p.is_file()), None)
-            if auth_src is not None:
-                await environment.upload_file(auth_src, f"{CONTAINER_PROFILE_ROOT}/data/opencode/auth.json")
-
-        elif self.harness in (HarnessKind.PI, HarnessKind.OMP):
-            default_dir = os_home / (".pi" if self.harness == HarnessKind.PI else ".omp") / "agent"
-            src_dir = Path(self.user_profile_dir) if self.user_profile_dir else default_dir
-            if src_dir.is_dir():
-                if self.profile_mode == ProfileMode.USER:
-                    await environment.upload_dir(src_dir, f"{CONTAINER_PROFILE_ROOT}/agent")
-                else:
-                    # Stock mode: stage ONLY minimal provider/model/auth registry files (no skills/extensions/sessions)
-                    stock_files = (
-                        ("models.json", "auth.json", "models-store.json")
-                        if self.harness == HarnessKind.PI
-                        else ("models.yml", "models.json", "auth.json", "agent.db", "models.db")
-                    )
-                    for fname in stock_files:
-                        fpath = src_dir / fname
-                        if fpath.is_file():
-                            await environment.upload_file(fpath, f"{CONTAINER_PROFILE_ROOT}/agent/{fname}")
-        elif self.native_config_path and Path(self.native_config_path).is_file():
-            dest_name = Path(self.native_config_path).name
-            await environment.upload_file(
-                Path(self.native_config_path),
-                f"{CONTAINER_PROFILE_ROOT}/agent/{dest_name}",
             )
 
     async def run(
@@ -242,9 +213,7 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         )
 
         # Capture full stdout/stderr into structured log file inside /logs/agent
-        run_cmd = (
-            f"({inv.shell_command}) > {shlex.quote(CONTAINER_STREAM_LOG)} 2>&1"
-        )
+        run_cmd = f"({inv.shell_command}) > {shlex.quote(CONTAINER_STREAM_LOG)} 2>&1"
         try:
             await self.exec_as_agent(
                 environment,
@@ -270,5 +239,6 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         context.n_cache_tokens = tel.cached_tokens
         context.n_output_tokens = tel.output_tokens
         context.cost_usd = tel.cost_usd
-        context.metadata = {"ez_bench": {"turns": tel.turns, "tool_calls": tel.tool_calls,
-                                          "libc_warning": self._libc_warning}}
+        context.metadata = {
+            "ez_bench": {"turns": tel.turns, "tool_calls": tel.tool_calls, "libc_warning": self._libc_warning}
+        }
