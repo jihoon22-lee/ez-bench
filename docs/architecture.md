@@ -11,10 +11,10 @@
 
 ## 2. 호스트 투명 계측·인증 브리지 프록시 (`proxy.py`)
 
-Docker 컨테이너에는 `host.docker.internal:host-gateway` 컴포즈 오버레이가 자동 주입됩니다. 타깃에 `base_url`이 설정되고 `use_metering_proxy=true`이면 트라이얼별 경로 `/t/<trial_id>/<upstream_path>`를 등록해 다음을 3개 하네스 동일 기준으로 측정합니다.
+Docker 컨테이너에는 `host.docker.internal:host-gateway` 컴포즈 오버레이가 자동 주입됩니다. 명시된 `base_url` 또는 선택한 네이티브 Provider의 URL을 해석할 수 있고 `use_metering_proxy=true`이면 트라이얼별 임시 경로를 등록해 다음을 3개 하네스 동일 기준으로 측정합니다.
 
-- **TTFT (`ttft_ms`)**: 업스트림 요청 전송부터 첫 비어있지 않은 응답/SSE 청크 수신까지 시간.
-- **생성 속도 (`tokens_per_sec`)**: 첫 청크 이후 생성 구간 대비 출력 토큰 수.
+- **TTFT (`ttft_ms`)**: 업스트림 요청 전송부터 첫 생성 SSE 이벤트까지의 시간. 역할 전용 이벤트와 keepalive는 제외하며 JSON 응답은 전체 시간만 기록한다.
+- **생성 속도 (`tokens_per_sec`)**: 첫 생성 이벤트 이후 측정한 스트리밍 구간 대비 해당 구간의 출력 토큰 수.
 - **하네스 세금 (`system_prompt_bytes`)**: 매 요청 JSON의 `system`/`developer` 메시지·`instructions`·`tools` 스키마 바이트 합계.
 - **토큰 및 HTTP 신뢰성**: OpenAI Chat/Responses·Anthropic Messages JSON 및 SSE 스트림에서 `input`/`output`/`cached` 토큰과 429·5xx·재시도 횟수를 수집합니다.
 - **사내 CA·프록시 승계**: 호스트의 `SSL_CERT_FILE`·`REQUESTS_CA_BUNDLE`·`NODE_EXTRA_CA_CERTS`·시스템 CA 번들과 `HTTP(S)_PROXY`를 자동 감지해 `ssl.create_default_context(cafile=...)` 및 컨테이너 환경에 전달합니다.
@@ -55,3 +55,16 @@ Docker 컨테이너에는 `host.docker.internal:host-gateway` 컴포즈 오버�
 Harbor가 채점한 결과와 에이전트 종료 사유는 서로 독립적이다. 예를 들어 타임아웃이라도 그 전에 작성한 답안이 채점을 통과하면 통과로 기록한다. 채점기 자체가 준비되지 않았으면 `infra_verifier`로 분리한다. 임시 Harbor 실행 공간에서 동기화한 뒤 마스킹한 결과, 채점 요약, Diff와 정규화한 트레이스만 시도별로 저장한다.
 
 종료한 이전 버전의 실행은 `ez-bench reanalyze RUN_ID` 또는 `POST /api/runs/{id}/reanalyze`로 다시 집계한다. 새 모델 호출이 없는 읽기 전용 분석본이며 원본은 유지된다. `GET /api/runs/{id}/trials/{trial_id}/trace`의 `attempt`, `offset`, `limit`으로 개별 시도의 전체 타임라인을 읽는다.
+
+## 6. ez-code와의 독립적 연계
+
+- 로컬 `daemon.sock` 또는 명시한 `EZ_CODE_DAEMON_URL`을 통해 `GET /ipc/health`, `GET /api/state`, `GET /api/usage/summary`만 사용한다. 상태 응답에서 Provider 필드와 지원 기능만 추출한다. 세션·프로젝트·워크스페이스 정보는 저장하거나 클라이언트에 반환하지 않는다.
+- `/api/ez-code/status`, `/api/ez-code/providers`, `/api/ez-code/usage?by=provider&days=7`이 CLI의 같은 명령에 대응한다. `by=model`, `from`, `to`, `tz`도 지원한다. 실사용 통계의 추정 속도와 실측 속도를 분리한다. 이 자료는 공식 과제 평가 분모에 넣지 않는다.
+- 연결 타깃은 `ez_code_provider_id`로 참조한다. 정적 등록과 실행 중인 카탈로그를 합치며 `defaultModel`이 없으면 사용자가 직접 모델을 정한다. 동일한 타깃에 `--model TARGET=PROVIDER/MODEL`을 여러 번 지정하면 별개의 비교 열로 펼친다. 모델별 지원 추론 옵션을 검사한다.
+- v0.1.0의 `ez_code_daemon` 결과는 조회만 가능하다. 운영 환경의 쓰기 동작과 호스트 채점을 제거하고 현재 버전에서는 Harbor와 모의 실행만 신규 생성한다.
+
+## 7. 네이티브 프로필과 계측 범위
+
+OpenCode V2의 `providers.<id>.settings.baseURL`과 Pi·OMP의 `providers.<id>.baseUrl`을 해석한다. 선택한 Provider의 설정만 임시로 변경하고, 호스트가 처리할 수 있는 API 키는 프록시가 전달한다. 원본 파일과 세션 DB를 변경하지 않는다. `stock`은 선택한 모델의 Provider 정의만 사용하고 `user`는 허용된 확장·스킬·설정 파일을 추가한다.
+
+프록시 경로는 각 시도 종료 시 폐기한다. 대화가 일치하는 오류 후 재요청만 재시도 수에 포함한다. 사용량이 빠진 요청이 있으면 하네스의 확정 사용량을 사용하고 출처를 표시한다. `--strict-metering`은 알 수 없는 업스트림을 사전에 거절한다. 실행 중 관측되지 않은 네트워크 지표는 비교에 포함하지 않는다.

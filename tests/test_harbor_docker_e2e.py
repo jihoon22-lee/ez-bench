@@ -127,3 +127,101 @@ async def test_harbor_offline_agent_real_docker_roundtrip(
         assert res.metrics.cached_tokens == 50
     finally:
         store.close()
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker not available")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", [HarnessKind.OPENCODE, HarnessKind.PI, HarnessKind.OMP])
+async def test_native_metering_docker(tmp_path: Path, harness: HarnessKind):
+    """Exercise staged URLs through the real container/host boundary with a fake upstream."""
+    import json
+
+    import httpx
+
+    from ez_bench.proxy import MeteringProxyServer
+
+    paths = BenchPaths.resolve()
+    store = BenchStore(paths)
+    proxy = MeteringProxyServer(host="0.0.0.0")
+    selected = {
+        HarnessKind.OPENCODE: "config/opencode/opencode.json",
+        HarnessKind.PI: "agent/models.json",
+        HarnessKind.OMP: "agent/models.yml",
+    }[harness]
+    config = tmp_path / Path(selected).name
+    key = "baseURL" if harness == HarnessKind.OPENCODE else "baseUrl"
+    settings = {key: "http://mock.invalid/v1", "apiKey": "synthetic-credential"}
+    provider = {"settings": settings} if harness == HarnessKind.OPENCODE else settings
+    original = json.dumps({"providers": {"fake": provider}})
+    config.write_text(original)
+    received = []
+
+    async def respond(request):
+        received.append(request.url.path)
+        assert request.headers["authorization"] == "Bearer synthetic-credential"
+        return httpx.Response(200, json={"usage": {"prompt_tokens": 87, "completion_tokens": 12}})
+
+    proxy._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    proxy.start()
+    try:
+        fake = tmp_path / "fixture"
+        fake.write_text(
+            """#!/usr/bin/env python3
+import json, pathlib, re, sys, urllib.request
+if "--version" in sys.argv:
+    print("1.0.0")
+    sys.exit()
+text = pathlib.Path("/tmp/ez-bench-profile/PROFILE").read_text()
+assert "synthetic-credential" not in text
+url = re.search(r'http://host[.]docker[.]internal:[0-9]+/t/[a-z0-9_-]+/[A-Za-z0-9_-]+', text)[0]
+data = json.dumps({"model": "chosen", "messages": [{"role":"system","content":"hello"}]}).encode()
+req = urllib.request.Request(url+"/chat/completions", data=data, headers={"Authorization":"Bearer placeholder"})
+assert json.loads(urllib.request.urlopen(req, timeout=8).read())["usage"]["prompt_tokens"] == 87
+print('{"type":"turn_start"}')
+print('{"type":"turn_end"}')
+""".replace("PROFILE", selected)
+        )
+        fake.chmod(0o755)
+        task = discover_cached_tasks(paths, "ez-sanity")[0]
+        run = RunRecord(
+            id="run-fake", name="Fake", preset="sanity", benchmarks=["ez-sanity"], target_ids=["test"]
+        )
+        store.create_run(run)
+        target = TargetSpec(
+            id="test",
+            name="Test",
+            harness=harness,
+            model="fake/chosen",
+            native_config=str(config),
+            executable=str(fake),
+        )
+        trial = TrialRecord(
+            id=f"tr-{uuid.uuid4().hex[:8]}",
+            run_id=run.id,
+            target_id=target.id,
+            harness=harness,
+            model=target.model,
+            benchmark_id="ez-sanity",
+            task_id=task.name,
+        )
+        response = await execute_trial_harbor(
+            trial=trial,
+            target=target,
+            task_dir=task,
+            paths=paths,
+            store=store,
+            proxy=proxy,
+            guardrails=GuardrailConfig(task_timeout_sec=30, strict_metering=True),
+            profile_mode=ProfileMode.STOCK,
+            thinking_level=None,
+            pin_single_model=True,
+        )
+        assert received == ["/v1/chat/completions"], response.warnings
+        assert response.termination_reason == "completed", response.warnings
+        assert response.metrics.http_requests == 1 and response.metrics.system_prompt_bytes == 5
+        assert response.metrics.total_tokens == 99 and response.metrics.ttft_ms is None
+        assert "synthetic-credential" not in json.dumps(store.read_trace_events(run.id, trial.id))
+        assert config.read_text() == original
+    finally:
+        proxy.stop()
+        store.close()

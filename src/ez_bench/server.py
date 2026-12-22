@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -23,8 +24,9 @@ from ez_bench.ez_code_loader import (
     load_yaml_targets,
     save_yaml_targets,
 )
+from ez_bench.integrations.ez_code.client import EzCodeClient
 from ez_bench.models import RunCreateRequest, TargetSpec, TrialStatus
-from ez_bench.redaction import redact_text
+from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.report import render_static_html_report
 from ez_bench.runner import export_offline_bundle, import_offline_bundle, prefetch_benchmark
 from ez_bench.scheduler import RunScheduler
@@ -75,6 +77,15 @@ def create_app(
     app.state.scheduler = scheduler
     app.state.corp_net = corp_net
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request, exc):
+        # Do not mirror rejected credential values in error responses.
+        problems = [
+            {"field": ".".join(map(str, error["loc"])), "message": redact_text(error["msg"])}
+            for error in exc.errors()
+        ]
+        return JSONResponse({"detail": problems}, status_code=422)
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         return {
@@ -89,18 +100,50 @@ def create_app(
             },
         }
 
+    ez_client = EzCodeClient(ez_code_root, daemon_url)
+    last_connected = None
+
+    async def catalog(probe: bool = False) -> dict:
+        nonlocal last_connected
+        info = await discover_all_targets(
+            resolved_paths, ez_code_root=ez_code_root, daemon_url=daemon_url, probe_models=probe
+        )
+        state = info["ez_code_daemon"]
+        if state["connected"]:
+            last_connected = state["checked_at"]
+        state["last_connected"] = last_connected
+        return info
+
+    @app.get("/api/ez-code/status")
+    async def connection_status():
+        return (await catalog())["ez_code_daemon"]
+
+    @app.get("/api/ez-code/providers")
+    async def provider_list():
+        info = await catalog()
+        return {
+            "providers": [redact_obj(t.model_dump(mode="json")) for t in info["providers"]],
+            "status": info["ez_code_daemon"],
+        }
+
+    @app.get("/api/ez-code/usage")
+    async def ez_usage(
+        days: int = 7,
+        by: str = "provider",
+        start: str | None = Query(None, alias="from"),
+        end: str | None = Query(None, alias="to"),
+        tz: str = "Asia/Seoul",
+    ):
+        try:
+            return await ez_client.usage(days=days, by=by, start=start, end=end, tz=tz)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
     @app.get("/api/targets")
     async def get_targets(probe_models: bool = Query(default=False)) -> dict[str, Any]:
-        info = await discover_all_targets(
-            resolved_paths,
-            ez_code_root=ez_code_root,
-            daemon_url=daemon_url,
-            probe_models=probe_models,
-        )
-        return {
-            **info,
-            "targets": [t.model_dump(mode="json") for t in info["targets"]],
-        }
+        info = await catalog(probe_models)
+        info.pop("providers")
+        return {**info, "targets": [redact_obj(t.model_dump(mode="json")) for t in info["targets"]]}
 
     @app.post("/api/targets")
     async def upsert_target(target: TargetSpec) -> dict[str, Any]:
@@ -108,8 +151,11 @@ def create_app(
         updated = [t for t in existing if t.id != target.id]
         target.source = "yaml"
         updated.append(target)
-        save_yaml_targets(resolved_paths.targets_yaml, updated)
-        return {"ok": True, "target": target.model_dump(mode="json")}
+        try:
+            save_yaml_targets(resolved_paths.targets_yaml, updated)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        return {"ok": True, "target": redact_obj(target.model_dump(mode="json"))}
 
     @app.delete("/api/targets/{target_id:path}")
     async def delete_target(target_id: str) -> dict[str, Any]:
@@ -145,12 +191,14 @@ def create_app(
         return {"runs": [r.model_dump(mode="json") for r in runs]}
 
     @app.post("/api/runs")
-    async def create_and_start_run(req: RunCreateRequest, autostart: bool = Query(default=True)) -> dict[str, Any]:
+    async def create_and_start_run(
+        req: RunCreateRequest, autostart: bool = Query(default=True)
+    ) -> dict[str, Any]:
         discovered = await discover_all_targets(
             resolved_paths, ez_code_root=ez_code_root, daemon_url=daemon_url, probe_models=False
         )
         try:
-            run = scheduler.create_run(req, discovered["targets"])
+            run = await asyncio.to_thread(scheduler.create_run, req, discovered["targets"])
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
         if autostart:
@@ -168,7 +216,11 @@ def create_app(
     async def delete_run_route(run_id: str) -> dict[str, Any]:
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        if scheduler.is_active(run_id) or store.get_run(run_id).status.value in ("running", "queued", "paused"):
+        if scheduler.is_active(run_id) or store.get_run(run_id).status.value in (
+            "running",
+            "queued",
+            "paused",
+        ):
             raise HTTPException(status_code=409, detail="Finish or cancel this Run before deleting it")
         with store.run_lock(run_id):
             store.delete_run(run_id)
@@ -223,7 +275,13 @@ def create_app(
         return {"trials": [t.model_dump(mode="json") for t in trials]}
 
     @app.get("/api/runs/{run_id}/trials/{trial_id}/trace")
-    async def get_trial_trace_route(run_id: str, trial_id: str, limit: int = Query(default=500, ge=1, le=5000), offset: int = Query(0, ge=0), attempt: int | None = Query(None, ge=1)) -> dict[str, Any]:
+    async def get_trial_trace_route(
+        run_id: str,
+        trial_id: str,
+        limit: int = Query(default=500, ge=1, le=5000),
+        offset: int = Query(0, ge=0),
+        attempt: int | None = Query(None, ge=1),
+    ) -> dict[str, Any]:
         trial = store.get_trial(trial_id)
         if trial is None or trial.run_id != run_id:
             raise HTTPException(status_code=404, detail="Trial not found")
@@ -258,11 +316,7 @@ def create_app(
         run = store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        matching = [
-            t
-            for t in store.list_trials(run_id, benchmark_id=benchmark_id)
-            if t.task_id == task_id
-        ]
+        matching = [t for t in store.list_trials(run_id, benchmark_id=benchmark_id) if t.task_id == task_id]
         entries = []
         for tr in matching:
             entries.append(

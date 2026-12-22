@@ -53,6 +53,8 @@ def merge_metrics(
         p[k] if use_proxy else getattr(tel, k)
         for k in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
     )
+    if use_proxy:
+        inp = max(0, inp - cached - written)
     setup = [elapsed(result.get(k)) for k in ("environment_setup", "agent_setup")]
     return TrialMetrics(
         duration_sec=duration,
@@ -151,7 +153,7 @@ def finalize_trial(
     trial.verifier_status = "invalid" if invalid else "valid" if ran else "not_run"
     m.passed = m.reward >= 1 and not invalid
     trial.verifier_output = redact_text(output.strip() or (json.dumps(rewards) if rewards else ""), secrets)
-    if not m.http_requests:
+    if not m.measured_requests:
         trial.warnings.append("프록시 요청 미관측 · 네트워크 지표 없음")
     if error:
         trial.warnings.append(redact_text(error[:400], secrets))
@@ -168,7 +170,7 @@ def finalize_trial(
             or cancelled
             or tel.incomplete_lines
             or not m.usage_samples
-            or not m.http_requests
+            or not m.measured_requests
             or m.completed_turns < m.turns
             else "complete"
         )

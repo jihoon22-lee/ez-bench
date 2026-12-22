@@ -1,21 +1,24 @@
 """Host-side transparent HTTP/SSE metering and auth-bridge reverse proxy.
 
 Routes per-trial traffic via `/t/<trial_id>/<upstream_path>` so opencode, pi, and omp
-require zero custom client headers while giving 100% uniform TTFT, tok/s, harness prompt
+require no custom client headers while recording observed TTFT, tok/s, harness prompt
 tax, token usage, retry, and 429/5xx telemetry across all harnesses.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import secrets
 import socket
 import ssl
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import uvicorn
@@ -23,7 +26,8 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
 
 from ez_bench.config import CorporateNetworkConfig
-from ez_bench.redaction import redact_headers, redact_text
+from ez_bench.redaction import redact_text
+from ez_bench.telemetry.http import StreamMeter, Usage
 
 logger = logging.getLogger("ez_bench.proxy")
 
@@ -49,8 +53,11 @@ class TrialProxyRoute:
 
     trial_id: str
     upstream_base_url: str
-    inject_headers: dict[str, str] = field(default_factory=dict)
-    extra_secrets: tuple[str, ...] = ()
+    inject_headers: dict[str, str] = field(default_factory=dict, repr=False)
+    extra_secrets: tuple[str, ...] = field(default=(), repr=False)
+    model: str = ""
+    pin_single_model: bool = False
+    route_key: str = field(default_factory=lambda: secrets.token_urlsafe(24), repr=False)
 
 
 @dataclass(slots=True)
@@ -70,22 +77,71 @@ class ProxyTrialStats:
     output_tokens: int = 0
     cached_tokens: int = 0
     request_logs: list[dict[str, Any]] = field(default_factory=list)
-    _saw_error: bool = False
+    failed_requests: set[bytes] = field(default_factory=set)
+    terminal_status: int | None = None
+    model_mismatch: bool = False
+    successful_requests: int = 0
+    usage_samples: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+    generated_tokens: int = 0
+
+    def record(self, http: dict, meter: StreamMeter, start: float, end: float, fingerprint: bytes) -> None:
+        code = http["status"]
+        http["duration_ms"] = round((end - start) * 1000, 1)
+        self.request_logs.append(http)
+        # Native CLIs also discover models and service capabilities via GET.
+        # Those probes are not generation attempts and cannot invalidate a grade.
+        if not http["inference"]:
+            return
+        self.terminal_status = code
+        if not 200 <= code < 300:
+            self.failed_requests.add(fingerprint)
+            self.http_429_count += int(code == 429)
+            self.http_5xx_count += int(code >= 500)
+            self.http_auth_error_count += int(code in (401, 403))
+            return
+        self.successful_requests += 1
+        self.system_prompt_bytes_samples.append(http["system_prompt_bytes"])
+        u = meter.usage
+        self.input_tokens += u.input
+        self.output_tokens += u.output
+        self.cached_tokens += u.read
+        self.cache_write_tokens += u.write
+        self.reasoning_tokens += u.reasoning
+        self.usage_samples += int(u.reported)
+        http.update(
+            input_tokens=u.input, output_tokens=u.output, cached_tokens=u.read, usage_reported=u.reported
+        )
+        if meter.first_byte_at is not None:
+            http["first_byte_ms"] = round((meter.first_byte_at - start) * 1000, 1)
+        if meter.first_token_at is not None:
+            http["ttft_ms"] = round((meter.first_token_at - start) * 1000, 1)
+            self.ttft_ms_samples.append(http["ttft_ms"])
+            if u.output > 0:
+                self.gen_duration_sec_total += max(0, end - meter.first_token_at)
+                self.generated_tokens += u.output
 
     def summary(self) -> dict[str, Any]:
-        avg_ttft = (
-            sum(self.ttft_ms_samples) / len(self.ttft_ms_samples) if self.ttft_ms_samples else None
-        )
+        avg_ttft = sum(self.ttft_ms_samples) / len(self.ttft_ms_samples) if self.ttft_ms_samples else None
         avg_sys_bytes = (
             int(sum(self.system_prompt_bytes_samples) / len(self.system_prompt_bytes_samples))
             if self.system_prompt_bytes_samples
             else 0
         )
         tok_per_sec: float | None = None
-        if self.output_tokens > 0 and self.gen_duration_sec_total >= 0.05:
-            tok_per_sec = round(self.output_tokens / self.gen_duration_sec_total, 2)
+        if self.generated_tokens > 0 and self.gen_duration_sec_total >= 0.05:
+            tok_per_sec = round(self.generated_tokens / self.gen_duration_sec_total, 2)
         return {
             "http_requests": self.http_requests,
+            "measured_requests": self.successful_requests,
+            "ttft_samples": len(self.ttft_ms_samples),
+            "successful_requests": self.successful_requests,
+            "usage_samples": self.usage_samples,
+            "cache_write_tokens": self.cache_write_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "terminal_status": self.terminal_status,
+            "model_mismatch": self.model_mismatch,
             "http_retries": self.http_retries,
             "http_429_count": self.http_429_count,
             "http_5xx_count": self.http_5xx_count,
@@ -140,49 +196,25 @@ def extract_system_prompt_bytes(body: bytes) -> int:
 
 
 def extract_usage_from_payload(payload: dict[str, Any]) -> tuple[int, int, int]:
-    """Extract (input_tokens, output_tokens, cached_tokens) from OpenAI or Anthropic JSON."""
-    usage = payload.get("usage")
-    if not isinstance(usage, dict):
-        msg = payload.get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
-            usage = msg["usage"]
-    if not isinstance(usage, dict):
-        resp = payload.get("response")
-        if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
-            usage = resp["usage"]
-    if not isinstance(usage, dict):
-        return 0, 0, 0
-
-    inp = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    out = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    cached = int(usage.get("cache_read_input_tokens") or 0)
-    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-    if isinstance(details, dict):
-        cached = max(cached, int(details.get("cached_tokens") or 0))
-    return inp, out, cached
+    usage = Usage()
+    usage.update(payload)
+    return usage.input, usage.output, usage.read
 
 
 def parse_sse_usage(raw_stream: bytes) -> tuple[int, int, int]:
-    """Scan buffered SSE lines to extract peak usage metrics across streaming events."""
-    inp = out = cached = 0
-    text = raw_stream.decode("utf-8", errors="ignore")
-    for line in text.splitlines():
-        s = line.strip()
-        if not s.startswith("data:"):
-            continue
-        data = s[5:].strip()
-        if not data or data == "[DONE]":
-            continue
-        try:
-            obj = json.loads(data)
-        except Exception:
-            continue
-        if isinstance(obj, dict):
-            i, o, c = extract_usage_from_payload(obj)
-            inp = max(inp, i)
-            out = max(out, o)
-            cached = max(cached, c)
-    return inp, out, cached
+    meter = StreamMeter()
+    meter.feed(raw_stream, 0.0)
+    meter.finish(0.0)
+    return meter.usage.input, meter.usage.output, meter.usage.read
+
+
+def upstream_url(base: str, rest: str, query: str) -> str:
+    parts = urlsplit(base)
+    prefix = parts.path.rstrip("/")
+    route = rest.lstrip("/")
+    if prefix.endswith("/v1") and route.startswith("v1/"):
+        route = route[3:]
+    return urlunsplit((parts.scheme, parts.netloc, f"{prefix}/{route}", query, ""))
 
 
 class MeteringProxyServer:
@@ -225,10 +257,12 @@ class MeteringProxyServer:
             return stats.summary() if stats else ProxyTrialStats().summary()
 
     def trial_base_url(self, trial_id: str, *, for_docker: bool = False) -> str:
-        host = "host.docker.internal" if for_docker else (
-            "127.0.0.1" if self.host == "0.0.0.0" else self.host
+        host = (
+            "host.docker.internal" if for_docker else ("127.0.0.1" if self.host == "0.0.0.0" else self.host)
         )
-        return f"http://{host}:{self.bound_port}/t/{trial_id}"
+        with self._lock:
+            key = self._routes[trial_id].route_key
+        return f"http://{host}:{self.bound_port}/t/{trial_id}/{key}"
 
     def _make_upstream_client(self) -> httpx.AsyncClient:
         verify: bool | ssl.SSLContext = True
@@ -238,7 +272,7 @@ class MeteringProxyServer:
             timeout=httpx.Timeout(connect=30.0, read=600.0, write=120.0, pool=30.0),
             verify=verify,
             trust_env=True,
-            follow_redirects=True,
+            follow_redirects=False,
         )
 
     def _build_app(self) -> FastAPI:
@@ -248,161 +282,127 @@ class MeteringProxyServer:
         async def health() -> dict[str, Any]:
             return {"ok": True, "active_trials": len(self._routes)}
 
-        @app.api_route("/t/{trial_id}/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
-        async def forward(trial_id: str, rest: str, request: Request) -> Response:
+        @app.api_route("/t/{trial_id}/{key}/{rest:path}", methods=["GET", "POST"])
+        async def forward(trial_id: str, key: str, rest: str, request: Request) -> Response:
             with self._lock:
                 route = self._routes.get(trial_id)
                 stats = self._stats.get(trial_id)
-            if route is None or stats is None:
-                return Response(content='{"error":"unknown trial route"}', status_code=404, media_type="application/json")
-
+            if not route or not stats or not secrets.compare_digest(key.encode(), route.route_key.encode()):
+                return Response(status_code=404)
             body = await request.body()
-            upstream_url = f"{route.upstream_base_url.rstrip('/')}/{rest.lstrip('/')}"
-            if request.url.query:
-                upstream_url = f"{upstream_url}?{request.url.query}"
-
-            out_headers = {
-                k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS
+            try:
+                data = json.loads(body)
+                data = data if isinstance(data, dict) else {}
+            except ValueError:
+                data = {}
+            model = str(data.get("model") or "")
+            url = upstream_url(route.upstream_base_url, rest, request.url.query)
+            headers = {
+                k.lower(): v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS
             }
             for k, v in route.inject_headers.items():
-                out_headers[k] = v
-
-            sys_bytes = extract_system_prompt_bytes(body)
+                headers[k.lower()] = v
+            headers["accept-encoding"] = "identity"
+            inference = request.method == "POST" and any(
+                k in data for k in ("messages", "input", "prompt", "contents")
+            )
+            info = {
+                "inference": inference,
+                "ts": time.time(),
+                "method": request.method,
+                "path": redact_text("/" + rest, route.extra_secrets),
+                "model": redact_text(model, route.extra_secrets),
+                "prompt_bytes": len(body),
+                "system_prompt_bytes": extract_system_prompt_bytes(body),
+            }
+            # Attribute a retry only to the same model, endpoint and conversation.
+            fingerprint = hashlib.sha256(
+                json.dumps(
+                    [
+                        request.method,
+                        rest,
+                        model,
+                        data.get("messages"),
+                        data.get("input"),
+                        data.get("instructions"),
+                    ],
+                    sort_keys=True,
+                ).encode()
+            ).digest()
             with self._lock:
                 stats.http_requests += 1
-                if stats._saw_error:
+                if inference and fingerprint in stats.failed_requests:
                     stats.http_retries += 1
-                stats.prompt_bytes_total += len(body)
-                if sys_bytes > 0:
-                    stats.system_prompt_bytes_samples.append(sys_bytes)
+                    stats.failed_requests.discard(fingerprint)
+                if inference:
+                    stats.prompt_bytes_total += len(body)
+                if (
+                    inference
+                    and route.pin_single_model
+                    and model
+                    and route.model
+                    and model not in (route.model, route.model.partition("/")[2])
+                ):
+                    stats.model_mismatch = True
 
             if self._client is None:
                 self._client = self._make_upstream_client()
+            meter = StreamMeter()
+            start = time.perf_counter()
 
-            t_start = time.perf_counter()
+            def finish() -> None:
+                with self._lock:
+                    stats.record(info, meter, start, time.perf_counter(), fingerprint)
+
             try:
                 req = self._client.build_request(
-                    method=request.method,
-                    url=upstream_url,
-                    headers=out_headers,
-                    content=body,
+                    method=request.method, url=url, headers=headers, content=body
                 )
-                upstream_resp = await self._client.send(req, stream=True)
-            except Exception as exc:
-                with self._lock:
-                    stats._saw_error = True
-                    stats.request_logs.append(
-                        {
-                            "ts": time.time(),
-                            "method": request.method,
-                            "path": f"/{rest}",
-                            "status": 502,
-                            "error": redact_text(str(exc), route.extra_secrets),
-                            "headers": redact_headers(out_headers, route.extra_secrets),
-                        }
-                    )
+                upstream = await self._client.send(req, stream=True)
+            except httpx.HTTPError as exc:
+                info.update(error=type(exc).__name__, status=502)
+                finish()
                 return Response(
-                    content=json.dumps({"error": "upstream_connect_error", "detail": redact_text(str(exc), route.extra_secrets)}),
+                    content='{"error":"upstream_connect_error"}',
                     status_code=502,
                     media_type="application/json",
                 )
-
-            status_code = upstream_resp.status_code
-            resp_headers = {
-                k: v for k, v in upstream_resp.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS
+            status = upstream.status_code
+            response_headers = {
+                k: v
+                for k, v in upstream.headers.items()
+                if k.lower() not in HOP_BY_HOP_HEADERS | {"content-encoding", "set-cookie"}
             }
-            content_type = upstream_resp.headers.get("content-type", "")
-            is_sse = "text/event-stream" in content_type.lower()
-
-            with self._lock:
-                if status_code == 429:
-                    stats.http_429_count += 1
-                    stats._saw_error = True
-                elif status_code in (401, 403):
-                    stats.http_auth_error_count += 1
-                    stats._saw_error = True
-                elif status_code >= 500:
-                    stats.http_5xx_count += 1
-                    stats._saw_error = True
-                else:
-                    stats._saw_error = False
-
+            is_sse = "text/event-stream" in upstream.headers.get("content-type", "").lower()
+            info.update(status=status, stream=is_sse)
             if is_sse:
-                async def sse_gen():
-                    first_byte_at: float | None = None
-                    buf = bytearray()
+
+                async def sse():
                     try:
-                        async for chunk in upstream_resp.aiter_bytes():
-                            if chunk and first_byte_at is None:
-                                first_byte_at = time.perf_counter()
-                            if len(buf) < 2_000_000:
-                                buf.extend(chunk)
+                        async for chunk in upstream.aiter_bytes():
+                            meter.feed(chunk, time.perf_counter())
                             yield chunk
+                    except (httpx.HTTPError, asyncio.CancelledError):
+                        info["interrupted"] = True
+                        raise
                     finally:
-                        t_end = time.perf_counter()
-                        await upstream_resp.aclose()
-                        inp, out, cached = parse_sse_usage(bytes(buf))
-                        with self._lock:
-                            if first_byte_at is not None:
-                                stats.ttft_ms_samples.append((first_byte_at - t_start) * 1000.0)
-                                stats.gen_duration_sec_total += max(0.0, t_end - first_byte_at)
-                            stats.input_tokens += inp
-                            stats.output_tokens += out
-                            stats.cached_tokens += cached
-                            stats.request_logs.append(
-                                {
-                                    "ts": time.time(),
-                                    "method": request.method,
-                                    "path": f"/{rest}",
-                                    "status": status_code,
-                                    "stream": True,
-                                    "ttft_ms": round((first_byte_at - t_start) * 1000.0, 1) if first_byte_at else None,
-                                    "duration_ms": round((t_end - t_start) * 1000.0, 1),
-                                    "prompt_bytes": len(body),
-                                    "system_prompt_bytes": sys_bytes,
-                                    "input_tokens": inp,
-                                    "output_tokens": out,
-                                    "cached_tokens": cached,
-                                }
-                            )
+                        meter.finish(time.perf_counter())
+                        finish()
+                        await upstream.aclose()
 
-                return StreamingResponse(sse_gen(), status_code=status_code, headers=resp_headers, media_type=content_type)
-
-            raw_resp = await upstream_resp.aread()
-            t_end = time.perf_counter()
-            await upstream_resp.aclose()
-            inp = out = cached = 0
+                return StreamingResponse(sse(), status_code=status, headers=response_headers)
             try:
-                parsed = json.loads(raw_resp)
-                if isinstance(parsed, dict):
-                    inp, out, cached = extract_usage_from_payload(parsed)
-            except Exception:
-                pass
-
-            elapsed_ms = (t_end - t_start) * 1000.0
-            with self._lock:
-                stats.ttft_ms_samples.append(elapsed_ms)
-                stats.gen_duration_sec_total += max(0.0, t_end - t_start)
-                stats.input_tokens += inp
-                stats.output_tokens += out
-                stats.cached_tokens += cached
-                stats.request_logs.append(
-                    {
-                        "ts": time.time(),
-                        "method": request.method,
-                        "path": f"/{rest}",
-                        "status": status_code,
-                        "stream": False,
-                        "ttft_ms": round(elapsed_ms, 1),
-                        "duration_ms": round(elapsed_ms, 1),
-                        "prompt_bytes": len(body),
-                        "system_prompt_bytes": sys_bytes,
-                        "input_tokens": inp,
-                        "output_tokens": out,
-                        "cached_tokens": cached,
-                    }
-                )
-            return Response(content=raw_resp, status_code=status_code, headers=resp_headers)
+                raw = await upstream.aread()
+                try:
+                    payload = json.loads(raw)
+                    if isinstance(payload, dict):
+                        meter.usage.update(payload)
+                except ValueError:
+                    pass
+                return Response(content=raw, status_code=status, headers=response_headers)
+            finally:
+                finish()
+                await upstream.aclose()
 
         return app
 
@@ -427,7 +427,15 @@ class MeteringProxyServer:
         self._server = uvicorn.Server(config)
 
         def _run() -> None:
-            asyncio.run(self._server.serve(sockets=[sock]))
+            async def serve():
+                try:
+                    await self._server.serve(sockets=[sock])
+                finally:
+                    if self._client:
+                        await self._client.aclose()
+                        self._client = None
+
+            asyncio.run(serve())
 
         self._thread = threading.Thread(target=_run, name="ez-bench-proxy", daemon=True)
         self._thread.start()

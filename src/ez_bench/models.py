@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def utc_now_iso() -> str:
@@ -101,9 +103,46 @@ class TargetSpec(BaseModel):
     tpm_limit: int | None = Field(default=None, ge=1000)
     extra_args: list[str] = Field(default_factory=list)
     available_models: list[str] = Field(default_factory=list)
+    provider_version: str | None = None
+    provider_protocol: str | None = None
+    management: str | None = None
+    catalog_state: str | None = None
+    lifecycle: str | None = None
+    default_model: str | None = None
+    variants: dict[str, list[str]] = Field(default_factory=dict)
+    distribution_verified: bool | None = None
+    binary_digest: str | None = None
+    config_digest: str | None = None
+    linked: bool = False
+    source_target_id: str | None = None
+    proxy_ready: bool | None = None
     binary_exists: bool = False
     binary_glibc_max: str | None = None
     notes: str = ""
+
+    @field_validator("api_key_env", "allow_env")
+    @classmethod
+    def validate_env_names(cls, value):
+        for name in value if isinstance(value, list) else [value]:
+            if name is not None and not re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*", name):
+                raise ValueError("Only environment variable names are allowed")
+        return value
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_url(cls, value):
+        if value:
+            url = urlsplit(value)
+            if (
+                url.scheme not in ("http", "https")
+                or not url.hostname
+                or url.username
+                or url.password
+                or url.query
+                or url.fragment
+            ):
+                raise ValueError("An HTTP(S) base URL without credentials or query parameters is required")
+        return value
 
 
 class BenchmarkSpec(BaseModel):
@@ -150,6 +189,7 @@ class GuardrailConfig(BaseModel):
     backoff_max_sec: float = Field(default=120.0, ge=1.0, le=900.0)
     block_container_internet: bool = True
     use_metering_proxy: bool = True
+    strict_metering: bool = False
 
 
 class RunCreateRequest(BaseModel):
@@ -160,6 +200,8 @@ class RunCreateRequest(BaseModel):
     preset: str = "sanity"
     benchmarks: list[str] = Field(default_factory=list)
     task_ids: list[str] = Field(default_factory=list)
+    model_overrides: dict[str, list[str]] = Field(default_factory=dict)
+    thinking_overrides: dict[str, str] = Field(default_factory=dict)
     max_tasks_per_benchmark: int | None = Field(default=None, ge=1)
     repeats: int | None = Field(default=None, ge=1, le=10)
     profile_mode: ProfileMode = ProfileMode.STOCK
