@@ -29,12 +29,12 @@ SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b((?:set-cookie|cookie):\s*)[^\r\n]+"), r"\1[REDACTED]"),
     (
         re.compile(
-            r"""(?i)(\b(?:api[_-]?key|access[_-]?token|password|secret|authorization)["']?\s*[:=]\s*["']?)(?!bearer |basic )[^\s,;"'&}]+"""
+            r"""(?i)(\b(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret|authorization)["']?\s*[:=]\s*["']?)(?!bearer |basic )[^\s,;"'&}]+"""
         ),
         r"\1[REDACTED]",
     ),
-    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)(basic\s+)[A-Za-z0-9+/=]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:authorization\s*:\s*)?basic\s+)[A-Za-z0-9+/=]{4,}"), r"\1[REDACTED]"),
     (re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED_GH_TOKEN]"),
@@ -105,10 +105,16 @@ def redact_obj(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
                     {
                         key: item
                         for key, item in v.items()
-                        if key in ("input", "output", "reasoning", "cache", "total")
+                        if key in ("input", "output", "reasoning", "total") and isinstance(item, (int, float))
                     },
                     extra_secrets,
                 )
+                if isinstance(v.get("cache"), dict):
+                    out[ks]["cache"] = {
+                        k: v["cache"][k]
+                        for k in ("read", "write")
+                        if isinstance(v["cache"].get(k), (int, float))
+                    }
             elif ks == "api_key_env" and (
                 v is None or isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v)
             ):

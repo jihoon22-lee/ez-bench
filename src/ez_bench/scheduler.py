@@ -123,9 +123,13 @@ class RunScheduler:
             except asyncio.QueueFull:
                 pass
 
-    def _resolve_task_plan(self, req: RunCreateRequest) -> tuple[list[str], dict[str, list[tuple[str, Path | None]]], int]:
+    def _resolve_task_plan(
+        self, req: RunCreateRequest
+    ) -> tuple[list[str], dict[str, list[tuple[str, Path | None]]], int]:
         preset = get_preset(req.preset)
-        benchmarks = list(req.benchmarks) if req.benchmarks else (list(preset.benchmarks) if preset else ["ez-sanity"])
+        benchmarks = (
+            list(req.benchmarks) if req.benchmarks else (list(preset.benchmarks) if preset else ["ez-sanity"])
+        )
         repeats = req.repeats if req.repeats is not None else (preset.repeats if preset else 1)
 
         plan: dict[str, list[tuple[str, Path | None]]] = {}
@@ -175,7 +179,9 @@ class RunScheduler:
 
         benchmarks, task_plan, repeats = self._resolve_task_plan(req)
         run_id = f"run-{uuid.uuid4().hex[:10]}"
-        run_name = req.name.strip() or f"{req.preset} · {len(selected_targets)} targets × {len(benchmarks)} benches"
+        run_name = (
+            req.name.strip() or f"{req.preset} · {len(selected_targets)} targets × {len(benchmarks)} benches"
+        )
 
         trials: list[TrialRecord] = []
         for bid in benchmarks:
@@ -242,6 +248,7 @@ class RunScheduler:
         ev.set()
         task = asyncio.create_task(self.execute_run(run_id), name=f"ez-bench-{run_id}")
         self._tasks[run_id] = task
+
         def cleanup(done: asyncio.Task) -> None:
             if self._tasks.get(run_id) is done:
                 self._tasks.pop(run_id, None)
@@ -249,6 +256,7 @@ class RunScheduler:
                 self._cancel_flags.pop(run_id, None)
             if not done.cancelled():
                 done.exception()
+
         task.add_done_callback(cleanup)
         return run
 
@@ -313,7 +321,9 @@ class RunScheduler:
             limiter = limiters[trial.target_id]
             task_dir = task_path_map.get((trial.benchmark_id, trial.task_id))
 
-            max_attempts = 1 + (run.guardrails.max_infra_retries if run.execution_mode != ExecutionMode.MOCK else 0)
+            max_attempts = 1 + (
+                run.guardrails.max_infra_retries if run.execution_mode != ExecutionMode.MOCK else 0
+            )
             for attempt_idx in range(max_attempts):
                 await pause_ev.wait()
                 if self._cancel_flags.get(run_id):
@@ -337,9 +347,24 @@ class RunScheduler:
                     )
 
                     if trial.attempt and trial.status == TrialStatus.INFRA_ERROR:
-                        trial = TrialRecord(**{k: getattr(trial, k) for k in (
-                            "id", "run_id", "target_id", "harness", "model", "benchmark_id", "task_id",
-                            "repeat_index", "attempt", "task_checksum", "effective_timeout_sec")})
+                        trial = TrialRecord(
+                            **{
+                                k: getattr(trial, k)
+                                for k in (
+                                    "id",
+                                    "run_id",
+                                    "target_id",
+                                    "harness",
+                                    "model",
+                                    "benchmark_id",
+                                    "task_id",
+                                    "repeat_index",
+                                    "attempt",
+                                    "task_checksum",
+                                    "effective_timeout_sec",
+                                )
+                            }
+                        )
                     updated = await execute_trial(
                         trial=trial,
                         target=target,
@@ -482,7 +507,11 @@ class RunScheduler:
         run = self.store.get_run(run_id)
         if run is None:
             raise ValueError(f"Run not found: {run_id}")
-        if run.reanalysis_of or self.is_active(run_id) or run.status in (RunStatus.RUNNING, RunStatus.QUEUED, RunStatus.PAUSED):
+        if (
+            run.reanalysis_of
+            or self.is_active(run_id)
+            or run.status in (RunStatus.RUNNING, RunStatus.QUEUED, RunStatus.PAUSED)
+        ):
             raise ValueError("Only a finished, original Run can be retried")
         with self.store.run_lock(run_id):
             reset = self.store.reset_trials_for_retry(run_id, infra_only=infra_only)

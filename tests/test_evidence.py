@@ -198,3 +198,17 @@ def test_attempts_and_pagination(tmp_path):
     assert store.read_trace_events(t.run_id, t.id, attempt=1, offset=800) == [{"seq": 800}]
     assert store.read_trace_events(t.run_id, t.id) == [{"seq": 9}]
     store.close()
+
+
+def test_diagnostics_are_not_failures_and_names_do_not_disclose_tokens(tmp_path):
+    write_log(tmp_path)
+    with (tmp_path / "agent/ez-bench-stream.jsonl").open("a") as fh:
+        fh.write("\nerror-free: https://example.invalid/?token=private\n")
+    t = trial()
+    events = finalize_trial(
+        t, tmp_path, {"verifier_result": {"rewards": {"reward": 1}}}, duration=1, max_turns=60
+    )
+    assert t.termination_reason == "completed" and "private" not in json.dumps(events)
+    assert "private" not in json.dumps(
+        redact_obj({"tokens": {"input": "private", "cache": {"read": "private"}}})
+    )

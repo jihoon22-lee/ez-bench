@@ -119,7 +119,9 @@ class BenchStore:
                 ),
             )
             if run.reanalysis_of:
-                self._conn.execute("INSERT INTO reanalyses VALUES (?,?,?)", (run.id, run.reanalysis_of, run.metrics_version))
+                self._conn.execute(
+                    "INSERT INTO reanalyses VALUES (?,?,?)", (run.id, run.reanalysis_of, run.metrics_version)
+                )
             self._conn.commit()
         return run
 
@@ -173,6 +175,7 @@ class BenchStore:
         trial.failure_reason = redact_text(trial.failure_reason)
         trial.verifier_output = redact_text(trial.verifier_output)
         trial.diff_excerpt = redact_text(trial.diff_excerpt)
+        payload = json.dumps(redact_obj(trial.model_dump(mode="json")), ensure_ascii=False)
         with self._lock:
             self._conn.execute(
                 """
@@ -196,14 +199,14 @@ class BenchStore:
                     trial.repeat_index,
                     trial.status.value,
                     trial.failure_category.value,
-                    json.dumps(redact_obj(trial.model_dump(mode="json")), ensure_ascii=False),
+                    payload,
                     trial.updated_at,
                 ),
             )
             if trial.attempt and trial.status != TrialStatus.PENDING:
                 self._conn.execute(
                     "INSERT OR REPLACE INTO trial_attempts VALUES (?, ?, ?)",
-                    (trial.id, trial.attempt, json.dumps(redact_obj(trial.model_dump(mode="json")), ensure_ascii=False)),
+                    (trial.id, trial.attempt, payload),
                 )
             self._conn.commit()
         return trial
@@ -325,19 +328,22 @@ class BenchStore:
         run = self.get_run(run_id)
         if run is None:
             return None
-        trials = self.list_trials(run_id)
-        run.total_trials = len(trials)
-        run.passed_trials = sum(1 for t in trials if t.status == TrialStatus.PASSED)
-        run.failed_trials = sum(1 for t in trials if t.status == TrialStatus.FAILED)
-        run.infra_error_trials = sum(1 for t in trials if t.status == TrialStatus.INFRA_ERROR)
-        run.completed_trials = sum(
-            1
-            for t in trials
-            if t.status in {TrialStatus.PASSED, TrialStatus.FAILED, TrialStatus.INFRA_ERROR, TrialStatus.SKIPPED}
-        )
+        with self._lock:
+            counts = dict(
+                self._conn.execute(
+                    "SELECT status,COUNT(*) FROM trials WHERE run_id=? GROUP BY status", (run_id,)
+                ).fetchall()
+            )
+        run.total_trials = sum(counts.values())
+        run.passed_trials = counts.get("passed", 0)
+        run.failed_trials = counts.get("failed", 0)
+        run.infra_error_trials = counts.get("infra_error", 0)
+        run.completed_trials = sum(counts.get(s, 0) for s in ("passed", "failed", "infra_error", "skipped"))
         return self.save_run(run)
 
-    def append_event(self, run_id: str, kind: str, message: str, payload: dict[str, Any] | None = None) -> int:
+    def append_event(
+        self, run_id: str, kind: str, message: str, payload: dict[str, Any] | None = None
+    ) -> int:
         now = utc_now_iso()
         clean_msg = redact_text(message)
         clean_payload = redact_obj(payload or {})
@@ -402,7 +408,9 @@ class BenchStore:
                 fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
         return str(path)
 
-    def read_trace_events(self, run_id: str, trial_id: str, limit: int = 500, *, offset: int = 0, attempt: int | None = None) -> list[dict[str, Any]]:
+    def read_trace_events(
+        self, run_id: str, trial_id: str, limit: int = 500, *, offset: int = 0, attempt: int | None = None
+    ) -> list[dict[str, Any]]:
         trial = self.get_trial(trial_id)
         if not trial or trial.run_id != run_id:
             return []
