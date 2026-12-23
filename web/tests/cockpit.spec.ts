@@ -1,0 +1,236 @@
+import { test as base, expect, type Page } from "@playwright/test";
+import { join } from "node:path";
+
+const out = process.env.EZ_BENCH_SCREENSHOTS || "screenshots";
+const test = base.extend<{ monitor: void }>({
+  monitor: [
+    async ({ page, baseURL, context }, use) => {
+      const violations: string[] = [];
+      function listen(p: Page) {
+        p.on("console", (msg) => {
+          if (msg.type() === "error") violations.push(msg.text());
+        });
+        p.on("pageerror", (err) => violations.push(err.message));
+      }
+      listen(page);
+      context.on("page", listen);
+      await context.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (
+          !["data:", "blob:"].includes(url.protocol) &&
+          url.origin !== baseURL
+        ) {
+          violations.push("external " + url.origin);
+          return route.abort();
+        }
+        return route.continue();
+      });
+      await use();
+      expect(violations).toEqual([]);
+    },
+    { auto: true },
+  ],
+});
+
+async function capture(page: Page, view: string) {
+  await page.evaluate(() => document.fonts.ready);
+  const overflow = await page.evaluate(
+    () =>
+      Math.max(
+        document.body.scrollWidth,
+        document.documentElement.scrollWidth,
+      ) - window.innerWidth,
+  );
+  expect(overflow, "가로 넘침 · " + view).toBe(0);
+  await page.screenshot({
+    path: join(out, view + "-" + page.viewportSize()!.width + ".png"),
+    animations: "disabled",
+  });
+}
+
+test("실시간 개요, 다크·라이트 테마, 이벤트와 실행 설정", async ({
+  page,
+  isMobile,
+}) => {
+  await page.goto("/");
+  await expect(page.getByText("진행 중인 트라이얼")).toBeVisible();
+  await expect(page.locator(".score-row")).toHaveCount(3);
+  const elapsed = page.locator(".live-row time").first();
+  const t = await elapsed.innerText();
+  await expect(elapsed).not.toHaveText(t);
+  await capture(page, "overview");
+  await page.getByRole("button", { name: "라이트 모드" }).click();
+  if (isMobile) {
+    await page.getByRole("button", { name: "메뉴 열기" }).click();
+    await expect(page.locator("aside")).toBeVisible();
+    await capture(page, "drawer");
+    await page.keyboard.press("Escape");
+  } else {
+    await page.getByRole("button", { name: "메뉴 접기" }).click();
+    await expect(
+      page.getByRole("button", { name: "메뉴 펼치기" }),
+    ).toBeVisible();
+  }
+  await capture(page, "light");
+  await page.getByRole("link", { name: "상세 보기" }).click();
+  await expect(page.getByText("실시간 연결")).toBeVisible();
+  await page.getByRole("link", { name: "이벤트", exact: true }).click();
+  await expect(page.locator(".event").first()).toBeVisible();
+  await page.getByRole("link", { name: "실행 설정", exact: true }).click();
+  await expect(page.getByText("실행에 고정된 타깃")).toBeVisible();
+  await capture(page, "settings");
+});
+
+test("실행 검색, 트라이얼 필터, 시도와 나란히 보기", async ({ page }) => {
+  await page.goto("/#/runs");
+  await page.getByLabel("실행 검색").fill("코드 편집");
+  await expect(page.locator(".run-row")).toHaveCount(1);
+  await capture(page, "runs");
+  await page.locator(".run-link").first().click();
+  await expect(page.getByText("모델 × 하네스")).toBeVisible();
+  await capture(page, "metrics");
+  await page.getByRole("link", { name: "트라이얼", exact: true }).click();
+  await page.getByLabel("타깃 필터").selectOption("example-pi");
+  await expect(page.locator("tbody tr")).toHaveCount(10);
+  await capture(page, "trials");
+  await page.getByRole("button", { name: "나란히 보기" }).first().click();
+  await expect(page.locator("dialog .inspect")).toHaveCount(3);
+  await capture(page, "inspect");
+  await page.getByLabel("닫기", { exact: true }).click();
+});
+
+test("ez-code 집계, Provider 연결, 데이터셋과 폐쇄망 도구", async ({
+  page,
+}) => {
+  await page.goto("/#/usage");
+  await expect(page.getByText("Provider별 사용량")).toBeVisible();
+  await page.getByRole("button", { name: "모델별" }).click();
+  await page.getByLabel("집계 기간").selectOption("30");
+  await expect(page.getByText("모델별 사용량")).toBeVisible();
+  await expect(page.getByText("Orion 32B", { exact: true })).toBeVisible();
+  await capture(page, "usage");
+  await page.getByText("타깃 찾기", { exact: true }).click();
+  await expect(page.locator(".target-row")).toHaveCount(6);
+  await capture(page, "targets");
+  await page.getByRole("button", { name: "연결", exact: true }).first().click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await capture(page, "connect");
+  await page.keyboard.press("Escape");
+  await page.goto("/#/datasets");
+  await expect(page.locator(".dataset").first()).toBeVisible();
+  await capture(page, "datasets");
+  await page.getByRole("button", { name: "폐쇄망 · 번들" }).click();
+  await expect(page.getByText("폐쇄망 도구")).toBeVisible();
+  await capture(page, "offline");
+});
+
+test("미리보기와 모의 실행, 이름 수정과 삭제", async ({ page }) => {
+  await page.goto("/#/new");
+  await page.getByLabel("실행 방식").selectOption("mock");
+  await page.getByRole("button", { name: "등록 타깃 전체" }).click();
+  await expect(page.locator(".plan-total strong")).toHaveText("9");
+  await page.getByLabel("OpenCode 모델 선택").selectOption("demo/Nova 14B");
+  await expect(page.locator(".plan-total strong")).toHaveText("12");
+  await page.getByLabel("타임아웃 정책").selectOption("multiplier");
+  await page.getByLabel("배수", { exact: true }).fill("1.25");
+  await page.getByLabel("벤치마크별 최대 과제 수").fill("1");
+  await expect(page.locator(".plan-total strong")).toHaveText("4");
+  await page.getByLabel("실행 이름").fill("임시 브라우저 테스트");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await capture(page, "launcher");
+  await page.getByRole("button", { name: "모의 실행 시작" }).click();
+  await expect(
+    page.getByRole("heading", { name: "임시 브라우저 테스트" }),
+  ).toBeVisible();
+  await expect(page.locator("main .badge.completed")).toBeVisible({
+    timeout: 15000,
+  });
+  await page
+    .getByRole("button", { name: "임시 브라우저 테스트 이름 수정" })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByLabel("실행 이름")
+    .fill("완료된 임시 검증");
+  await page.getByRole("button", { name: "저장", exact: true }).click();
+  await page
+    .getByRole("button", { name: "완료된 임시 검증 기록 삭제" })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "기록 삭제" })
+    .click();
+  await expect(page).toHaveURL(/#\/runs$/);
+  await expect(page.getByText("완료된 임시 검증")).toHaveCount(0);
+});
+
+test("긴 실행 이름, 일시정지·재개·취소", async ({ page }) => {
+  const created = await page.request.post("/api/runs", {
+    data: {
+      name: "long-" + "UI".repeat(65),
+      target_ids: ["example-pi"],
+      preset: "custom",
+      benchmarks: ["terminal-bench"],
+      execution_mode: "mock",
+      repeats: 8,
+      max_tasks_per_benchmark: 20,
+      guardrails: { default_concurrency: 1 },
+    },
+  });
+  expect(created.ok()).toBeTruthy();
+  const { run } = await created.json();
+  try {
+    await page.goto("/#/runs/" + run.id);
+    await page.getByRole("button", { name: "일시정지", exact: true }).click();
+    await expect(page.locator("main .badge.paused")).toBeVisible();
+    await capture(page, "paused");
+    await page.getByRole("button", { name: "재개", exact: true }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "확인" })
+      .click();
+    await expect(page.locator("main .badge.running")).toBeVisible();
+    await page.getByRole("button", { name: "실행 취소", exact: true }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "확인" })
+      .click();
+    await expect(page.locator("main .badge.cancelled")).toBeVisible();
+  } finally {
+    const current = (
+      await (await page.request.get("/api/runs/" + run.id)).json()
+    ).run;
+    if (["running", "paused", "queued"].includes(current.status))
+      await page.request.post("/api/runs/" + run.id + "/cancel");
+    await expect
+      .poll(async () =>
+        (await page.request.delete("/api/runs/" + run.id)).status(),
+      )
+      .toBe(200);
+  }
+});
+
+test("독립 모드와 빈 실행 목록", async ({ page }) => {
+  await page.route("**/api/targets?*", (r) =>
+    r.fulfill({
+      json: {
+        targets: [],
+        ez_code_daemon: {
+          connected: false,
+          provider_count: 0,
+          transport: "standalone",
+          features: [],
+        },
+      },
+    }),
+  );
+  await page.route("**/api/runs?*", (r) =>
+    r.fulfill({ json: { runs: [], total: 0 } }),
+  );
+  await page.goto("/");
+  await expect(page.getByText(/아직 실행 기록/)).toBeVisible();
+  await capture(page, "empty");
+  await page.goto("/#/usage");
+  await expect(page.getByText(/실사용 통계는 ez-code/)).toBeVisible();
+  await capture(page, "standalone");
+});

@@ -131,6 +131,26 @@ uv run ez-bench serve --host 0.0.0.0 --port 8785
 sudo tailscale serve --bg --https=8785 http://127.0.0.1:8785
 ```
 
+대시보드에서 **타깃 관리**를 열면 독립 네이티브 설정, OpenAI 호환 서버, OpenCode 무료 모델과 ez-code Provider 연결을 선택할 수 있습니다. **실사용 통계**에서 집계 기간과 Provider·모델 기준을 바꿀 수 있습니다. **새 실행**에서 타깃별 여러 모델을 추가하고 과제 수, 실행 시간과 사전 진단 결과를 확인하세요. **실행 기록**에서 이전 실행의 별도 재분석본과 시도별 상세 내용을 열 수 있습니다.
+
+서버로 제출한 실행을 CLI에서도 제어할 수 있습니다. 기본 서버 주소는 `http://127.0.0.1:8785`입니다.
+
+```bash
+ez-bench run --server http://127.0.0.1:8785 --mode mock -t local:pi -p sanity
+ez-bench status --q sanity --json
+ez-bench pause RUN_ID
+ez-bench resume RUN_ID
+ez-bench cancel RUN_ID
+ez-bench rename RUN_ID '실행 환경 점검'
+ez-bench matrix RUN_ID
+ez-bench events RUN_ID --limit 50
+ez-bench trials RUN_ID --status failed
+ez-bench trace TRIAL_ID --attempt 1 --offset 0 --limit 200
+ez-bench reanalyze LEGACY_RUN_ID
+```
+
+`ez-bench delete RUN_ID`는 확인 후 완료·실패·취소된 실행의 DB 기록을 삭제합니다. 트레이스 파일과 HTML 리포트는 보존됩니다. 계측, 제어 방식과 복구 절차는 [아키텍처](docs/architecture.md)를 참고하세요.
+
 ## 데이터 저장과 보안
 
 - 모든 런타임 데이터(SQLite DB, 마스킹된 JSONL 트레이스, Harbor 트라이얼 로그, 데이터셋 캐시, HTML 리포트)는 소스 저장소 밖 `~/.local/share/ez-bench`(또는 `EZ_BENCH_DATA_DIR`)에 저장됩니다.
@@ -140,3 +160,5 @@ sudo tailscale serve --bg --https=8785 http://127.0.0.1:8785
 ## 라이선스
 
 [MIT License](LICENSE)
+
+웹 번들에 포함한 Pretendard Variable은 [SIL OFL 1.1](web/public/Pretendard-OFL.txt)을 따릅니다. 라이브러리의 라이선스는 빌드 결과에 `third-party-licenses.txt`로 포함합니다.

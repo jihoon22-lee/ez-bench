@@ -2,84 +2,105 @@ import type {
   BenchmarkSpec,
   ComparisonMatrix,
   HealthInfo,
+  Preflight,
   PresetSpec,
+  RunEventItem,
+  RunPreview,
+  RunQuery,
   RunRecord,
   TargetSpec,
   TargetsResponse,
-  TaskCompareResponse,
   TrialRecord,
+  TrialTrace,
+  UsageResponse,
 } from "./types";
 
-async function req<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+export async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch("/api" + url, {
     ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
   });
   if (!res.ok) {
-    const body = await res.text();
-    let msg = body;
-    try {
-      const parsed = JSON.parse(body);
-      if (parsed?.detail) msg = String(parsed.detail);
-    } catch {
-      // keep raw body
-    }
-    throw new Error(msg || `HTTP ${res.status}`);
+    const detail = (await res.json().catch(() => ({}))).detail;
+    const message = Array.isArray(detail)
+      ? detail.map((d) => d.field + " · " + d.message).join("\n")
+      : detail;
+    throw new Error(message || "요청에 실패했습니다 (HTTP " + res.status + ")");
   }
-  return (await res.json()) as T;
+  return res.json();
 }
-
+const post = <T>(url: string, data?: unknown) =>
+  request<T>(url, { method: "POST", body: JSON.stringify(data) });
+export function qs(data: object) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(data)) {
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (item !== null && item !== undefined && item !== "")
+        params.append(key, String(item));
+    }
+  }
+  return params.toString();
+}
+export const runPath = (id: string) => "/runs/" + encodeURIComponent(id);
 export const api = {
-  health: () => req<HealthInfo>("/api/health"),
-  targets: (probeModels = false) =>
-    req<TargetsResponse>(`/api/targets?probe_models=${probeModels ? "true" : "false"}`),
+  health: () => request<HealthInfo>("/health"),
+  targets: (probe = false) =>
+    request<TargetsResponse>("/targets?probe_models=" + probe),
+  usage: (params: object) =>
+    request<UsageResponse>("/ez-code/usage?" + qs(params)),
   saveTarget: (target: Partial<TargetSpec>) =>
-    req<{ ok: boolean; target: TargetSpec }>("/api/targets", {
-      method: "POST",
-      body: JSON.stringify(target),
-    }),
+    post<{ target: TargetSpec }>("/targets", target),
   deleteTarget: (id: string) =>
-    req<{ ok: boolean }>(`/api/targets/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  benchmarks: () => req<{ benchmarks: BenchmarkSpec[] }>("/api/benchmarks"),
-  presets: () => req<{ presets: PresetSpec[] }>("/api/presets"),
-  prefetchBenchmark: (id: string, pullImages = false) =>
-    req<Record<string, unknown>>(
-      `/api/benchmarks/${encodeURIComponent(id)}/prefetch?pull_images=${pullImages ? "true" : "false"}`,
-      { method: "POST" },
+    request("/targets/" + encodeURIComponent(id), { method: "DELETE" }),
+  benchmarks: () => request<{ benchmarks: BenchmarkSpec[] }>("/benchmarks"),
+  presets: () => request<{ presets: PresetSpec[] }>("/presets"),
+  tasks: (bid: string) =>
+    request<{ tasks: string[] }>(
+      "/benchmarks/" + encodeURIComponent(bid) + "/tasks",
     ),
-  runs: () => req<{ runs: RunRecord[] }>("/api/runs"),
-  createRun: (payload: Record<string, unknown>) =>
-    req<{ run: RunRecord }>("/api/runs", { method: "POST", body: JSON.stringify(payload) }),
-  run: (id: string) => req<{ run: RunRecord }>(`/api/runs/${encodeURIComponent(id)}`),
-  deleteRun: (id: string) => req<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  pauseRun: (id: string) => req<{ run: RunRecord }>(`/api/runs/${encodeURIComponent(id)}/pause`, { method: "POST" }),
-  resumeRun: (id: string) =>
-    req<{ run: RunRecord }>(`/api/runs/${encodeURIComponent(id)}/resume`, { method: "POST" }),
-  cancelRun: (id: string) =>
-    req<{ run: RunRecord }>(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
-  retryRun: (id: string, infraOnly = true) =>
-    req<{ run_id: string; reset_count: number }>(
-      `/api/runs/${encodeURIComponent(id)}/retry?infra_only=${infraOnly ? "true" : "false"}`,
-      { method: "POST" },
+  prefetch: (id: string, pull: boolean) =>
+    post<{
+      returncode: number;
+      stderr_tail: string;
+      cached_tasks: number;
+      built_images: number;
+    }>(
+      "/benchmarks/" + encodeURIComponent(id) + "/prefetch?pull_images=" + pull,
     ),
-  trials: (runId: string) => req<{ trials: TrialRecord[] }>(`/api/runs/${encodeURIComponent(runId)}/trials`),
-  trialTrace: (runId: string, trialId: string) =>
-    req<{ trial: TrialRecord; events: Record<string, unknown>[] }>(
-      `/api/runs/${encodeURIComponent(runId)}/trials/${encodeURIComponent(trialId)}/trace`,
-    ),
-  compareTask: (runId: string, benchmarkId: string, taskId: string) =>
-    req<TaskCompareResponse>(
-      `/api/runs/${encodeURIComponent(runId)}/compare-task?benchmark_id=${encodeURIComponent(benchmarkId)}&task_id=${encodeURIComponent(taskId)}`,
-    ),
-  exportBundle: (outputPath: string, benchmarks: string[], dockerImages: string[] = []) =>
-    req<Record<string, unknown>>("/api/bundles/export", {
+  preflight: (payload: object) =>
+    post<Preflight>("/benchmarks/preflight", payload),
+  bundle: (action: "export" | "import", payload: object) =>
+    post<{
+      sha256?: string;
+      loaded_images?: string[];
+      manifest: { files: Record<string, string> };
+    }>("/bundles/" + action, payload),
+  runs: (query: RunQuery = {}) =>
+    request<{ runs: RunRecord[]; total: number }>("/runs?" + qs(query)),
+  run: (id: string) => request<{ run: RunRecord }>(runPath(id)),
+  preview: (data: object, signal?: AbortSignal) =>
+    request<RunPreview>("/runs/preview", {
       method: "POST",
-      body: JSON.stringify({ output_path: outputPath, benchmarks, docker_images: dockerImages }),
+      body: JSON.stringify(data),
+      signal,
     }),
-  importBundle: (bundlePath: string) =>
-    req<Record<string, unknown>>("/api/bundles/import", {
-      method: "POST",
-      body: JSON.stringify({ bundle_path: bundlePath }),
-    }),
-  matrix: (runId: string) => req<ComparisonMatrix>(`/api/runs/${encodeURIComponent(runId)}/matrix`),
+  create: (data: object) => post<{ run: RunRecord }>("/runs", data),
+  remove: (id: string) => request(runPath(id), { method: "DELETE" }),
+  rename: (id: string, name: string) =>
+    request(runPath(id), { method: "PATCH", body: JSON.stringify({ name }) }),
+  control: (id: string, action: string) =>
+    post<{ run?: RunRecord; reset_count?: number }>(runPath(id) + "/" + action),
+  trials: (id: string) =>
+    request<{ trials: TrialRecord[] }>(runPath(id) + "/trials?compact=true"),
+  trace: (id: string, trialId: string, offset = 0, attempt?: number) =>
+    request<TrialTrace>(
+      runPath(id) +
+        "/trials/" +
+        encodeURIComponent(trialId) +
+        "/trace?" +
+        qs({ attempt, offset, limit: 200 }),
+    ),
+  history: (id: string) =>
+    request<{ events: RunEventItem[] }>(runPath(id) + "/history"),
+  matrix: (id: string) => request<ComparisonMatrix>(runPath(id) + "/matrix"),
 };

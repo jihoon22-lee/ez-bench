@@ -7,12 +7,13 @@ import json
 from pathlib import Path
 from typing import Annotated, Literal
 
+import httpx
 import typer
 import uvicorn
 
 from ez_bench.analysis.replay import reanalyze
 from ez_bench.artifacts.bundle import preflight
-from ez_bench.catalog import list_benchmarks, list_presets
+from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
 from ez_bench.config import BenchPaths
 from ez_bench.ez_code_loader import discover_all_targets, link_target, load_yaml_targets, save_yaml_targets
 from ez_bench.integrations.ez_code.client import EzCodeClient
@@ -22,8 +23,10 @@ from ez_bench.models import (
     HarnessKind,
     ProfileMode,
     RunCreateRequest,
+    RunStatus,
     TargetSpec,
     TimeoutPolicy,
+    TrialStatus,
 )
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.report import render_static_html_report
@@ -47,6 +50,22 @@ app.add_typer(bundle_app, name="bundle")
 
 def _print_json(data) -> None:
     typer.echo(json.dumps(redact_obj(data), ensure_ascii=False, indent=2))
+
+
+SERVER = "http://127.0.0.1:8785"
+
+
+def _post(server: str, endpoint: str, payload: dict | None = None):
+    try:
+        with httpx.Client(base_url=server, timeout=120, trust_env=False) as client:
+            response = client.post(endpoint, json=payload)
+            if response.is_error:
+                raise typer.BadParameter(
+                    redact_text(str(response.json().get("detail", response.status_code)))
+                )
+            return response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise typer.BadParameter("서버 주소와 실행 상태를 확인하세요.") from exc
 
 
 @ez_app.command("status")
@@ -169,6 +188,13 @@ def cli_benchmarks_list() -> None:
         typer.echo(f"  - {b.id:<22} | P{b.phase} | {b.harbor_dataset:<26} | {cache_lbl:<14} | {b.name}")
 
 
+@benchmarks_app.command("tasks")
+def cli_tasks(benchmark_id: str) -> None:
+    if not get_benchmark(benchmark_id):
+        raise typer.BadParameter("Unknown benchmark")
+    _print_json([p.name for p in discover_cached_tasks(BenchPaths.resolve(), benchmark_id)])
+
+
 @app.command("presets")
 def cli_presets() -> None:
     for p in list_presets():
@@ -242,6 +268,7 @@ def cli_run(
     strengths: Annotated[list[str] | None, typer.Option("--target-thinking", help="TARGET=LEVEL")] = None,
     proxy: Annotated[bool, typer.Option("--proxy/--no-proxy")] = True,
     strict_metering: Annotated[bool, typer.Option("--strict-metering")] = False,
+    max_infra_retries: Annotated[int, typer.Option("--max-infra-retries", min=0, max=10)] = 3,
     concurrency: Annotated[int, typer.Option("--concurrency")] = 2,
     timeout_sec: Annotated[int | None, typer.Option("--timeout-sec", min=1)] = None,
     timeout_policy: Annotated[TimeoutPolicy | None, typer.Option("--timeout-policy")] = None,
@@ -250,14 +277,14 @@ def cli_run(
     task_ids: Annotated[list[str] | None, typer.Option("--task-id")] = None,
     offline: Annotated[bool, typer.Option("--offline")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    server: Annotated[str | None, typer.Option("--server", help="Submit to an existing web server")] = None,
     name: Annotated[str, typer.Option("--name")] = "",
 ) -> None:
     paths = BenchPaths.resolve()
-    store = BenchStore(paths)
-    scheduler = RunScheduler(paths=paths, store=store)
+    store = None if server else BenchStore(paths)
+    scheduler = RunScheduler(paths=paths, store=store) if store else None
 
     async def _go() -> None:
-        discovered = await discover_all_targets(paths)
         overrides: dict[str, list[str]] = {}
         for model in models or []:
             tid, _, mid = model.partition("=")
@@ -286,6 +313,7 @@ def cli_run(
             execution_mode=ExecutionMode(mode),
             guardrails=GuardrailConfig(
                 default_concurrency=concurrency,
+                max_infra_retries=max_infra_retries,
                 timeout_policy=timeout_policy
                 or (
                     TimeoutPolicy.HARD_CAP
@@ -301,6 +329,16 @@ def cli_run(
                 strict_metering=strict_metering,
             ),
         )
+        if server:
+            response = _post(
+                server, "/api/runs/preview" if dry_run else "/api/runs", req.model_dump(mode="json")
+            )
+            _print_json(response)
+            if dry_run and not response["ready"]:
+                raise typer.Exit(code=1)
+            return
+        assert scheduler and store
+        discovered = await discover_all_targets(paths)
         if dry_run:
             _, preview = scheduler.plan_run(req, discovered["targets"])
             _print_json(preview)
@@ -327,15 +365,20 @@ def cli_run(
     except ValueError as exc:
         raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:
-        scheduler.shutdown()
-        store.close()
+        if scheduler and store:
+            scheduler.shutdown()
+            store.close()
 
 
 @app.command("retry")
 def cli_retry(
     run_id: str,
     infra_only: Annotated[bool, typer.Option("--infra-only/--all-failed")] = True,
+    server: str | None = None,
 ) -> None:
+    if server:
+        _print_json(_post(server, f"/api/runs/{run_id}/retry?infra_only={str(infra_only).lower()}"))
+        return
     paths = BenchPaths.resolve()
     store = BenchStore(paths)
     scheduler = RunScheduler(paths=paths, store=store)
@@ -344,6 +387,8 @@ def cli_retry(
         typer.echo(f"Reset {res['reset_count']} trials on {run_id}; executing...")
         if res["reset_count"] > 0:
             asyncio.run(scheduler.execute_run(run_id))
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:
         scheduler.shutdown()
         store.close()
@@ -363,7 +408,14 @@ def cli_reanalyze(run_id: str) -> None:
 
 
 @app.command("status")
-def cli_status(run_id: str | None = None) -> None:
+def cli_status(
+    run_id: str | None = None,
+    q: str = "",
+    status: RunStatus | None = None,
+    limit: Annotated[int, typer.Option(min=1)] = 20,
+    offset: Annotated[int, typer.Option(min=0)] = 0,
+    json_out: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
     paths = BenchPaths.resolve()
     store = BenchStore(paths)
     try:
@@ -373,11 +425,129 @@ def cli_status(run_id: str | None = None) -> None:
                 raise typer.Exit(code=1)
             typer.echo(run.model_dump_json(indent=2))
         else:
-            for r in store.list_runs(limit=20):
+            runs, total = store.search_runs(limit, offset, q, status)
+            if json_out:
+                _print_json({"total": total, "runs": [r.model_dump(mode="json") for r in runs]})
+                return
+            for r in runs:
                 typer.echo(
                     f"  {r.id} | {r.status.value:<9} | {r.preset:<9} | "
                     f"{r.completed_trials}/{r.total_trials} (pass={r.passed_trials}, infra={r.infra_error_trials}) | {r.name}"
                 )
+    finally:
+        store.close()
+
+
+@app.command("pause")
+def cli_pause(run_id: str, server: str = SERVER) -> None:
+    """Let active trials finish, hold new work in the server."""
+    _print_json(_post(server, f"/api/runs/{run_id}/pause"))
+
+
+@app.command("resume")
+def cli_resume(run_id: str, server: str = SERVER) -> None:
+    _print_json(_post(server, f"/api/runs/{run_id}/resume"))
+
+
+@app.command("cancel")
+def cli_cancel(run_id: str, server: str = SERVER) -> None:
+    _print_json(_post(server, f"/api/runs/{run_id}/cancel"))
+
+
+@app.command("rename")
+def cli_rename(run_id: str, name: str) -> None:
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        typer.echo(store.rename_run(run_id, name).name)
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+    finally:
+        store.close()
+
+
+@app.command("delete")
+def cli_delete(run_id: str, yes: Annotated[bool, typer.Option("--yes", "-y")] = False) -> None:
+    """Remove the finished database record. Keep trace files on disk."""
+    if not yes:
+        typer.confirm("실행과 트라이얼의 DB 기록을 삭제할까요? 트레이스 파일은 보존합니다.", abort=True)
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        if not store.delete_finished_run(run_id):
+            raise typer.BadParameter("Run not found")
+        typer.echo(f"Deleted {run_id}")
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+    finally:
+        store.close()
+
+
+@app.command("trials")
+def cli_trials(
+    run_id: str,
+    status: TrialStatus | None = None,
+    target_id: str | None = None,
+    benchmark_id: str | None = None,
+    task_id: str | None = None,
+) -> None:
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        if not store.get_run(run_id):
+            raise typer.BadParameter("Run not found")
+        trials = store.list_trials(run_id, status=status, target_id=target_id, benchmark_id=benchmark_id)
+        _print_json([t.model_dump(mode="json") for t in trials if not task_id or t.task_id == task_id])
+    finally:
+        store.close()
+
+
+@app.command("trace")
+def cli_trace(
+    trial_id: str,
+    attempt: Annotated[int | None, typer.Option(min=1)] = None,
+    offset: Annotated[int, typer.Option(min=0)] = 0,
+    limit: Annotated[int, typer.Option(min=1, max=5000)] = 500,
+) -> None:
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        trial = store.get_trial(trial_id)
+        if not trial:
+            raise typer.BadParameter("Trial not found")
+        attempts = store.attempts(trial_id)
+        if attempt and trial.attempt != attempt:
+            trial = next((t for t in attempts if t.attempt == attempt), None)
+            if not trial:
+                raise typer.BadParameter("Attempt not found")
+        events = store.read_trace_events(
+            trial.run_id, trial_id, limit=limit + 1, offset=offset, attempt=attempt
+        )
+        _print_json(
+            {
+                "trial": trial.model_dump(mode="json"),
+                "attempts": [a.attempt for a in attempts],
+                "events": events[:limit],
+                "next_offset": offset + limit if len(events) > limit else None,
+            }
+        )
+    finally:
+        store.close()
+
+
+@app.command("events")
+def cli_events(run_id: str, limit: Annotated[int, typer.Option(min=1)] = 50, after_seq: int = 0) -> None:
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        _print_json(store.list_events(run_id, after_seq=after_seq, limit=limit, tail=not after_seq))
+    finally:
+        store.close()
+
+
+@app.command("matrix")
+def cli_matrix(run_id: str) -> None:
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        run = store.get_run(run_id)
+        if not run:
+            raise typer.BadParameter("Run not found")
+        _print_json(build_comparison_matrix(run, store.list_trials(run_id)).model_dump(mode="json"))
     finally:
         store.close()
 
@@ -408,10 +578,10 @@ def cli_report(
 @app.command("serve")
 def cli_serve(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port")] = 8765,
+    port: Annotated[int, typer.Option("--port")] = 8785,
 ) -> None:
     fastapi_app = create_app()
-    uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
+    uvicorn.run(fastapi_app, host=host, port=port, log_level="info", access_log=False)
 
 
 def main() -> None:

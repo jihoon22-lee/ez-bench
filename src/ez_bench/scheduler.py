@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 import uuid
 from collections import defaultdict
@@ -199,7 +201,30 @@ class RunScheduler:
         seconds = sum(task["effective_timeout_sec"] for task in tasks) * repeats
         estimates = []
         target_rows = []
+        last_targets = {}
+        if req.execution_mode == ExecutionMode.HARBOR_OFFLINE:
+            for previous in self.store.list_runs(limit=50):
+                if (
+                    previous.reanalysis_of
+                    or previous.execution_mode != req.execution_mode
+                    or previous.profile_mode != req.profile_mode
+                ):
+                    continue
+                for snapshot in previous.targets_snapshot:
+                    last_targets.setdefault(
+                        (snapshot.source_target_id or snapshot.id, snapshot.model), snapshot
+                    )
         for target in selected:
+            prior = last_targets.get((target.source_target_id or target.id, target.model))
+            if prior:
+                for attr, label in (
+                    ("provider_version", "Provider 버전"),
+                    ("binary_digest", "실행 파일"),
+                    ("config_digest", "모델 설정"),
+                ):
+                    old, new = getattr(prior, attr), getattr(target, attr)
+                    if old and old != new:
+                        warnings.append(f"{target.name} · 이전 실행과 {label}이 다릅니다.")
             concurrency = min(guard.default_concurrency, target.concurrency)
             measured = self.store.recent_timings(
                 target.id, target.model, req.profile_mode, req.execution_mode
@@ -232,7 +257,16 @@ class RunScheduler:
                     "config_digest": target.config_digest,
                 }
             )
+        identity = {
+            "tasks": tasks,
+            "targets": [t.model_dump(mode="json", exclude={"notes", "lifecycle"}) for t in selected],
+            "repeats": repeats,
+            "guardrails": guard.model_dump(mode="json"),
+            "execution_mode": req.execution_mode,
+        }
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         return selected, {
+            "preview_digest": digest,
             "benchmarks": benchmarks,
             "repeats": repeats,
             "tasks": tasks,
@@ -249,6 +283,8 @@ class RunScheduler:
     def create_run(self, req: RunCreateRequest, targets: list[TargetSpec]) -> RunRecord:
         """Use exactly the same task selection and validation as preview."""
         selected_targets, preview = self.plan_run(req, targets)
+        if req.preview_digest and req.preview_digest != preview["preview_digest"]:
+            raise ValueError("미리보기 이후 실행 설정 또는 데이터셋이 변경됐습니다. 다시 확인하세요.")
         if not preview["ready"]:
             raise ValueError(" / ".join(preview["blockers"][:5]))
         benchmarks, repeats = preview["benchmarks"], preview["repeats"]
@@ -412,6 +448,11 @@ class RunScheduler:
                         return
 
                     await limiter.acquire()
+                    await pause_ev.wait()
+                    if self._cancel_flags.get(run_id):
+                        trial.status = TrialStatus.CANCELLED
+                        self.store.upsert_trial(trial)
+                        return
                     self._emit(
                         run_id,
                         "trial_started",

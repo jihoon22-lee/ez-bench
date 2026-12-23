@@ -434,8 +434,9 @@ async def discover_all_targets(
     for t in local:
         try:
             t.available_models = native_models(t)
-            if probe_models and not t.available_models:
-                t.available_models = await asyncio.to_thread(probe_harness_models, t.harness, t.executable)
+            if probe_models:
+                detected = await asyncio.to_thread(probe_harness_models, t.harness, t.executable)
+                t.available_models = list(dict.fromkeys([*t.available_models, *detected]))
         except (TypeError, ValueError, OSError, AttributeError):
             t.catalog_state = "error"
     for item in daemon_info.pop("providers"):
