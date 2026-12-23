@@ -19,10 +19,11 @@ import yaml
 from ez_bench.adapters.native import native_models
 from ez_bench.config import (
     BenchPaths,
+    ez_code_disabled,
     resolve_ez_code_instance_root,
 )
 from ez_bench.integrations.ez_code.client import EzCodeClient
-from ez_bench.models import HarnessKind, ProfileMode, TargetSpec
+from ez_bench.models import HarnessKind, ProfileMode, TargetSpec, utc_now_iso
 from ez_bench.redaction import redact_obj
 
 USER_VAR_RE = re.compile(r"\$USER\b|\$\{USER\}")
@@ -325,6 +326,11 @@ def load_yaml_targets(targets_yaml: Path) -> list[TargetSpec]:
         data = dict(entry)
         data.setdefault("source", "yaml")
         harness = HarnessKind(str(data.get("harness", "opencode")))
+        if data.get("ez_code_provider_id"):
+            for key in ("executable", "profile_dir", "native_config", "env_paths", "linked"):
+                data.pop(key, None)
+            out.append(TargetSpec.model_validate(data))
+            continue
         exe = str(data.get("executable") or "").strip() or (shutil.which(harness.value) or "")
         data["executable"] = exe
         exists, glibc_max = inspect_binary_glibc_max(exe)
@@ -422,14 +428,35 @@ async def discover_all_targets(
     ez_code_root: Path | None = None,
     daemon_url: str | None = None,
     probe_models: bool = False,
+    target_ids: list[str] | None = None,
+    independent: bool = False,
 ) -> dict[str, Any]:
-    """Hybrid discovery: ez-code static + live Daemon + targets.yaml + local CLI fallbacks."""
-    local, (static, detected_root), daemon_info, yaml_targets = await asyncio.gather(
-        asyncio.to_thread(discover_local_cli_defaults),
-        asyncio.to_thread(load_ez_code_providers_static, ez_code_root, probe_models=probe_models),
-        load_ez_code_daemon_live(daemon_url, instance_root=ez_code_root),
-        asyncio.to_thread(load_yaml_targets, paths.targets_yaml),
-    )
+    """Avoid all instance discovery when planning a standalone selection."""
+    yaml_targets = await asyncio.to_thread(load_yaml_targets, paths.targets_yaml)
+    if target_ids is not None:
+        yaml_targets = [t for t in yaml_targets if t.id in target_ids]
+        independent = not (
+            any(t.ez_code_provider_id for t in yaml_targets)
+            or any(tid.startswith("ezcode:") for tid in target_ids)
+        )
+    local = await asyncio.to_thread(discover_local_cli_defaults)
+    if target_ids is not None:
+        local = [t for t in local if t.id in target_ids]
+    if independent or ez_code_disabled():
+        static, detected_root = [], None
+        daemon_info = dict(
+            connected=False,
+            providers=[],
+            features=[],
+            checked_at=utc_now_iso(),
+            transport="disabled" if ez_code_disabled() else "standalone",
+            error=None,
+        )
+    else:
+        (static, detected_root), daemon_info = await asyncio.gather(
+            asyncio.to_thread(load_ez_code_providers_static, ez_code_root, probe_models=probe_models),
+            load_ez_code_daemon_live(daemon_url, instance_root=ez_code_root),
+        )
     by_id = {t.id: t for t in local + static}
     for t in local:
         try:

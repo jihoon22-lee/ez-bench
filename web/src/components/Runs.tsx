@@ -10,6 +10,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
+import { LatestResults } from "./LatestResults";
 import { api, qs } from "../api";
 import { useDebounce, useFeed, useMatrix, useRuns, useTrials } from "../data";
 import {
@@ -57,6 +58,7 @@ function EditRun({
       if (remove) {
         onDeleted?.();
         cache.removeQueries({ queryKey: ["run", run.id] });
+        void cache.invalidateQueries({ queryKey: ["latest-results"] });
       } else void cache.invalidateQueries({ queryKey: ["run", run.id] });
       void cache.invalidateQueries({ queryKey: ["runs"] });
       close();
@@ -447,6 +449,7 @@ export function Overview() {
 
 const pageSize = 15;
 export function Runs({ params }: { params: URLSearchParams }) {
+  const [latest, setLatest] = useState(false);
   const [q, setQ] = useState(params.get("q") ?? "");
   const [status, setStatus] = useState<RunStatus | "">("");
   const [offset, setOffset] = useState(0);
@@ -469,6 +472,9 @@ export function Runs({ params }: { params: URLSearchParams }) {
         title="실행 기록"
         sub="진행 상황을 확인하고 완료된 결과와 트레이스를 살펴보세요."
       >
+        <button aria-expanded={latest} onClick={() => setLatest(!latest)}>
+          최신 실측
+        </button>
         <a className="btn" href="#/compare">
           실행 비교
         </a>
@@ -476,6 +482,7 @@ export function Runs({ params }: { params: URLSearchParams }) {
           <Plus />새 실행
         </a>
       </Title>
+      {latest && <LatestResults />}
       <Panel
         title={
           <>

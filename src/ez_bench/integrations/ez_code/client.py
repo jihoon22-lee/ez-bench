@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
-from ez_bench.config import resolve_ez_code_daemon_url, resolve_ez_code_instance_root
+from ez_bench.config import ez_code_disabled, resolve_ez_code_daemon_url, resolve_ez_code_instance_root
 from ez_bench.models import utc_now_iso
 from ez_bench.redaction import redact_obj
 
@@ -91,6 +91,8 @@ class EzCodeClient:
 
     @property
     def transport(self) -> str:
+        if ez_code_disabled():
+            return "disabled"
         if self.url:
             return "http"
         if self.sock and self.sock.is_socket():
@@ -98,6 +100,8 @@ class EzCodeClient:
         return "static" if self.root else "standalone"
 
     def _client(self) -> httpx.AsyncClient:
+        if ez_code_disabled():
+            raise ValueError("ez-code 연동이 비활성화되어 있습니다.")
         transport = None
         if self.url:
             url = urlsplit(self.url)
@@ -130,7 +134,7 @@ class EzCodeClient:
             "checked_at": utc_now_iso(),
             "error": None,
         }
-        if self.transport in ("standalone", "static"):
+        if self.transport in ("standalone", "static", "disabled"):
             return out
         try:
             async with self._client() as client:
@@ -159,6 +163,8 @@ class EzCodeClient:
         by: str = "provider",
         tz: str = "Asia/Seoul",
     ) -> dict:
+        if ez_code_disabled():
+            raise ValueError("ez-code 연동이 비활성화되어 있습니다.")
         if by not in ("provider", "model") or not 1 <= days <= 730:
             raise ValueError("조회 범위 또는 집계 기준을 확인하세요.")
         try:

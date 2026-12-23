@@ -363,3 +363,154 @@ test("채점 무효와 제출 오류, 통과 경고, 버전 미확인", async ({
     expect((await page.request.delete("/api/runs/" + id)).ok()).toBeTruthy();
   }
 });
+
+test("최신 실측의 정확한 필터와 무효 점수", async ({ page }) => {
+  const model = "lab/테스트 모델/A+#";
+  const params = {
+    profile: "stock",
+    provider_id: "lab-pi",
+    harness: "pi",
+    model,
+    thinking: "high",
+    benchmark_id: "ez-sanity",
+  };
+  await page.route("**/api/v1/results/latest?*", async (route) => {
+    const req = new URL(route.request().url());
+    const selected = Object.fromEntries(req.searchParams);
+    if (!selected.model) {
+      expect(selected).toEqual({ profile: "stock" });
+      return route.fulfill({ json: { api_version: 1, results: [] } });
+    }
+    expect(selected).toEqual(params);
+    const sample = {
+      ...params,
+      run_id: "run-abc",
+      finished_at: "2026-01-01T00:00:00+00:00",
+      dataset_version: "1.0",
+      task_count: 1,
+      repeats: 1,
+      pin_single_model: true,
+      timeout_policy: "task_default",
+      strict_metering: true,
+      provider_version: "1.2.3",
+      harness_versions: ["0.0.0"],
+      version_status: "unknown",
+      passed_trials: 0,
+      evaluated_trials: 0,
+      infra_error_trials: 1,
+      pass_rate: null,
+      wilson_low: null,
+      wilson_high: null,
+      avg_ttft_ms: null,
+      avg_tokens_per_sec: null,
+      tokens_per_solved: null,
+      avg_duration_sec: null,
+      tool_error_rate: null,
+      edit_error_rate: null,
+      complete_trials: 0,
+      proxy_complete_trials: 1,
+      harness_complete_trials: 1,
+      termination_counts: { unknown: 1 },
+      warnings: [
+        "build_failed",
+        "small_sample",
+        "verifier_invalid",
+        "version_unknown",
+      ],
+    };
+    const zero = {
+      ...sample,
+      run_id: "run-def",
+      provider_version: "1.2.2",
+      harness_versions: ["1.2.2"],
+      version_status: "match",
+      task_count: 5,
+      evaluated_trials: 5,
+      infra_error_trials: 0,
+      pass_rate: 0,
+      wilson_low: 0,
+      wilson_high: 0.4345,
+      avg_ttft_ms: 224,
+      avg_duration_sec: 24,
+      avg_tokens_per_sec: 12.5,
+      tool_error_rate: 0,
+      edit_error_rate: 0,
+      complete_trials: 5,
+      proxy_complete_trials: 5,
+      harness_complete_trials: 5,
+      termination_counts: { completed: 5 },
+      warnings: [],
+    };
+    return route.fulfill({ json: { api_version: 1, results: [sample, zero] } });
+  });
+  await page.goto("/#/runs");
+  await page.getByRole("button", { name: "최신 실측" }).click();
+  await expect(page.getByText("조건에 맞는 실측이 없습니다.")).toBeVisible();
+  const form = page.locator("form").filter({ hasText: "결과 조회" });
+  await form.getByLabel("Provider ID").fill(params.provider_id);
+  await form.getByLabel("하네스").selectOption("pi");
+  await form.getByLabel("모델 ID").fill(model);
+  await form.getByLabel("추론 강도").fill(params.thinking);
+  await form.getByLabel("벤치마크 ID").fill(params.benchmark_id);
+  await form.getByRole("button").press("Enter");
+  await expect(page.getByText("통과율 —", { exact: true })).toBeVisible();
+  await expect(page.getByText(/빌드 실패 · 원인 미상/)).toBeVisible();
+  await expect(page.getByText("통과율 0%", { exact: true })).toBeVisible();
+  await expect(page.locator(".latest-cards")).not.toContainText("small_sample");
+  await page
+    .getByRole("heading", { name: "조합별 최신 실측" })
+    .evaluate((el) => el.scrollIntoView({ block: "start" }));
+  await capture(page, "latest-search");
+  for (const summary of await page.getByText("조건과 계측").all())
+    await summary.click();
+  await page
+    .getByText("조건과 계측")
+    .first()
+    .evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await capture(page, "latest-results");
+  await expect(
+    page.getByRole("link", { name: "실행 열기", exact: true }).first(),
+  ).toHaveAttribute("href", "#/runs/run-abc");
+});
+
+test("느린 연동 목록이 독립 실행 설정을 막지 않음", async ({ page }) => {
+  let resume!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  await page.route("**/api/targets?*", async (route) => {
+    if (
+      new URL(route.request().url()).searchParams.get("independent") !== "true"
+    )
+      await waiting;
+    return route.fulfill({
+      json: {
+        targets: [
+          {
+            id: "local:pi",
+            name: "Pi (local CLI)",
+            model: "demo/local",
+            harness: "pi",
+            available_models: ["demo/local"],
+            variants: {},
+            source: "cli",
+            linked: false,
+          },
+        ],
+        ez_code_daemon: {
+          transport: "disabled",
+          connected: false,
+          provider_count: 0,
+          features: [],
+        },
+      },
+    });
+  });
+  try {
+    await page.goto("/#/new");
+    await expect(page.getByText(/로컬 CLI · local:pi/)).toBeVisible();
+    await capture(page, "standalone-launch");
+  } finally {
+    resume();
+  }
+});

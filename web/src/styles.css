@@ -2197,3 +2197,39 @@ tr:hover td {
     font-size: 14px;
   }
 }
+
+.latest-search {
+  container-type: inline-size;
+}
+.latest-cards,
+.latest-filters {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.latest-cards .panel-head {
+  overflow-wrap: anywhere;
+}
+@container (min-width: 380px) {
+  .latest-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (min-width: 600px) {
+  .latest-filters {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@container (min-width: 860px) {
+  .latest-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (min-width: 1000px) {
+  .latest-filters {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+.latest-filters > label {
+  min-width: 0;
+}

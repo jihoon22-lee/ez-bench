@@ -201,8 +201,26 @@ function Preview({ plan, refresh }: { plan: RunPreview; refresh: () => void }) {
 
 export function RunLauncher({ params }: { params: URLSearchParams }) {
   const catalog = useCatalog();
-  const targets = targetsBySource(catalog.data?.targets ?? []);
-  if (!catalog.data) return <Loading />;
+  const local = useQuery({
+    queryKey: ["targets", "independent"],
+    queryFn: () => api.targets(false, true),
+    enabled: !catalog.data,
+  });
+  const available =
+    catalog.data?.targets ??
+    local.data?.targets.filter((t) => !t.ez_code_provider_id) ??
+    [];
+  const targets = targetsBySource(
+    available.filter((t) => t.catalog_state !== "unavailable"),
+  );
+  if (
+    !catalog.data &&
+    catalog.isPending &&
+    (!targets.length ||
+      (params.has("target") &&
+        !targets.some((t) => t.id === params.get("target"))))
+  )
+    return <Loading />;
   if (!targets.length)
     return (
       <Panel>

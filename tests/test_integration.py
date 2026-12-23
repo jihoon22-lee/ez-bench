@@ -229,3 +229,75 @@ def test_env_rewrite_keeps_snapshot_identity(tmp_path):
     staged = prepare_native(t, ProfileMode.STOCK, {"MODEL_API_KEY": "synthetic-credential"})
     assert planned.digest == staged.digest
     assert "synthetic-credential" not in staged.render("http://localhost:1234/t/x")
+
+
+@pytest.mark.parametrize("mode", ["off", "auto"])
+def test_independent_execution_never_discovers_instance(tmp_path, monkeypatch, mode):
+    from typer.testing import CliRunner
+
+    from ez_bench.cli import app as cli
+    from ez_bench.config import resolve_ez_code_daemon_url, resolve_ez_code_instance_root
+
+    paths = BenchPaths.resolve()
+    root = provider(tmp_path)
+    monkeypatch.setenv("EZ_BENCH_EZ_CODE", mode)
+    monkeypatch.setenv("EZ_CODE_DAEMON_URL", "http://ignored.invalid")
+    monkeypatch.setenv("EZ_CODE_INSTANCE_ROOT", str(root))
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "pi").symlink_to("/bin/true")
+    monkeypatch.setenv("PATH", str(fake) + ":/usr/bin:/bin")
+    save_yaml_targets(
+        paths.targets_yaml,
+        [
+            TargetSpec(id="linked", name="Linked", harness="pi", model="demo/model", ez_code_provider_id="p"),
+            TargetSpec(
+                id="only", name="Standalone", harness="pi", model="demo/model", executable="/bin/true"
+            ),
+        ],
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("instance access in independent mode")
+
+    monkeypatch.setattr(EzCodeClient, "_client", unexpected)
+    monkeypatch.setattr("ez_bench.ez_code_loader.load_ez_code_daemon_live", unexpected)
+    monkeypatch.setattr("ez_bench.ez_code_loader.load_ez_code_providers_static", unexpected)
+    if mode == "off":
+        original = Path.stat
+
+        def guarded(path, *args, **kwargs):
+            if root == path or root in path.parents:
+                unexpected()
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", guarded)
+        assert resolve_ez_code_daemon_url("http://ignored.invalid") is None
+        assert resolve_ez_code_instance_root(root) is None
+        assert load_ez_code_providers_static(root) == ([], None)
+    with TestClient(
+        create_app(paths=paths, ez_code_root=root, daemon_url="http://ignored.invalid")
+    ) as client:
+        query = "?independent=true" if mode == "auto" else ""
+        data = client.get("/api/targets" + query).json()
+        targets = {t["id"]: t for t in data["targets"]}
+        assert set(targets) == {"only", "linked", "local:pi"}
+        assert targets["linked"]["catalog_state"] == "unavailable" and not targets["linked"]["executable"]
+        assert targets["only"]["binary_exists"] and targets["local:pi"]["binary_exists"]
+        body = {"target_ids": ["only"], "execution_mode": "mock"}
+        assert client.post("/api/runs/preview", json=body).json()["ready"]
+        assert client.post("/api/runs?autostart=false", json=body).status_code == 200
+        assert client.post("/api/runs/preview", json={"target_ids": ["only"]}).json()["ready"]
+        runner = CliRunner()
+        args = ["targets", "list", "--json"] + (["--independent"] if mode == "auto" else [])
+        assert len(json.loads(runner.invoke(cli, args).stdout)["targets"]) == 3
+        for tail in (["--dry-run"], []):
+            result = runner.invoke(cli, ["run", "-t", "only", "--mode", "mock", *tail])
+            assert result.exit_code == 0, result.stdout
+        if mode == "off":
+            assert client.get("/api/ez-code/status").json()["transport"] == "disabled"
+            assert client.get("/api/ez-code/providers").json()["providers"] == []
+            assert client.get("/api/ez-code/usage").status_code == 400
+            assert runner.invoke(cli, ["ez-code", "usage"]).exit_code != 0
+            for target in ("linked", "ezcode:p"):
+                assert client.post("/api/runs/preview", json={"target_ids": [target]}).status_code == 400

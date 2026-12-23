@@ -72,6 +72,8 @@ Harbor가 채점한 결과와 에이전트 종료 사유는 서로 독립적이�
 
 ## 6. ez-code와의 독립적 연계
 
+`EZ_BENCH_EZ_CODE=off`를 설정하면 인스턴스 루트 탐색과 URL 해석을 생략한다. 연결 타깃을 로컬 바이너리로 대체하지 않으며 이전 연결 실행의 재시도와 재개도 차단한다. 독립 목록은 `GET /api/targets?independent=true` 또는 `ez-bench targets list --independent`로 조회한다. 웹 실행 설정은 연동 응답이 지연돼도 로컬 선택지를 먼저 제공한다. 독립 타깃만 지정하면 미리보기와 생성 시 연동 설정을 조회하지 않는다. [최신 실측 v1](results-v1.md)은 연동 여부와 무관하게 로컬 이력에서만 계산한다.
+
 - 로컬 `daemon.sock` 또는 명시한 `EZ_CODE_DAEMON_URL`을 통해 `GET /ipc/health`, `GET /api/state`, `GET /api/usage/summary`만 사용한다. 상태 응답에서 Provider 필드와 지원 기능만 추출한다. 세션·프로젝트·워크스페이스 정보는 저장하거나 클라이언트에 반환하지 않는다.
 - `/api/ez-code/status`, `/api/ez-code/providers`, `/api/ez-code/usage?by=provider&days=7`이 CLI의 같은 명령에 대응한다. `by=model`, `from`, `to`, `tz`도 지원한다. 실사용 통계의 추정 속도와 실측 속도를 분리한다. 이 자료는 공식 과제 평가 분모에 넣지 않는다.
 - 연결 타깃은 `ez_code_provider_id`로 참조한다. 정적 등록과 실행 중인 카탈로그를 합치며 `defaultModel`이 없으면 사용자가 직접 모델을 정한다. 동일한 타깃에 `--model TARGET=PROVIDER/MODEL`을 여러 번 지정하면 별개의 비교 열로 펼친다. 모델별 지원 추론 옵션을 검사한다.

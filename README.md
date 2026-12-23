@@ -81,6 +81,17 @@ uv run ez-bench presets
 
 커스텀 타깃 정의 예제는 [examples/targets.example.yaml](examples/targets.example.yaml)을 참고해 `~/.config/ez-bench/targets.yaml`에 작성합니다(API 키 원문이 아닌 환경변수 이름만 기록합니다).
 
+#### 독립 탐색 (B2 개발판)
+
+기본값 `EZ_BENCH_EZ_CODE=auto`에서도 독립 타깃만 선택한 미리보기와 실행은 연동 카탈로그를 기다리지 않습니다. 한 번만 독립 목록을 확인하려면 `ez-bench targets list --independent`를 사용하세요.
+
+```bash
+EZ_BENCH_EZ_CODE=off ez-bench targets list
+EZ_BENCH_EZ_CODE=off ez-bench serve
+```
+
+`off`는 해당 프로세스의 ez-code 인스턴스 파일·소켓·HTTP 탐색을 끕니다. 기존 인스턴스 경로와 Daemon URL 설정보다 우선합니다. 연결 타깃은 연동 불가로 남고 독립 YAML 타깃과 로컬 CLI는 사용할 수 있습니다. 이미 저장한 결과는 계속 조회됩니다.
+
 #### ez-code가 있는 환경
 
 기본 인스턴스와 개발 인스턴스를 감지합니다. 여러 인스턴스가 있으면 `EZ_CODE_INSTANCE_ROOT`로 선택합니다. 로컬 Daemon이 꺼져 있어도 읽을 수 있는 네이티브 설정으로 타깃을 구성할 수 있습니다. 지정한 경로가 잘못된 경우 다른 인스턴스로 자동 전환하지 않습니다.
@@ -139,6 +150,10 @@ ez-bench reanalyze RUN_ID
 ```
 
 신규 실행에 진단이 남습니다. 종료된 v1·v2 원본은 **재분석본 만들기**로 별도 사본을 만들 수 있습니다. 모델 호출은 없습니다. 이전에 잘린 로그는 복원할 수 없습니다. 공유용 HTML에는 진단 코드와 컴파일 오류 행·열만 담고 로그는 제외합니다. [점수와 계측 분모](docs/architecture.md#트라이얼-진단-b1)를 참고하세요.
+
+#### 조합별 최신 실측 (B2 개발판)
+
+**실행 기록 → 최신 실측**, `ez-bench results latest`, `GET /api/v1/results/latest`에서 완료된 Harbor 원본을 조회합니다. 기본 필터는 순정 프로필과 네이티브 기본 추론 강도입니다. 최신 채점이 무효라면 해당 결과와 경고가 남습니다. [결과 규격과 합성 예시](docs/results-v1.md)에서 조건·버전·분모를 확인하세요.
 
 ### 4. 실행 간 비교
 

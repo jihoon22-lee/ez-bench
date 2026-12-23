@@ -12,6 +12,7 @@ import typer
 import uvicorn
 
 from ez_bench.analysis.compare import compare_runs
+from ez_bench.analysis.latest import Harness, latest_results
 from ez_bench.analysis.replay import reanalyze
 from ez_bench.artifacts.bundle import preflight
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
@@ -42,6 +43,9 @@ targets_app = typer.Typer(help="Discover and manage evaluation targets.")
 benchmarks_app = typer.Typer(help="Inspect benchmarks and presets.")
 bundle_app = typer.Typer(help="Export/import offline air-gap bundles.")
 
+results_app = typer.Typer(help="Read completed Harbor results.")
+app.add_typer(results_app, name="results")
+
 ez_app = typer.Typer(help="Read-only ez-code catalog and real-world aggregates.")
 app.add_typer(ez_app, name="ez-code")
 app.add_typer(targets_app, name="targets")
@@ -67,6 +71,29 @@ def _post(server: str, endpoint: str, payload: dict | None = None):
             return response.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise typer.BadParameter("서버 주소와 실행 상태를 확인하세요.") from exc
+
+
+@results_app.command("latest")
+def cli_latest(
+    provider_id: str | None = None,
+    harness: Harness | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+    profile: ProfileMode = ProfileMode.STOCK,
+    benchmark_id: str | None = None,
+) -> None:
+    """Latest results per combination. Omitted thinking matches the native default only."""
+    _print_json(
+        latest_results(
+            BenchPaths.resolve().db_path,
+            provider_id=provider_id,
+            harness=harness,
+            model=model,
+            thinking=thinking,
+            profile=profile,
+            benchmark_id=benchmark_id,
+        )
+    )
 
 
 @ez_app.command("status")
@@ -130,11 +157,12 @@ def cli_delete_target(target_id: str) -> None:
 
 @targets_app.command("list")
 def cli_targets_list(
+    independent: Annotated[bool, typer.Option("--independent")] = False,
     probe_models: Annotated[bool, typer.Option("--probe-models", help="Probe CLI models read-only")] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Output JSON")] = False,
 ) -> None:
     paths = BenchPaths.resolve()
-    info = asyncio.run(discover_all_targets(paths, probe_models=probe_models))
+    info = asyncio.run(discover_all_targets(paths, probe_models=probe_models, independent=independent))
     if json_out:
         info.pop("providers")
         _print_json({**info, "targets": [t.model_dump(mode="json") for t in info["targets"]]})
@@ -143,7 +171,13 @@ def cli_targets_list(
     typer.echo(f"ez-code live : {'connected' if info['ez_code_daemon']['connected'] else 'offline'}")
     typer.echo(f"targets.yaml : {info['targets_yaml']}\n")
     for t in info["targets"]:
-        bin_status = f"OK ({t.binary_glibc_max or 'elf'})" if t.binary_exists else "MISSING"
+        bin_status = (
+            "UNAVAILABLE"
+            if t.catalog_state == "unavailable"
+            else f"OK ({t.binary_glibc_max or 'elf'})"
+            if t.binary_exists
+            else "MISSING"
+        )
         typer.echo(
             f"  - {t.id:<26} | {t.harness.value:<8} | {t.model:<28} | src={t.source:<14} | bin={bin_status}"
         )
@@ -342,7 +376,7 @@ def cli_run(
                 raise typer.Exit(code=1)
             return
         assert scheduler and store
-        discovered = await discover_all_targets(paths)
+        discovered = await discover_all_targets(paths, target_ids=req.target_ids)
         if dry_run:
             _, preview = scheduler.plan_run(req, discovered["targets"])
             _print_json(preview)

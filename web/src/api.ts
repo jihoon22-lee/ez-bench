@@ -1,5 +1,6 @@
 import type {
   BenchmarkSpec,
+  LatestResult,
   ComparisonMatrix,
   CrossRun,
   HealthInfo,
@@ -45,8 +46,14 @@ export function qs(data: object) {
 export const runPath = (id: string) => "/runs/" + encodeURIComponent(id);
 export const api = {
   health: () => request<HealthInfo>("/health"),
-  targets: (probe = false) =>
-    request<TargetsResponse>("/targets?probe_models=" + probe),
+  latest: (filters: object) =>
+    request<{ api_version: 1; results: LatestResult[] }>(
+      "/v1/results/latest?" + qs(filters),
+    ),
+  targets: (probe = false, independent = false) =>
+    request<TargetsResponse>(
+      "/targets?" + qs({ probe_models: probe, independent }),
+    ),
   usage: (params: object) =>
     request<UsageResponse>("/ez-code/usage?" + qs(params)),
   saveTarget: (target: Partial<TargetSpec>) =>

@@ -438,10 +438,14 @@ function TargetRow({
             )}
           </button>
         )}
-        <a className="btn" href={launchUrl(t.id, model)}>
-          <Play size={14} />
-          실행 설정
-        </a>
+        {t.catalog_state === "unavailable" ? (
+          <span className="warn">연동 불가</span>
+        ) : (
+          <a className="btn" href={launchUrl(t.id, model)}>
+            <Play size={14} />
+            실행 설정
+          </a>
+        )}
       </div>
       <details>
         <summary>구성 정보</summary>

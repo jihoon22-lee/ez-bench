@@ -255,13 +255,15 @@ export function Usage() {
       >
         <div className="spread">
           <p className="sub">
-            {daemon?.transport === "unix"
-              ? "Unix 소켓"
-              : daemon?.transport === "http"
-                ? "HTTP"
-                : daemon?.provider_count
-                  ? "providers.json"
-                  : "연결 없음"}{" "}
+            {daemon?.transport === "disabled"
+              ? "연동 꺼짐"
+              : daemon?.transport === "unix"
+                ? "Unix 소켓"
+                : daemon?.transport === "http"
+                  ? "HTTP"
+                  : daemon?.provider_count
+                    ? "providers.json"
+                    : "연결 없음"}{" "}
             · Provider {daemon?.provider_count ?? 0}개 · 마지막 연결{" "}
             {localTime(daemon?.last_connected, true)}
           </p>

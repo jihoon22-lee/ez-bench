@@ -16,7 +16,7 @@ from ez_bench.artifacts.bundle import check_task
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, get_preset
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.execution.policy import describe_task
-from ez_bench.execution.targets import select_targets
+from ez_bench.execution.targets import ensure_targets_enabled, select_targets
 from ez_bench.models import (
     ExecutionMode,
     RunCreateRequest,
@@ -345,6 +345,7 @@ class RunScheduler:
             raise ValueError(f"Run not found: {run_id}")
         if self.is_active(run_id):
             return run
+        ensure_targets_enabled(run.targets_snapshot)
         if run.execution_mode == ExecutionMode.EZ_CODE_DAEMON:
             raise ValueError("ez-code Daemon is read-only")
         if run.reanalysis_of:
@@ -377,6 +378,7 @@ class RunScheduler:
             run = self.store.get_run(run_id)
             if not run or run.reanalysis_of:
                 raise ValueError("Unknown or read-only Run")
+            ensure_targets_enabled(run.targets_snapshot)
             try:
                 return await self._execute_owned(run_id)
             except Exception as exc:
@@ -631,6 +633,7 @@ class RunScheduler:
             or run.status in (RunStatus.RUNNING, RunStatus.QUEUED, RunStatus.PAUSED)
         ):
             raise ValueError("Only a finished, original Run can be retried")
+        ensure_targets_enabled(run.targets_snapshot)
         if run.execution_mode == ExecutionMode.EZ_CODE_DAEMON:
             raise ValueError("ez-code Daemon is read-only")
         with self.store.run_lock(run_id):
