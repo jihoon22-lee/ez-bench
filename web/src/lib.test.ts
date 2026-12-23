@@ -3,6 +3,8 @@ import { qs } from "./api";
 import {
   duration,
   hashRun,
+  launchUrl,
+  launchError,
   list,
   pct,
   ratio,
@@ -63,5 +65,58 @@ describe("실행 설정", () => {
       tab: "trials",
     });
     expect(route("#/constructor").page).toBe("overview");
+  });
+});
+
+describe("실행 링크 검증", () => {
+  const model = "lab/테스트 모델/A+#";
+  const t = {
+    id: "ezcode:lab-pi",
+    ez_code_provider_id: "lab-pi",
+    linked: true,
+    model,
+    available_models: [model],
+    variants: { [model]: ["high"] },
+    catalog_state: "ready",
+  };
+  it("식별자를 원문으로 복원하고 기본 강도는 생략한다", () => {
+    const params = route(launchUrl(t.id, model, "high")).params;
+    expect(params.get("model")).toBe(model);
+    expect(launchError(params, [t])).toBeNull();
+    expect(launchUrl(t.id, model)).not.toContain("thinking");
+    expect(launchError(params, [t, t])).toBeTruthy();
+    expect(launchError(params, [{ ...t, linked: false }])).toBeTruthy();
+  });
+  it("알 수 없는 대상과 강도, 중복·비정상 입력을 거부한다", () => {
+    for (const url of [
+      launchUrl("missing", model),
+      launchUrl(t.id),
+      launchUrl(t.id, "wrong"),
+      launchUrl(t.id, model, "bad"),
+      launchUrl(t.id, model) + "&model=other",
+      launchUrl(t.id, model) + "&target=other",
+      launchUrl(t.id, model) + "&thinking=high&thinking=high",
+      launchUrl(t.id, model) + "&run=true",
+      "#/new?target=%GG",
+      "#/new?model=x",
+    ]) {
+      expect(launchError(route(url).params, [t])).toBeTruthy();
+    }
+  });
+  it("기존 독립·등록 타깃 링크를 유지한다", () => {
+    for (const id of ["local:pi", "saved"]) {
+      const independent = {
+        ...t,
+        id,
+        linked: false,
+        ez_code_provider_id: null,
+      };
+      expect(
+        launchError(route(launchUrl(id, model)).params, [independent]),
+      ).toBeNull();
+      expect(
+        launchError(route(launchUrl(id, "unregistered")).params, [independent]),
+      ).toBeTruthy();
+    }
   });
 });

@@ -29,7 +29,7 @@ def api(monkeypatch):
         pytest.fail("results must not discover targets or connect to ez-code")
 
     monkeypatch.setattr("ez_bench.server.discover_all_targets", unexpected)
-    monkeypatch.setattr("ez_bench.server.EzCodeClient", unexpected)
+    monkeypatch.setattr("ez_bench.integrations.ez_code.client.EzCodeClient.__init__", unexpected)
     app = create_app()
     with TestClient(app) as client:
         yield client, app.state.store

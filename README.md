@@ -106,6 +106,12 @@ uv run ez-bench targets link pi 'pics/PICS LLM' --id my-pi
 
 등록한 타깃은 새 실행에서 현재 Provider의 경로와 모델 카탈로그를 다시 읽습니다. 생성 시점에 모델, 추론 강도, 실행 파일과 비밀값을 제외한 설정 지문을 고정합니다. 실행 직전 지문이 달라지면 새 실행을 구성해야 합니다. 운영 Daemon에는 세션을 생성하지 않습니다.
 
+#### 조합별 실사용 비교 (B3 개발판)
+
+새 카탈로그와 조합별 사용량을 지원하는 Daemon을 연결하면 **실사용 통계 → 조합별**에서 같은 Provider·모델의 실사용과 최신 벤치를 나란히 볼 수 있습니다. CLI는 `ez-bench ez-code usage --by provider_model --days 30`을 사용하세요. 필터를 지정할 때는 `--provider-id`와 `--model-id`를 함께 사용합니다. 구형 서비스는 기존 두 기준을 유지합니다.
+
+**과거 Provider 수동 매핑**은 이전 ID의 실행 설정을 열 때만 사용합니다. 사용량과 벤치 점수는 원래 ID를 유지합니다. [CLI·API 예시와 실행 링크 검증](docs/usage-launch.md)을 참고하세요.
+
 ### 2. 데이터셋 사전 캐싱 및 에어갭 번들
 
 ```bash

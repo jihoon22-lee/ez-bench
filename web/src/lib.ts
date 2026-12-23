@@ -90,7 +90,9 @@ export const toggle = <T>(values: T[], value: T) =>
   values.includes(value)
     ? values.filter((v) => v !== value)
     : [...values, value];
-export const targetModels = (t: TargetSpec) => [
+export const targetModels = (
+  t: Pick<TargetSpec, "model" | "available_models">,
+) => [
   ...new Set(
     [t.model, ...t.available_models].filter((m) => m && m !== "default"),
   ),
@@ -103,8 +105,64 @@ export const targetsBySource = (targets: TargetSpec[]) =>
   );
 export const hashRun = (id: string, tab = "") =>
   "#/runs/" + encodeURIComponent(id) + (tab ? "/" + tab : "");
-export const launchUrl = (target?: string, model?: string) =>
-  "#/new?" + qs({ target, model });
+export const launchUrl = (
+  target?: string,
+  model?: string,
+  thinking?: string | null,
+) => "#/new?" + qs({ target, model, thinking });
+
+export function launchError(
+  params: URLSearchParams,
+  targets: Pick<
+    TargetSpec,
+    | "id"
+    | "model"
+    | "ez_code_provider_id"
+    | "available_models"
+    | "variants"
+    | "catalog_state"
+    | "linked"
+  >[],
+): string | null {
+  for (const [key, value] of params) {
+    if (
+      !["target", "model", "thinking", "benchmark"].includes(key) ||
+      (key !== "benchmark" && params.getAll(key).length !== 1) ||
+      !value.trim() ||
+      /[\u0000-\u001f\u007f\ufffd]/.test(value)
+    )
+      return "중복되거나 올바르지 않은 실행 링크입니다.";
+  }
+  const id = params.get("target");
+  const model = params.get("model");
+  const strength = params.get("thinking");
+  if (!id) return model || strength ? "실행 링크에 타깃이 없습니다." : null;
+  const matches = targets.filter((t) => t.id === id);
+  if (matches.length !== 1)
+    return "실행 링크의 타깃을 하나로 확인할 수 없습니다.";
+  const t = matches[0];
+  const linked = id.startsWith("ezcode:") || !!t.ez_code_provider_id;
+  if (
+    (linked && !t.linked) ||
+    ["unavailable", "error", "ambiguous"].includes(t.catalog_state ?? "")
+  )
+    return "실행 링크의 타깃에 연결할 수 없습니다.";
+  if (
+    id.startsWith("ezcode:") &&
+    (id !== "ezcode:" + t.ez_code_provider_id || !model)
+  )
+    return "Provider와 모델을 모두 지정한 실행 링크가 필요합니다.";
+  if (model && !(linked ? t.available_models : targetModels(t)).includes(model))
+    return "실행 링크의 모델이 이 타깃에 등록되어 있지 않습니다.";
+  if (
+    strength &&
+    (!model ||
+      !Array.isArray(t.variants[model]) ||
+      !t.variants[model].includes(strength))
+  )
+    return "실행 링크의 추론 강도를 이 모델에서 확인할 수 없습니다.";
+  return null;
+}
 export const pages = {
   overview: "개요",
   runs: "실행 기록",
@@ -116,7 +174,15 @@ export const pages = {
 };
 export type Page = keyof typeof pages;
 export function route(hash: string) {
-  const [path, query] = hash.replace(/^#\/?/, "").split("?");
+  const [path, ...rest] = hash.replace(/^#\/?/, "").split("?");
+  let query = rest.join("?");
+  if (path === "new") {
+    try {
+      decodeURIComponent(query);
+    } catch {
+      query = "invalid=";
+    }
+  }
   const [page, id, tab] = path.split("/");
   return {
     page: Object.hasOwn(pages, page) ? (page as Page) : ("overview" as const),

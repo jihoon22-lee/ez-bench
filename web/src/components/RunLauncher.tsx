@@ -20,6 +20,7 @@ import {
   decimal,
   duration,
   hashRun,
+  launchError,
   list,
   shortDigest,
   targetModels,
@@ -221,6 +222,21 @@ export function RunLauncher({ params }: { params: URLSearchParams }) {
         !targets.some((t) => t.id === params.get("target"))))
   )
     return <Loading />;
+  const invalid = launchError(params, available);
+  if (invalid)
+    return (
+      <Panel title="실행 설정 확인">
+        <Alert>{invalid}</Alert>
+        <div className="row">
+          <a className="btn" href="#/targets">
+            타깃 관리
+          </a>
+          <a className="btn" href="#/new">
+            직접 선택
+          </a>
+        </div>
+      </Panel>
+    );
   if (!targets.length)
     return (
       <Panel>
@@ -248,7 +264,10 @@ function Launcher({
 }) {
   const [choices, setChoices] = useState<Record<string, Choice>>(() => {
     const t = targets.find((t) => t.id === params.get("target"));
-    return t ? { [t.id]: defaultChoice(t, params.get("model")) } : {};
+    if (!t) return {};
+    const choice = defaultChoice(t, params.get("model"));
+    choice.strength = params.get("thinking") ?? choice.strength;
+    return { [t.id]: choice };
   });
   const [name, setName] = useState("");
   const [preset, setPreset] = useState(

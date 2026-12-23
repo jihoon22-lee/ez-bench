@@ -2233,3 +2233,17 @@ tr:hover td {
 .latest-filters > label {
   min-width: 0;
 }
+
+.usage-pair > div {
+  padding: 16px;
+  background: var(--input);
+  border-radius: 10px;
+}
+.usage-pair h3 {
+  font-size: 14px;
+  margin: 0 0 6px;
+}
+.usage-pair .stack + .stack {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}

@@ -22,7 +22,7 @@ from ez_bench.config import (
     ez_code_disabled,
     resolve_ez_code_instance_root,
 )
-from ez_bench.integrations.ez_code.client import EzCodeClient
+from ez_bench.integrations.ez_code.client import PATH_KEYS, EzCodeClient
 from ez_bench.models import HarnessKind, ProfileMode, TargetSpec, utc_now_iso
 from ez_bench.redaction import redact_obj
 
@@ -184,20 +184,10 @@ def probe_harness_models(
     return models[:200]
 
 
-PATH_KEYS = {
-    "HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
-    "PI_CODING_AGENT_DIR",
-}
-
-
 def _provider_target(item: dict, previous: TargetSpec | None = None) -> TargetSpec | None:
     fields = {k.lower(): v for k, v in item.items()}
-    pid = str(fields.get("id") or "").strip()
-    if not pid:
+    pid = str(fields.get("id") or "")
+    if not pid.strip():
         return None
     proto = str(fields.get("protocol") or (previous.provider_protocol if previous else "") or "")
     exe = str(fields.get("executable") or (previous.executable if previous else "") or "")
@@ -466,20 +456,26 @@ async def discover_all_targets(
                 t.available_models = list(dict.fromkeys([*t.available_models, *detected]))
         except (TypeError, ValueError, OSError, AttributeError):
             t.catalog_state = "error"
+    seen_live = set()
     for item in daemon_info.pop("providers"):
         tid = f"ezcode:{item['id']}"
+        if tid in seen_live:
+            by_id[tid].catalog_state = "ambiguous"
+            by_id[tid].linked = False
+            continue
         try:
             target = _provider_target(item, by_id.get(tid))
         except (TypeError, ValueError, OSError, AttributeError):
             continue
         if target:
+            seen_live.add(tid)
             target.source = "ez_code_daemon"
             by_id[tid] = target
     providers = [t for t in by_id.values() if t.ez_code_provider_id]
     for t in yaml_targets:
         if t.ez_code_provider_id:
             provider = by_id.get(f"ezcode:{t.ez_code_provider_id}")
-            if provider and provider.harness == t.harness:
+            if provider and provider.linked and provider.harness == t.harness:
                 # Linked targets inherit current provider paths and catalog, but
                 # retain the explicitly selected model and benchmark settings.
                 for key in (

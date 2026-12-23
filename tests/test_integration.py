@@ -64,8 +64,8 @@ async def test_static_live_and_linked(tmp_path, monkeypatch):
 
     def mock(req):
         calls.append((req.method, req.url.path))
-        if req.url.path == "/ipc/health":
-            return httpx.Response(200, json={"ok": True})
+        if req.url.path == "/api/providers/catalog":
+            return httpx.Response(404)
         return httpx.Response(
             200,
             json={
@@ -94,7 +94,7 @@ async def test_static_live_and_linked(tmp_path, monkeypatch):
         lambda self: httpx.AsyncClient(transport=httpx.MockTransport(mock), base_url="http://localhost"),
     )
     info = await discover_all_targets(paths, ez_code_root=root, daemon_url="http://localhost")
-    assert calls == [("GET", "/ipc/health"), ("GET", "/api/state")]
+    assert calls == [("GET", "/api/providers/catalog"), ("GET", "/api/state")]
     assert "not-public" not in str(info)
     linked = next(t for t in info["targets"] if t.id == "user")
     assert linked.linked and linked.provider_version == "1.1"

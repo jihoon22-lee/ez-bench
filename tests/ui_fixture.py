@@ -24,6 +24,7 @@ from ez_bench.models import (
 from ez_bench.server import create_app
 from ez_bench.telemetry.diagnostics import diagnose
 
+PAIR_MODEL = "lab/테스트 모델/A+#"
 PROVIDERS = [
     {
         "id": name,
@@ -31,8 +32,8 @@ PROVIDERS = [
         "protocol": protocol,
         "executable": "/bin/true",
         "version": "1.2.0",
-        "models": ["demo/Orion 32B", "demo/Nova 14B"],
-        "variants": {"demo/Orion 32B": ["high", "low"]},
+        "models": ["demo/Orion 32B", "demo/Nova 14B", PAIR_MODEL],
+        "variants": {"demo/Orion 32B": ["high", "low"], PAIR_MODEL: ["high", "low"]},
         "catalogState": "ready",
         "defaultModel": "demo/Orion 32B",
         "lifecycle": "running",
@@ -47,11 +48,18 @@ PROVIDERS = [
 
 def daemon(req):
     assert req.method == "GET"
-    if req.url.path == "/ipc/health":
-        return httpx.Response(200, json={"ok": True})
-    if req.url.path == "/api/state":
+    if req.url.path == "/api/providers/catalog":
         return httpx.Response(
-            200, json={"providers": PROVIDERS, "features": ["usage-ledger", "usage-performance-v1"]}
+            200,
+            json={
+                "providers": PROVIDERS,
+                "features": [
+                    "provider-catalog-v1",
+                    "usage-provider-model-v1",
+                    "usage-ledger",
+                    "usage-performance-v1",
+                ],
+            },
         )
     assert req.url.path == "/api/usage/summary"
     by = req.url.params["by"]
@@ -74,15 +82,40 @@ def daemon(req):
     groups = [{**base, "key": p["id"], "label": p["name"]} for p in PROVIDERS]
     if by == "model":
         groups = [{**base, "key": "demo/Orion 32B", "label": "Orion 32B"}]
+    if by == "provider_model":
+        assert ("providerId" in req.url.params) == ("modelId" in req.url.params)
+        groups = [
+            {
+                **base,
+                "key": f"opaque-{pid}-{model}",
+                "label": title,
+                "providerId": pid,
+                "modelId": model,
+                "performance": base["performance"] if pid == "pi" else {"estTokPerSec": 27},
+            }
+            for pid, title, model in (
+                ("pi", "Pi · 데모", PAIR_MODEL),
+                ("previous-pi", "이전 Pi · 데모", PAIR_MODEL),
+                ("pi", "Pi · 미확인", ""),
+            )
+            if req.url.params.get("providerId", pid) == pid and req.url.params.get("modelId", model) == model
+        ]
     last = datetime.fromisoformat(req.url.params["to"])
+    totals = {
+        **base,
+        **{
+            k: sum(g[k] for g in groups)
+            for k in ("total", "input", "output", "turns", "sessions", "pricedTurns", "cost")
+        },
+    }
     return httpx.Response(
         200,
         json={
-            "totals": base,
+            "totals": totals,
             "previous": {"total": 76200},
             "breakdowns": {by: groups},
             "buckets": [
-                {"key": str((last - timedelta(days=6 - i)).date()), "total": n}
+                {"key": str((last - timedelta(days=6 - i)).date()), "total": n, "groups": groups}
                 for i, n in enumerate([20380, 12700, 16900, 34500, 8030, 28970, 21800])
             ],
             "coverage": {"sessionsTotal": 6, "sessionsIngested": 5},

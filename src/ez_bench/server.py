@@ -28,7 +28,8 @@ from ez_bench.ez_code_loader import (
     load_yaml_targets,
     save_yaml_targets,
 )
-from ez_bench.integrations.ez_code.client import EzCodeClient
+from ez_bench.integrations.ez_code.mappings import change_mapping, mappings
+from ez_bench.integrations.ez_code.usage import usage_summary
 from ez_bench.models import ProfileMode, RunCreateRequest, RunStatus, TargetSpec, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.report import render_comparison_report, render_static_html_report
@@ -50,6 +51,11 @@ class PreflightRequest(BaseModel):
     benchmarks: list[str]
     task_ids: list[str] = []
     verify_runtime: bool = True
+
+
+class ProviderMapping(BaseModel):
+    provider_id: str
+    target_id: str
 
 
 class RenameRequest(BaseModel):
@@ -158,13 +164,55 @@ def create_app(
         start: str | None = Query(None, alias="from"),
         end: str | None = Query(None, alias="to"),
         tz: str = "Asia/Seoul",
+        provider_id: str | None = None,
+        model_id: str | None = None,
+        thinking: str | None = None,
+        profile: ProfileMode = ProfileMode.STOCK,
+        benchmark_id: str | None = None,
     ):
         try:
-            return await EzCodeClient(ez_code_root, daemon_url).usage(
-                days=days, by=by, start=start, end=end, tz=tz
+            return await usage_summary(
+                resolved_paths,
+                root=ez_code_root,
+                url=daemon_url,
+                days=days,
+                by=by,
+                start=start,
+                end=end,
+                tz=tz,
+                provider_id=provider_id,
+                model_id=model_id,
+                thinking=thinking,
+                profile=profile,
+                benchmark_id=benchmark_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.get("/api/ez-code/mappings")
+    def get_mappings():
+        try:
+            return {"mappings": mappings(resolved_paths)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ez-code/mappings")
+    async def add_mapping(item: ProviderMapping):
+        targets = (await catalog())["targets"]
+        try:
+            rows = await asyncio.to_thread(
+                change_mapping, resolved_paths, item.provider_id, item.target_id, targets=targets
+            )
+            return {"mappings": rows}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/ez-code/mappings")
+    def remove_mapping(provider_id: str):
+        try:
+            return {"mappings": change_mapping(resolved_paths, provider_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/targets")
     async def get_targets(probe_models: bool = False, independent: bool = False) -> dict[str, Any]:
