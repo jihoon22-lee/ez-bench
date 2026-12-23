@@ -26,7 +26,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
 
 from ez_bench.config import CorporateNetworkConfig
-from ez_bench.redaction import redact_text
+from ez_bench.redaction import redact_text, server_log_config
 from ez_bench.telemetry.http import StreamMeter, Usage
 
 logger = logging.getLogger("ez_bench.proxy")
@@ -423,6 +423,7 @@ class MeteringProxyServer:
             port=self.bound_port,
             log_level="warning",
             access_log=False,
+            log_config=server_log_config(),
         )
         self._server = uvicorn.Server(config)
 

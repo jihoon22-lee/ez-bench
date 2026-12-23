@@ -25,11 +25,11 @@ export const useRuns = (query: RunQuery = {}) =>
     queryFn: () => api.runs(query),
     refetchInterval: 15000,
   });
-export const useMatrix = (id: string, enabled = true) =>
+export const useMatrix = (id: string, scope?: string) =>
   useQuery({
-    queryKey: ["run", id, "matrix"],
-    queryFn: () => api.matrix(id),
-    enabled: !!id && enabled,
+    queryKey: ["run", id, "matrix", scope],
+    queryFn: () => api.matrix(id, scope),
+    enabled: !!id,
   });
 export const useTrials = (id: string, enabled = true) =>
   useQuery({

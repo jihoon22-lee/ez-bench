@@ -162,6 +162,8 @@ def finalize_trial(
     if not m.measured_requests:
         trial.warnings.append("프록시 요청 미관측 · 네트워크 지표 없음")
     if error:
+        if "request for input this run cannot answer" in error.lower():
+            trial.warnings.append("비대화형 실행에서 사용자 입력이 필요한 도구 요청으로 중단됐습니다.")
         trial.warnings.append(redact_text(error[:400], secrets))
     if tel.incomplete_lines:
         trial.warnings.append(f"미완성 JSON 이벤트 {tel.incomplete_lines}건")

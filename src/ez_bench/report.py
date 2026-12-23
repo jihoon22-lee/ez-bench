@@ -1,175 +1,396 @@
-"""Self-contained zero-CDN single-file HTML report generator for ez-bench runs."""
+"""Portable script-free reports. Browser charts use the same local SVG geometry."""
 
 from __future__ import annotations
 
-import html
 import json
+from collections import Counter
+from html import escape
 
-from ez_bench.models import ComparisonMatrix, RunRecord, TrialRecord
+from ez_bench.analysis.charts import LABELS, Chart, summary_charts, trend_charts
+from ez_bench.analysis.compare import RunComparison
+from ez_bench.models import CellStats, ComparisonMatrix, PairwiseComparison, RunRecord, TrialRecord
+from ez_bench.redaction import redact_obj, redact_text
+
+CSS = """
+:root{color-scheme:dark light;--bg:#0b0e12;--card:#13171e;--line:#2d3743;--text:#f1f4fa;--muted:#9daabc;--dim:#bfcbda;--blue:#7eb1ff;--green:#5bdeb0;--purple:#be9bff;--amber:#f6c26e;--red:#ff828d;--teal:#54d8df;--pink:#ed93d6;--ochre:#ffa171}
+@media(prefers-color-scheme:light),print{:root{--bg:#f6f5ef;--card:#fffefa;--line:#deded7;--text:#1a2325;--muted:#606b6e;--dim:#3e4a4e;--blue:#2462c1;--green:#06795c;--purple:#784ec1;--amber:#975700;--red:#bc3646;--teal:#027e8b;--pink:#b63792;--ochre:#b64b14}}
+*{box-sizing:border-box}
+body{font:14px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--text);background:var(--bg);margin:0}
+main{max-width:1400px;margin:auto;padding:32px;overflow-wrap:anywhere}
+h1,h2,p,figure{margin:0}h1{font-size:28px;line-height:1.4;margin:6px 0}h2{font-size:17px;margin-bottom:12px}
+section,figure{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;break-inside:avoid}
+section,.grid{margin-top:18px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.chip{display:inline-block;border-radius:8px;background:var(--line);margin:4px 7px 4px 0;padding:6px 10px}
+.good,header strong{color:var(--green)}.warn{color:var(--amber)}.bad{color:var(--red)}
+p,small,figcaption{color:var(--muted)}small{display:block;font-size:12px}figcaption{font-size:13px;margin-top:10px}
+.scroll{overflow:auto;max-width:100%}
+table{border-spacing:0;text-align:right;width:100%;font-size:13px;white-space:nowrap}
+th,td{padding:11px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-size:12px;font-weight:600}
+tr:last-child td{border:0}
+th:first-child,td:first-child{text-align:left;white-space:normal;min-width:135px;max-width:300px}
+.plot{width:100%;display:block;max-width:720px;margin:auto}
+.legend{display:flex;gap:8px 14px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin-top:8px}
+i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}
+@media(max-width:800px){.grid{grid-template-columns:minmax(0,1fr)}main{padding:15px}section,figure{padding:15px}h1{font-size:23px}}
+@media print{main{padding:0}.scroll{overflow:visible}table{font-size:8px;white-space:normal}th,td{padding:4px}th{font-size:8px}th:first-child,td:first-child{min-width:50px}section,figure{padding:9px}body{background:white}svg{print-color-adjust:exact}}
+"""
 
 
-def render_static_html_report(
-    run: RunRecord,
-    matrix: ComparisonMatrix,
-    trials: list[TrialRecord],
-) -> str:
-    """Produce a completely self-contained HTML report (zero external CDN requests)."""
-    esc = html.escape
+def esc(value) -> str:
+    return escape(redact_text(str(value))) if value is not None else "—"
 
-    overall_rows = []
-    for c in matrix.overall_by_target:
-        ci = f"[{c.wilson_low * 100:.1f}%, {c.wilson_high * 100:.1f}%]"
-        ttft = (
-            f"{c.avg_ttft_ms:.0f} ms<div class='sub'>p95 {c.p95_ttft_ms:.0f}ms</div>"
-            if c.avg_ttft_ms is not None and c.p95_ttft_ms is not None
-            else (f"{c.avg_ttft_ms:.0f} ms" if c.avg_ttft_ms is not None else "—")
+
+def num(value: float | None, digits=1, suffix="") -> str:
+    return "—" if value is None else f"{value:,.{digits}f}{suffix}"
+
+
+def pct(value: float | None) -> str:
+    return "—" if value is None else f"{value:.1%}"
+
+
+def summary_line(c: CellStats) -> str:
+    tax = num(
+        c.avg_system_prompt_bytes / 1024 if c.avg_system_prompt_bytes is not None else None, suffix=" KB"
+    )
+    return (
+        f"{c.target_name} · pass {pct(c.pass_rate)} [{pct(c.wilson_low)}, {pct(c.wilson_high)}] "
+        f"· mean@k {pct(c.mean_at_k)} · avg {num(c.avg_duration_sec, suffix='s')} · tax {tax} "
+        f"· TTFT {num(c.avg_ttft_ms, suffix=' ms')} · tok/s {num(c.avg_tokens_per_sec)} "
+        f"· proxy {c.proxy_trials}/{c.evaluated_trials}"
+    )
+
+
+def table(title: str, columns: list[str], rows: list[list[str]], note: str = "") -> str:
+    head = "".join(f"<th>{esc(col)}</th>" for col in columns)
+    body = "".join("<tr>" + "".join(f"<td>{col}</td>" for col in row) + "</tr>" for row in rows)
+    if not rows:
+        body = f'<tr><td colspan="{len(columns)}">비교할 표본이 없습니다.</td></tr>'
+    return f'<section><h2>{esc(title)}</h2><div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div><small>{esc(note)}</small></section>'
+
+
+def charts_html(charts: list[Chart]) -> str:
+    figures = []
+    for chart in charts:
+        keys = "".join(
+            f'<span><i style="background:var(--{color})"></i>{esc(label)}</span>'
+            for color, label in chart.legend
         )
-        tps = f"{c.avg_tokens_per_sec:.1f}" if c.avg_tokens_per_sec is not None else "—"
-        tok_solved = f"{c.tokens_per_solved:,.0f}" if c.tokens_per_solved is not None else "—"
-        overall_rows.append(
-            f"<tr>"
-            f"<td><strong>{esc(c.target_name)}</strong><div class='sub'>{esc(c.harness.value)} · {esc(c.model)}</div></td>"
-            f"<td class='num'><strong>{c.pass_rate * 100:.1f}%</strong><div class='sub'>{c.passed_trials}/{c.evaluated_trials} {ci}</div></td>"
-            f"<td class='num'>{c.mean_at_k * 100:.1f}%<div class='sub'>σ {c.task_std:.2f}</div></td>"
-            f"<td class='num'>{c.avg_duration_sec:.1f}s<div class='sub'>p95 {c.p95_duration_sec:.1f}s</div></td>"
-            f"<td class='num'>{ttft}</td>"
-            f"<td class='num'>{tps}</td>"
-            f"<td class='num'>{c.avg_system_prompt_bytes / 1024:.1f} KB</td>"
-            f"<td class='num'>{c.avg_total_tokens:,.0f}<div class='sub'>{tok_solved} / solved</div></td>"
-            f"<td class='num'>{c.tool_error_rate * 100:.1f}% / {c.edit_error_rate * 100:.1f}%</td>"
-            f"<td class='num'>{c.infra_error_trials}</td>"
-            f"</tr>"
+        title = chart.title
+        if chart.id in ("time", "solved"):
+            title += " · " + ("시간" if chart.id == "time" else "해결당 토큰")
+        figures.append(
+            f'<figure><h2>{esc(title)}</h2><div class="scroll">{chart.svg()}</div><div class="legend">{keys}</div><figcaption>{esc(chart.note)}</figcaption></figure>'
         )
+    return '<div class="grid">' + "".join(figures) + "</div>"
 
-    cell_rows = []
-    for c in matrix.cells:
-        ci = f"[{c.wilson_low * 100:.1f}%, {c.wilson_high * 100:.1f}%]"
-        cell_rows.append(
-            f"<tr>"
-            f"<td>{esc(c.benchmark_id)}</td>"
-            f"<td>{esc(c.target_name)}</td>"
-            f"<td class='num'><strong>{c.pass_rate * 100:.1f}%</strong> ({c.passed_trials}/{c.evaluated_trials}) {ci}</td>"
-            f"<td class='num'>{c.avg_turns:.1f}</td>"
-            f"<td class='num'>{c.avg_duration_sec:.1f}s</td>"
-            f"<td class='num'>{c.infra_error_trials}</td>"
-            f"</tr>"
+
+def comparison_table(title: str, cells: list[CellStats]):
+    rows = []
+    for c in cells:
+        ci = f"{pct(c.wilson_low)} – {pct(c.wilson_high)}" if c.pass_rate is not None else "—"
+        scope = "" if c.benchmark_id == "ALL" else esc(c.benchmark_id) + " · "
+        rows.append(
+            [
+                f"<strong>{scope}{esc(c.target_name)}</strong><small>{esc(c.harness.value)} · {esc(c.model)}</small>",
+                f'<strong class="good">{pct(c.pass_rate)}</strong><small>{c.passed_trials}/{c.evaluated_trials}</small>',
+                ci,
+                f"{pct(c.mean_at_k)}<small>σ {num(c.task_std, 2)}</small>",
+                f"{num(c.avg_duration_sec)}<small>p95 {num(c.p95_duration_sec)}</small>",
+                f"{num(c.avg_ttft_ms)}<small>p95 {num(c.p95_ttft_ms)}</small>",
+                num(c.avg_tokens_per_sec),
+                num(c.avg_system_prompt_bytes / 1024 if c.avg_system_prompt_bytes is not None else None),
+                num(c.avg_total_tokens, 0),
+                num(c.tokens_per_solved, 0),
+                num(c.avg_turns),
+                f"{pct(c.tool_error_rate)} / {pct(c.edit_error_rate)}",
+                str(c.infra_error_trials),
+            ]
         )
+    return table(
+        title,
+        [
+            "타깃",
+            "통과율",
+            "Wilson 95% CI",
+            "mean@k",
+            "시간 (초)",
+            "TTFT (ms)",
+            "tok/s",
+            "세금 (KB)",
+            "평균 토큰",
+            "해결당 토큰",
+            "평균 턴",
+            "도구 / 편집 오류율",
+            "인프라",
+        ],
+        rows,
+        "인프라 오류는 통과율에서 제외합니다. — 는 미수집 또는 계산 불가입니다. 반복 실행의 Wilson 구간은 개별 트라이얼 기준입니다.",
+    )
 
-    pair_rows = []
-    for p in matrix.pairwise:
-        sig = "<span class='badge good'>p &lt; 0.05</span>" if p.significant_005 else "<span class='badge'>n.s.</span>"
-        delta = f"{p.delta_pass_rate * 100:+.1f}%p<div class='sub'>95% Boot [{p.delta_ci_low * 100:+.1f}, {p.delta_ci_high * 100:+.1f}]%p</div>"
-        pair_rows.append(
-            f"<tr>"
-            f"<td>{esc(p.benchmark_id)}</td>"
-            f"<td>{esc(p.target_a)} vs {esc(p.target_b)}</td>"
-            f"<td class='num'>{p.shared_tasks}</td>"
-            f"<td class='num'>{delta}</td>"
-            f"<td class='num'>{p.a_only_pass} / {p.b_only_pass}</td>"
-            f"<td class='num'>{p.mcnemar_p_value:.4f} {sig}</td>"
-            f"</tr>"
+
+def coverage_table(cells: list[CellStats]):
+    rows = [
+        [
+            esc(c.target_name),
+            str(c.evaluated_trials),
+            str(c.efficiency_trials),
+            str(c.proxy_trials),
+            str(c.complete_trials),
+            f"{c.usage_trials} / {c.ttft_trials} / {c.throughput_trials}",
+            f"{c.ttft_samples} / {c.measured_requests}",
+            str(c.http_requests),
+            str(c.http_retries),
+            f"{c.http_429_count} / {c.http_5xx_count} / {c.http_auth_error_count}",
+        ]
+        for c in cells
+    ]
+    return table(
+        "계측 범위",
+        [
+            "타깃",
+            "평가",
+            "효율 비교",
+            "프록시 관측",
+            "완전 계측",
+            "사용량 / TTFT / 속도",
+            "TTFT 표본 / 생성 요청",
+            "HTTP",
+            "재시도",
+            "429 / 5xx / 인증",
+        ],
+        rows,
+        "앞쪽 열은 트라이얼 수입니다. HTTP 수치는 인프라 오류가 발생한 마지막 시도도 포함합니다. 엄격 계측은 불완전한 트라이얼을 효율 비교에서 제외합니다.",
+    )
+
+
+def paired_table(pairs: list[PairwiseComparison]):
+    rows = []
+    for p in pairs:
+        interval = (
+            f"{p.delta_ci_low * 100:+.1f} ~ {p.delta_ci_high * 100:+.1f}%p"
+            if p.delta_ci_low is not None and p.delta_ci_high is not None
+            else "—"
         )
+        rows.append(
+            [
+                f"{esc(p.target_a)}<small>{esc(p.target_b)}</small>",
+                esc(p.benchmark_id),
+                str(p.shared_tasks),
+                pct(p.a_pass_rate),
+                pct(p.b_pass_rate),
+                f"{p.delta_pass_rate * 100:+.1f}%p",
+                interval,
+                f"{esc(p.a_only_pass)} / {esc(p.b_only_pass)}",
+                num(p.mcnemar_p_value, 5),
+            ]
+        )
+    return table(
+        "짝비교",
+        [
+            "A / B",
+            "범위",
+            "공통 과제",
+            "A 통과율",
+            "B 통과율",
+            "차이 A−B",
+            "부트스트랩 95% CI",
+            "A만 / B만",
+            "McNemar p",
+        ],
+        rows,
+        "과제별 평균 통과율 차이를 재표집합니다. 반복 실행은 McNemar 검정을 생략하며 공통 과제가 한 개면 구간을 표시하지 않습니다.",
+    )
 
-    raw_json = json.dumps(
+
+def document(title: str, intro: str, content: str, data: dict) -> str:
+    # Embed only public aggregates as inert JSON. Keep paths, env names and raw traces out.
+    raw = (
+        json.dumps(redact_obj(data), ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    return f"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'"/>
+<title>ez-bench · {esc(title)}</title><style>{CSS}</style></head>
+<body><main><header><strong>ez-bench &nbsp; / &nbsp; 오프라인 리포트</strong><h1>{esc(title)}</h1>{intro}</header>
+{content}</main><script type="application/json" id="ez-bench-data">{raw}</script></body></html>"""
+
+
+def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: list[TrialRecord]) -> str:
+    cells = matrix.overall_by_target
+    counts = Counter()
+    for c in cells:
+        counts.update(c.failure_breakdown)
+    failures = "".join(
+        f'<span class="chip">{esc(LABELS.get(cat, cat))} {n}</span>' for cat, n in counts.most_common()
+    )
+    intro = (
+        f"<p>{esc(run.id)} · {esc(run.execution_mode.value)} · {esc(run.profile_mode.value)} · 계측 v{run.metrics_version} · {esc(run.guardrails.timeout_policy.value)} · {run.repeats}회 반복</p>"
+        f"<p>진행 {run.completed_trials}/{run.total_trials} · 통과 {run.passed_trials} · 실패 {run.failed_trials} · 인프라 {run.infra_error_trials}</p>"
+    )
+    if run.reanalysis_of:
+        intro += f'<p class="warn">원본 {esc(run.reanalysis_of)}의 별도 재분석본입니다.</p>'
+    if run.metrics_version < 2:
+        intro += '<p class="warn">이전 버전의 계측값입니다. 턴·토큰 비교에는 재분석이 필요합니다.</p>'
+    if run.execution_mode.value == "mock":
+        intro += '<p class="warn">모의 실행 데이터입니다.</p>'
+    parts = [
+        charts_html(summary_charts(cells)),
+        comparison_table("타깃별 지표", cells),
+        coverage_table(cells),
+        f"<section><h2>실패 분류</h2>{failures or '관측된 실패 없음'}</section>",
+    ]
+    if len(run.benchmarks) > 1:
+        parts.append(comparison_table("벤치마크별 지표", matrix.cells))
+    if len(cells) > 1:
+        parts.append(paired_table(matrix.pairwise))
+    versions = []
+    for target in run.targets_snapshot:
+        reported = sorted(
+            {t.harness_version for t in trials if t.target_id == target.id and t.harness_version}
+        )
+        versions.append(
+            [
+                esc(target.name),
+                esc(target.model),
+                esc(target.thinking_level or "기본"),
+                esc(target.provider_version),
+                esc(", ".join(reported) or None),
+                esc(target.binary_digest[:12] if target.binary_digest else None),
+                esc(target.config_digest[:12] if target.config_digest else None),
+            ]
+        )
+    parts.append(
+        table(
+            "실행 파일과 설정",
+            ["타깃", "모델", "추론 강도", "등록 버전", "실행 버전", "ELF 지문", "설정 지문"],
+            versions,
+            "등록 버전은 Provider의 메타데이터입니다. 실제 실행 파일이 보고한 버전과 다를 수 있습니다.",
+        )
+    )
+    details = []
+    for t in trials:
+        details.append(
+            [
+                esc(t.task_id) + f"<small>{esc(t.benchmark_id)}</small>",
+                esc(t.target_id),
+                str(t.repeat_index + 1),
+                esc(t.status.value),
+                esc(t.termination_reason),
+                esc(t.verifier_status),
+                esc(t.telemetry_status),
+                esc(t.failure_category.value),
+                num(t.effective_timeout_sec),
+                num(t.metrics.duration_sec),
+                esc(t.diff_status),
+            ]
+        )
+    parts.append(
+        table(
+            "트라이얼별 결과",
+            [
+                "과제",
+                "타깃",
+                "회차",
+                "결과",
+                "에이전트 종료",
+                "채점기",
+                "계측",
+                "실패 유형",
+                "에이전트 한도 (초)",
+                "총 시간 (초)",
+                "Diff",
+            ],
+            details,
+        )
+    )
+    return document(
+        run.name,
+        intro,
+        "".join(parts),
         {
-            "run": run.model_dump(mode="json"),
+            "run": run.model_dump(
+                mode="json",
+                include={
+                    "id",
+                    "name",
+                    "profile_mode",
+                    "execution_mode",
+                    "metrics_version",
+                    "reanalysis_of",
+                    "repeats",
+                    "pin_single_model",
+                    "guardrails",
+                },
+            ),
             "matrix": matrix.model_dump(mode="json"),
             "trial_count": len(trials),
         },
-        ensure_ascii=False,
-    ).replace("</", "<\\/")
+    )
 
-    return f"""<!doctype html>
-<html lang="ko">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
-<title>ez-bench Report · {esc(run.name)}</title>
-<style>
-  :root {{ --bg:#0d1017; --card:#141925; --border:#252d3f; --fg:#e6edf7; --muted:#8e9ab2; --accent:#5ea2ff; --good:#38d39f; --warn:#f4b740; --bad:#f06565; }}
-  * {{ box-sizing:border-box; }}
-  body {{ margin:0; padding:28px; font:14px/1.55 system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background:var(--bg); color:var(--fg); }}
-  h1 {{ margin:0 0 6px; font-size:22px; }}
-  h2 {{ margin:24px 0 10px; font-size:16px; color:var(--accent); }}
-  .meta {{ color:var(--muted); margin-bottom:20px; display:flex; flex-wrap:wrap; gap:14px; font-size:13px; }}
-  .card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; overflow-x:auto; }}
-  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-  th, td {{ padding:9px 10px; border-bottom:1px solid var(--border); text-align:left; vertical-align:top; }}
-  th {{ color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; letter-spacing:0.03em; }}
-  .num {{ text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }}
-  .sub {{ font-size:11px; color:var(--muted); margin-top:2px; }}
-  .badge {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; border:1px solid var(--border); color:var(--muted); }}
-  .badge.good {{ border-color:var(--good); color:var(--good); }}
-</style>
-</head>
-<body>
-  <h1>ez-bench Report · {esc(run.name)}</h1>
-  <div class="meta">
-    <span>Run ID: <strong>{esc(run.id)}</strong></span>
-    <span>Preset: <strong>{esc(run.preset)}</strong></span>
-    <span>Profile: <strong>{esc(run.profile_mode.value)}</strong></span>
-    <span>Single-Model Pin: <strong>{"ON" if run.pin_single_model else "OFF"}</strong></span>
-    <span>Thinking: <strong>{esc(run.thinking_level or "default")}</strong></span>
-    <span>Trials: <strong>{run.completed_trials}/{run.total_trials}</strong> (Pass {run.passed_trials} · Fail {run.failed_trials} · Infra {run.infra_error_trials})</span>
-  </div>
 
-  <div class="card">
-    <h2>Overall Model × Harness Comparison</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Target (Harness · Model)</th>
-          <th class="num">Pass Rate (Wilson 95% CI)</th>
-          <th class="num">Mean@k</th>
-          <th class="num">Avg Time</th>
-          <th class="num">TTFT</th>
-          <th class="num">tok/s</th>
-          <th class="num">Harness Tax</th>
-          <th class="num">Avg Tokens</th>
-          <th class="num">Tool / Edit Err</th>
-          <th class="num">Infra Err</th>
-        </tr>
-      </thead>
-      <tbody>{"".join(overall_rows) or "<tr><td colspan='10'>No evaluated trials</td></tr>"}</tbody>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>Per-Benchmark Breakdown</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Benchmark</th>
-          <th>Target</th>
-          <th class="num">Pass Rate (95% CI)</th>
-          <th class="num">Avg Turns</th>
-          <th class="num">Avg Time</th>
-          <th class="num">Infra Err</th>
-        </tr>
-      </thead>
-      <tbody>{"".join(cell_rows) or "<tr><td colspan='6'>No data</td></tr>"}</tbody>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>Paired McNemar Significance Tests</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Scope</th>
-          <th>Pair (A vs B)</th>
-          <th class="num">Shared Tasks</th>
-          <th class="num">Delta (A - B)</th>
-          <th class="num">A-only / B-only</th>
-          <th class="num">McNemar p-value</th>
-        </tr>
-      </thead>
-      <tbody>{"".join(pair_rows) or "<tr><td colspan='6'>Need >= 2 targets on shared tasks</td></tr>"}</tbody>
-    </table>
-  </div>
-
-  <script id="ez-bench-data" type="application/json">{raw_json}</script>
-</body>
-</html>
-"""
+def render_comparison_report(result: RunComparison) -> str:
+    intro = f"<p>실행 {len(result.run_ids)}건 · 공통 과제 {result.common_tasks} / {result.union_tasks} · {esc(result.benchmark_id)}</p>"
+    if result.changes:
+        intro += f'<p class="warn">달라진 조건 · {esc(" · ".join(result.changes))}</p>'
+    for msg in result.warnings:
+        intro += f'<p class="warn">{esc(msg)}</p>'
+    parts = []
+    rows = []
+    for point in result.points:
+        rows.append(
+            [
+                f"R{point.position} · {esc(point.run_name)}<small>{esc(point.run_id)} · {esc(point.captured_at[:16])} UTC</small>",
+                esc(point.target_name),
+                esc(point.overall.model),
+                esc(point.profile),
+                esc(point.thinking or "기본"),
+                esc(point.provider_version),
+                esc(", ".join(point.harness_versions) or None),
+                esc(point.binary_digest[:12] if point.binary_digest else None),
+                esc(point.config_digest[:12] if point.config_digest else None),
+                esc(point.timeout_policy),
+                esc(", ".join(point.networks)),
+                pct(point.overall.pass_rate),
+                pct(point.common.pass_rate if point.common else None),
+            ]
+        )
+    parts.append(
+        table(
+            "실행 순서와 조건",
+            [
+                "실행",
+                "타깃",
+                "모델",
+                "프로필",
+                "추론",
+                "등록 버전",
+                "실행 버전",
+                "ELF 지문",
+                "설정 지문",
+                "시간 정책",
+                "네트워크",
+                "전체 통과율",
+                "공통 통과율",
+            ],
+            rows,
+        )
+    )
+    parts.append(charts_html(trend_charts(result, bool(result.common_tasks))))
+    for common in [True, False] if result.common_tasks else [False]:
+        cells = []
+        for p in result.points:
+            c = p.common if common else p.overall
+            if c:
+                cells.append(c.model_copy(update={"target_name": f"R{p.position} · {p.target_name}"}))
+        parts.append(comparison_table("공통 과제" if common else "전체 과제", cells))
+        if not common:
+            parts.append(coverage_table(cells))
+    pairs = [p.delta for p in result.points if p.delta]
+    if pairs:
+        parts.append(paired_table(pairs))
+    return document("실행 간 비교", intro, "".join(parts), result.model_dump(mode="json"))

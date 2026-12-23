@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
+  ChartNoAxesCombined,
   ArrowUpRight,
   Boxes,
   Box,
@@ -27,11 +28,13 @@ import { RunDetail } from "./components/RunDetail";
 import { RunLauncher } from "./components/RunLauncher";
 import { TargetsCatalogView } from "./components/TargetsCatalogView";
 import { Datasets } from "./components/Datasets";
+import { CompareRuns } from "./components/CompareRuns";
 import { Usage } from "./components/Usage";
 
 const icons = {
   overview: LayoutDashboard,
   runs: History,
+  compare: ChartNoAxesCombined,
   new: CirclePlus,
   targets: Boxes,
   datasets: Database,
@@ -180,6 +183,7 @@ export function App() {
           <h3>워크스페이스</h3>
           {link("overview")}
           {link("runs")}
+          {link("compare")}
           <h3>실행 환경</h3>
           {link("targets")}
           {link("datasets")}
@@ -279,6 +283,7 @@ export function App() {
             ) : (
               <RunDetail key={id} id={id} tab={tab} />
             ))}
+          {page === "compare" && <CompareRuns key={url} params={params} />}
           {page === "new" && <RunLauncher key={url} params={params} />}
           {page === "targets" && (
             <TargetsCatalogView key={url} params={params} />
@@ -291,7 +296,7 @@ export function App() {
         {link("overview")}
         {link("runs")}
         {link("new")}
-        {link("targets")}
+        {link("compare")}
         {link("usage")}
       </nav>
     </div>

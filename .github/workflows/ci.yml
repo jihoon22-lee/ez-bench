@@ -89,6 +89,10 @@ jobs:
         run: bun run build
       - name: Verify built web bundle has zero external CDN links
         run: python3 scripts/check-release-docs.py
+      - name: Verify wheel and source distributions in isolation
+        run: |
+          uv build --out-dir dist
+          python3 scripts/check-distributions.py
       - name: Playwright desktop and mobile checks
         working-directory: web
         run: |

@@ -1,0 +1,17 @@
+[Unit]
+Description=ez-bench local benchmark dashboard
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/ez-bench/current
+Environment="PATH=%h/.local/share/ez-bench/current/.venv/bin:%h/.opencode/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment=EZ_BENCH_DATA_DIR=%h/.local/share/ez-bench
+Environment=EZ_BENCH_CONFIG_DIR=%h/.config/ez-bench
+ExecStart=%h/.local/share/ez-bench/current/.venv/bin/ez-bench serve --host 127.0.0.1 --port 8785
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=90s
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,3 +1,5 @@
+import { PrimaryPlots, Plot, CoverageTable } from "./Charts";
+import { Heatmap } from "./Heatmap";
 import { useState } from "react";
 import type { RunRecord } from "../types";
 import { useMatrix } from "../data";
@@ -8,10 +10,11 @@ export function Metrics({ run }: { run: RunRecord }) {
   const [bid, setBid] = useState(
     run.benchmarks.length === 1 ? run.benchmarks[0] : "ALL",
   );
-  const query = useMatrix(run.id);
+  const query = useMatrix(run.id, bid);
   if (query.error) return <Alert>{query.error.message}</Alert>;
   if (!query.data) return <Loading />;
   const matrix = query.data;
+  const charts = matrix.charts ?? [];
   const cells =
     bid === "ALL"
       ? matrix.overall_by_target
@@ -21,23 +24,23 @@ export function Metrics({ run }: { run: RunRecord }) {
     cells.find((c) => c.target_id === target)?.target_name ?? target;
   return (
     <>
-      <Panel
-        title="모델 × 하네스"
-        meta={
-          <select
-            aria-label="벤치마크 범위"
-            value={bid}
-            onChange={(e) => setBid(e.target.value)}
-          >
-            {run.benchmarks.length > 1 && (
-              <option value="ALL">전체 벤치마크</option>
-            )}
-            {run.benchmarks.map((b) => (
-              <option key={b}>{b}</option>
-            ))}
-          </select>
-        }
-      >
+      <div className="spread">
+        <h2>모델 × 하네스</h2>
+        <select
+          aria-label="벤치마크 범위"
+          value={bid}
+          onChange={(e) => setBid(e.target.value)}
+        >
+          {run.benchmarks.length > 1 && (
+            <option value="ALL">전체 벤치마크</option>
+          )}
+          {run.benchmarks.map((b) => (
+            <option key={b}>{b}</option>
+          ))}
+        </select>
+      </div>
+      <PrimaryPlots charts={charts} />
+      <Panel title="타깃별 상세 지표">
         <div className="table-wrap">
           <table>
             <thead>
@@ -91,7 +94,7 @@ export function Metrics({ run }: { run: RunRecord }) {
                   <td>{decimal(c.avg_total_tokens, 0)}</td>
                   <td>{decimal(c.tokens_per_solved, 0)}</td>
                   <td>
-                    {c.avg_system_prompt_bytes
+                    {c.avg_system_prompt_bytes != null
                       ? decimal(c.avg_system_prompt_bytes / 1024)
                       : "—"}
                   </td>
@@ -112,10 +115,18 @@ export function Metrics({ run }: { run: RunRecord }) {
           </table>
         </div>
         <small>
-          인프라 오류는 통과율에서 제외합니다. 하네스 세금은 시스템 프롬프트
-          바이트의 지표입니다.
+          인프라 오류는 통과율에서 제외합니다. — 는 미수집 또는 계산 불가입니다.
+          반복 실행의 Wilson 구간은 개별 트라이얼 기준입니다.
         </small>
       </Panel>
+      <div className="plots">
+        {charts
+          .filter((c) => ["tax", "usage", "tools", "failures"].includes(c.id))
+          .map((c) => (
+            <Plot key={c.id} chart={c} />
+          ))}
+      </div>
+      <CoverageTable cells={cells} strict={run.guardrails.strict_metering} />
       {cells.length > 1 && (
         <Panel title="같은 과제에서의 차이">
           {pairs.length ? (
@@ -146,11 +157,15 @@ export function Metrics({ run }: { run: RunRecord }) {
                       <td>{pct(p.b_pass_rate)}</td>
                       <td>{decimal(p.delta_pass_rate * 100)}%p</td>
                       <td>
-                        {decimal(p.delta_ci_low * 100)} ~{" "}
-                        {decimal(p.delta_ci_high * 100)}%p
+                        {p.delta_ci_low == null || p.delta_ci_high == null
+                          ? "—"
+                          : decimal(p.delta_ci_low * 100) +
+                            " ~ " +
+                            decimal(p.delta_ci_high * 100) +
+                            "%p"}
                       </td>
-                      <td>{p.a_only_pass}</td>
-                      <td>{p.b_only_pass}</td>
+                      <td>{p.a_only_pass ?? "—"}</td>
+                      <td>{p.b_only_pass ?? "—"}</td>
                       <td>{decimal(p.mcnemar_p_value, 5)}</td>
                     </tr>
                   ))}
@@ -160,8 +175,19 @@ export function Metrics({ run }: { run: RunRecord }) {
           ) : (
             <Empty>양쪽 모두 평가가 끝난 공통 과제가 없습니다.</Empty>
           )}
+          <small>
+            과제마다 반복 평균을 구해 차이를 재표집합니다. 반복 실행은 McNemar
+            검정을 생략하고, 과제가 하나면 구간을 표시하지 않습니다.
+          </small>
         </Panel>
       )}
+      <Heatmap
+        rows={matrix.task_matrix.filter(
+          (r) => bid === "ALL" || r.benchmark_id === bid,
+        )}
+        cells={cells}
+        id={run.id}
+      />
     </>
   );
 }

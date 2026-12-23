@@ -717,7 +717,7 @@ wheels = [
 
 [[package]]
 name = "ez-bench"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
@@ -741,7 +741,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "harbor", specifier = ">=0.31.0" },
+    { name = "harbor", specifier = "==0.31.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "json5", specifier = ">=0.9.25" },
     { name = "pydantic", specifier = ">=2.10.0" },

@@ -14,7 +14,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 from ez_bench.adapters.harness import build_harness_invocation
-from ez_bench.adapters.native import NativeProfile, auth_entry, prepare_native
+from ez_bench.adapters.native import NativeProfile, prepare_native
 from ez_bench.artifacts.workspace import snapshot
 from ez_bench.execution.offline import with_relay
 from ez_bench.models import HarnessKind, ProfileMode, TargetSpec
@@ -162,7 +162,7 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
                 dest = root / destinations[self.harness]
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(native.render(self.proxy_base_url), encoding="utf-8")
-            auth = auth_entry(target, native)
+            auth = native.auth
             if auth:
                 dest = root / auth[0]
                 dest.parent.mkdir(parents=True, exist_ok=True)

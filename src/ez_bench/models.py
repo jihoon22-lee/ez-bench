@@ -363,26 +363,46 @@ class CellStats(BaseModel):
     passed_trials: int = 0
     model_failed_trials: int = 0
     infra_error_trials: int = 0
-    pass_rate: float = 0.0
-    wilson_low: float = 0.0
-    wilson_high: float = 0.0
-    mean_at_k: float = 0.0
-    pass_at_1: float = 0.0
-    task_std: float = 0.0
-    avg_duration_sec: float = 0.0
-    p50_duration_sec: float = 0.0
-    p95_duration_sec: float = 0.0
+    pass_rate: float | None = None
+    wilson_low: float | None = None
+    wilson_high: float | None = None
+    mean_at_k: float | None = None
+    pass_at_1: float | None = None
+    task_std: float | None = None
+    avg_duration_sec: float | None = None
+    p50_duration_sec: float | None = None
+    p95_duration_sec: float | None = None
     avg_ttft_ms: float | None = None
     p50_ttft_ms: float | None = None
     p95_ttft_ms: float | None = None
     avg_tokens_per_sec: float | None = None
-    avg_total_tokens: float = 0.0
+    avg_total_tokens: float | None = None
     tokens_per_solved: float | None = None
-    avg_system_prompt_bytes: float = 0.0
-    avg_turns: float = 0.0
-    tool_error_rate: float = 0.0
-    edit_error_rate: float = 0.0
-    total_cost_usd: float = 0.0
+    avg_system_prompt_bytes: float | None = None
+    avg_turns: float | None = None
+    tool_error_rate: float | None = None
+    edit_error_rate: float | None = None
+    total_cost_usd: float | None = None
+    efficiency_trials: int = 0
+    proxy_trials: int = 0
+    usage_trials: int = 0
+    ttft_trials: int = 0
+    throughput_trials: int = 0
+    complete_trials: int = 0
+    http_requests: int = 0
+    measured_requests: int = 0
+    ttft_samples: int = 0
+    http_429_count: int = 0
+    http_5xx_count: int = 0
+    http_auth_error_count: int = 0
+    http_retries: int = 0
+    tool_calls: int = 0
+    edit_calls: int = 0
+    avg_input_tokens: float | None = None
+    avg_output_tokens: float | None = None
+    avg_cached_tokens: float | None = None
+    avg_cache_write_tokens: float | None = None
+    avg_reasoning_tokens: float | None = None
     failure_breakdown: dict[str, int] = Field(default_factory=dict)
 
 
@@ -396,14 +416,15 @@ class PairwiseComparison(BaseModel):
     a_pass_rate: float
     b_pass_rate: float
     delta_pass_rate: float
-    delta_ci_low: float = 0.0
-    delta_ci_high: float = 0.0
-    both_pass: int
-    a_only_pass: int
-    b_only_pass: int
-    both_fail: int
-    mcnemar_p_value: float
-    significant_005: bool
+    delta_ci_low: float | None = None
+    delta_ci_high: float | None = None
+    both_pass: int | None = None
+    a_only_pass: int | None = None
+    b_only_pass: int | None = None
+    both_fail: int | None = None
+    mcnemar_p_value: float | None = None
+    significant_005: bool | None = None
+    repeated: bool = False
 
 
 class ComparisonMatrix(BaseModel):

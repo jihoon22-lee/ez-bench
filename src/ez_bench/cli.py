@@ -11,6 +11,7 @@ import httpx
 import typer
 import uvicorn
 
+from ez_bench.analysis.compare import compare_runs
 from ez_bench.analysis.replay import reanalyze
 from ez_bench.artifacts.bundle import preflight
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
@@ -28,8 +29,8 @@ from ez_bench.models import (
     TimeoutPolicy,
     TrialStatus,
 )
-from ez_bench.redaction import redact_obj, redact_text
-from ez_bench.report import render_static_html_report
+from ez_bench.redaction import redact_obj, redact_text, server_log_config
+from ez_bench.report import render_comparison_report, render_static_html_report, summary_line
 from ez_bench.runner import export_offline_bundle, import_offline_bundle, prefetch_benchmark
 from ez_bench.scheduler import RunScheduler
 from ez_bench.server import create_app
@@ -163,20 +164,23 @@ def cli_targets_add(
     paths = BenchPaths.resolve()
     paths.ensure_dirs()
     existing = [t for t in load_yaml_targets(paths.targets_yaml) if t.id != target_id]
-    new_t = TargetSpec(
-        id=target_id,
-        name=name,
-        harness=harness,
-        model=model,
-        executable=executable,
-        source="yaml",
-        base_url=base_url,
-        api_key_env=api_key_env,
-        concurrency=concurrency,
-        rpm_limit=rpm_limit,
-    )
-    existing.append(new_t)
-    save_yaml_targets(paths.targets_yaml, existing)
+    try:
+        new_t = TargetSpec(
+            id=target_id,
+            name=name,
+            harness=harness,
+            model=model,
+            executable=executable,
+            source="yaml",
+            base_url=base_url,
+            api_key_env=api_key_env,
+            concurrency=concurrency,
+            rpm_limit=rpm_limit,
+        )
+        existing.append(new_t)
+        save_yaml_targets(paths.targets_yaml, existing)
+    except ValueError as exc:
+        raise typer.BadParameter("타깃 ID, 모델, 주소와 API 키 환경변수 이름을 확인하세요.") from exc
     typer.echo(f"Saved target '{target_id}' -> {paths.targets_yaml}")
 
 
@@ -209,7 +213,7 @@ def cli_prefetch(
     paths = BenchPaths.resolve()
     paths.ensure_dirs()
     res = prefetch_benchmark(benchmark_id, paths, pull_images=pull_images)
-    typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res)
 
 
 @app.command("doctor")
@@ -242,7 +246,7 @@ def cli_bundle_export(
         prepare_images=prepare_images,
         task_ids=task_ids,
     )
-    typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res)
 
 
 @bundle_app.command("import")
@@ -251,7 +255,7 @@ def cli_bundle_import(
 ) -> None:
     paths = BenchPaths.resolve()
     res = import_offline_bundle(bundle_path, paths, sha256)
-    typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res)
 
 
 @app.command("run")
@@ -355,10 +359,7 @@ def cli_run(
             f"Pass {final.passed_trials}/{final.total_trials} · InfraErr {final.infra_error_trials}"
         )
         for c in matrix.overall_by_target:
-            typer.echo(
-                f"  {c.target_name:<28} | pass={c.pass_rate * 100:5.1f}% [{c.wilson_low * 100:.1f},{c.wilson_high * 100:.1f}] "
-                f"| mean@k={c.mean_at_k * 100:5.1f}% | avg={c.avg_duration_sec:5.1f}s | tax={c.avg_system_prompt_bytes / 1024:4.1f}KB"
-            )
+            typer.echo(redact_text(summary_line(c)))
 
     try:
         asyncio.run(_go())
@@ -402,7 +403,7 @@ def cli_reanalyze(run_id: str) -> None:
         analysis = reanalyze(store, run_id)
         typer.echo(f"{analysis.id}: {analysis.passed_trials}/{analysis.total_trials} passed")
     except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from exc
+        raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:
         store.close()
 
@@ -423,7 +424,7 @@ def cli_status(
             run = store.get_run(run_id)
             if run is None:
                 raise typer.Exit(code=1)
-            typer.echo(run.model_dump_json(indent=2))
+            _print_json(run.model_dump(mode="json"))
         else:
             runs, total = store.search_runs(limit, offset, q, status)
             if json_out:
@@ -552,10 +553,31 @@ def cli_matrix(run_id: str) -> None:
         store.close()
 
 
+@app.command("compare")
+def cli_compare(
+    run_ids: Annotated[list[str], typer.Argument(help="Two or more run IDs")],
+    targets: Annotated[list[str] | None, typer.Option("--target", "-t")] = None,
+    pick: Annotated[list[str] | None, typer.Option("--pick", help="One RUN_ID:TARGET_ID per run")] = None,
+    benchmark: Annotated[str | None, typer.Option("--benchmark", "-b")] = None,
+) -> None:
+    """Compare task-matched snapshots chronologically and emit JSON."""
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        _print_json(compare_runs(store, run_ids, targets, benchmark, pick).model_dump(mode="json"))
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+    finally:
+        store.close()
+
+
 @app.command("report")
 def cli_report(
     run_id: str,
     output: Annotated[Path | None, typer.Option("--output", "-o")] = None,
+    compare: Annotated[list[str] | None, typer.Option("--compare")] = None,
+    targets: Annotated[list[str] | None, typer.Option("--target", "-t")] = None,
+    pick: Annotated[list[str] | None, typer.Option("--pick")] = None,
+    benchmark: Annotated[str | None, typer.Option("--benchmark", "-b")] = None,
 ) -> None:
     paths = BenchPaths.resolve()
     store = BenchStore(paths)
@@ -564,13 +586,23 @@ def cli_report(
         if run is None:
             typer.echo(f"Run not found: {run_id}", err=True)
             raise typer.Exit(code=1)
-        trials = store.list_trials(run_id)
-        matrix = build_comparison_matrix(run, trials)
-        html_doc = render_static_html_report(run, matrix, trials)
-        dest = output or (paths.reports_dir / f"{run.id}.html")
+        if compare:
+            result = compare_runs(store, [run_id, *compare], targets, benchmark, pick)
+            html_doc = render_comparison_report(result)
+            filename = f"{run.id}-compare.html"
+        else:
+            if targets or pick or benchmark:
+                raise typer.BadParameter("Use --compare with comparison filters")
+            trials = store.list_trials(run_id)
+            matrix = build_comparison_matrix(run, trials)
+            html_doc = render_static_html_report(run, matrix, trials)
+            filename = f"{run.id}.html"
+        dest = output or (paths.reports_dir / filename)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(html_doc, encoding="utf-8")
         typer.echo(f"Wrote zero-CDN HTML report -> {dest}")
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:
         store.close()
 
@@ -581,7 +613,15 @@ def cli_serve(
     port: Annotated[int, typer.Option("--port")] = 8785,
 ) -> None:
     fastapi_app = create_app()
-    uvicorn.run(fastapi_app, host=host, port=port, log_level="info", access_log=False)
+    uvicorn.run(
+        fastapi_app,
+        host=host,
+        port=port,
+        log_level="info",
+        access_log=False,
+        log_config=server_log_config(),
+        timeout_graceful_shutdown=15,
+    )
 
 
 def main() -> None:

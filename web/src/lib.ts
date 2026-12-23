@@ -108,6 +108,7 @@ export const launchUrl = (target?: string, model?: string) =>
 export const pages = {
   overview: "개요",
   runs: "실행 기록",
+  compare: "실행 비교",
   new: "새 실행",
   targets: "타깃 관리",
   datasets: "데이터셋",

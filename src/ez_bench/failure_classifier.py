@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from ez_bench.models import FailureCategory, TrialMetrics
+from ez_bench.redaction import redact_text
 
 AUTH_PATTERNS = re.compile(
     r"(\b(?:http|status|code)\s*[:=]?\s*(?:401|403)\b|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication failed|"
@@ -117,8 +118,16 @@ def classify_trial_failure(
 
 
 def _summarize(text: str, fallback: str, max_len: int = 220) -> str:
-    for line in text.splitlines():
-        s = line.strip()
-        if s:
-            return s[:max_len]
-    return fallback
+    """Prefer the first actionable assertion or setup error over progress banners."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return fallback
+    for pattern in (
+        r"^(?:E\s+)?(?:AssertionError|[A-Za-z]+(?:Error|Exception))\b",
+        r"^(?:E: |ERROR: |FAILED |fatal: )|dpkg was interrupted|command not found|failed to download",
+        r"^E\s+",
+    ):
+        for line in lines:
+            if re.search(pattern, line, re.I):
+                return redact_text(re.sub(r"^E\s+", "", line))[:max_len]
+    return redact_text(lines[0])[:max_len]

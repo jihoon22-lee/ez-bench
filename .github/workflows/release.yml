@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Dry-run version label (e.g. v0.1.0); does not publish a GitHub Release"
+        description: "Dry-run version label (e.g. v0.2.0); does not publish a GitHub Release"
         required: true
 
 permissions:
@@ -53,8 +53,8 @@ jobs:
           [[ -s "release-notes/$VERSION.md" ]] || { echo "Missing release-notes/$VERSION.md" >&2; exit 1; }
           [[ "$PUBLISH" == "true" ]] || exit 0
           git rev-parse --verify --quiet origin/main >/dev/null || git fetch --quiet origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "Tagged commit is not on main" >&2; exit 1; }
-          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')
+          [[ "$(git rev-parse origin/main)" == "$GITHUB_SHA" ]] || { echo "Tag must point at the tip of main" >&2; exit 1; }
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" --jq '.total_count')
           [[ "$passed" -gt 0 ]] || { echo "CI has not passed for $GITHUB_SHA" >&2; exit 1; }
 
       - uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1 # v8.3.1
@@ -71,9 +71,10 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --frozen
-          uv build --out-dir dist
           (cd web && bun install --frozen-lockfile && bun run build)
           python3 scripts/check-release-docs.py
+          uv build --out-dir dist
+          python3 scripts/check-distributions.py
 
       - name: Package release archive and SHA256SUMS
         run: |
@@ -81,8 +82,8 @@ jobs:
           stage="$RUNNER_TEMP/ez-bench-$VERSION"
           out="$RUNNER_TEMP/release-out"
           mkdir -p "$stage/web" "$out"
-          cp -a dist pyproject.toml uv.lock README.md LICENSE AGENTS.md ROADMAP.md Makefile "$stage/"
-          cp -a docs examples release-notes scripts src "$stage/"
+          git archive "$GITHUB_SHA" | tar -x -C "$stage"
+          cp -a dist "$stage/"
           cp -a web/dist "$stage/web/dist"
           tar -C "$RUNNER_TEMP" -czf "$out/ez-bench-$VERSION.tar.gz" "ez-bench-$VERSION"
           cp dist/*.whl dist/*.tar.gz "$out/"
@@ -121,6 +122,7 @@ jobs:
           subject-path: |
             release-out/ez-bench-*.tar.gz
             release-out/ez_bench-*.whl
+            release-out/ez_bench-*.tar.gz
             release-out/SHA256SUMS
 
       - name: Create GitHub Release

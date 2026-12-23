@@ -1284,10 +1284,9 @@ tr:hover td {
 }
 .target-row {
   display: grid;
-  grid-template-columns: minmax(160px, 1fr) minmax(130px, 16%) minmax(
-      160px,
-      1fr
-    ) 210px;
+  grid-template-columns:
+    minmax(160px, 1fr) minmax(130px, 16%) minmax(160px, 1fr)
+    210px;
   gap: 6px 18px;
   align-items: center;
   border-top: 1px solid var(--line);
@@ -1874,5 +1873,327 @@ tr:hover td {
   }
   .bottom-nav .nav-link {
     font-size: 10px;
+  }
+}
+
+/* Analysis */
+:root {
+  --teal: #54d8df;
+  --pink: #ed93d6;
+  --ochre: #ffa171;
+}
+:root[data-theme="light"] {
+  --teal: #027e8b;
+  --pink: #b63792;
+  --ochre: #b64b14;
+}
+.plots,
+.trend-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.plot-card {
+  display: flex;
+  flex-direction: column;
+}
+.plot-card .panel-head {
+  min-height: 34px;
+  margin-bottom: 13px;
+}
+.plot-scroll {
+  overflow: auto;
+  margin: auto 0;
+  max-height: 430px;
+}
+.plot {
+  width: 100%;
+  max-width: 780px;
+  margin: auto;
+  display: block;
+  font-family: inherit;
+  letter-spacing: 0;
+}
+.plot text {
+  font-weight: 520;
+}
+.plot circle:hover {
+  stroke: var(--text);
+  stroke-width: 1.8;
+}
+.plot-card small {
+  font-size: 12px;
+  margin-top: 12px;
+}
+.legend {
+  align-items: baseline;
+  gap: 7px 14px;
+  color: var(--dim);
+  font-size: 12px;
+  margin-top: 12px;
+}
+.legend .dot {
+  margin-right: 6px;
+}
+.segmented.mini {
+  font-size: 12px;
+  padding: 3px;
+  flex-wrap: wrap;
+}
+.segmented.mini > button {
+  padding: 4px 9px;
+  font-size: 12px;
+  min-height: 25px;
+}
+.compare-pick,
+.trend-grid {
+  align-items: center;
+}
+.compare-pick {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) 75px minmax(0, 1fr) 35px;
+  gap: 16px;
+  border-top: 1px solid var(--line);
+  padding: 12px 0 2px;
+}
+.compare-pick > div {
+  min-width: 0;
+}
+.compare-pick .badge {
+  justify-self: start;
+}
+.compare-pick .sub {
+  text-align: right;
+}
+.trend-grid {
+  grid-template-columns: minmax(0, 2fr) minmax(250px, 1fr);
+  align-items: stretch;
+}
+.timeline-list {
+  max-height: 510px;
+  overflow: auto;
+}
+.timeline-list a + a {
+  margin-top: 13px;
+  border-top: 1px solid var(--line);
+  padding-top: 13px;
+}
+.timeline-list .hmark {
+  font-size: 13px;
+  width: 34px;
+  height: 34px;
+}
+.timeline-list a:hover strong {
+  color: var(--accent);
+}
+.heatmap th,
+.heatmap td {
+  text-align: center;
+  min-width: 115px;
+  white-space: normal;
+}
+.heatmap th:first-child,
+.heatmap td:first-child {
+  text-align: left;
+  max-width: 210px;
+}
+.heatmap td {
+  padding: 6px;
+}
+.heat {
+  min-height: 36px;
+  width: 100%;
+  border: 1px solid transparent;
+  font-size: 13px;
+  font-weight: 600;
+  flex-wrap: wrap;
+}
+.heatmap .heat {
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.heatmap .heat:hover {
+  border-color: currentColor;
+}
+.heat.partial {
+  color: var(--blue);
+}
+.heat.pending {
+  color: var(--muted);
+}
+.diff-total {
+  font: 600 12px var(--mono);
+}
+.patch {
+  max-height: 58vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-width: 0;
+}
+.diff-line {
+  display: flex;
+  gap: 8px;
+  font: 12px/1.65 var(--mono);
+  min-height: 20px;
+  color: var(--dim);
+  padding: 2px 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  min-width: 0;
+}
+.diff-line code {
+  min-width: 0;
+}
+.diff-line b {
+  user-select: none;
+  min-width: 2.7em;
+  text-align: right;
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 11px;
+}
+.diff-line.add {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 11%, transparent);
+}
+.diff-line.del {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 11%, transparent);
+}
+.diff-line.hunk {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+}
+.diff-line.file {
+  color: var(--text);
+  background: var(--layer);
+  font-weight: 640;
+}
+.diff-line.note {
+  color: var(--muted);
+}
+.diff-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.diff-pair > :last-child {
+  border-left: 1px solid var(--line);
+}
+.diff-pair > b {
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.split {
+  min-width: 0;
+}
+.turn {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+.turn > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 0;
+}
+.turn > summary span {
+  font-size: 12px;
+}
+.turn summary small {
+  flex-basis: 100%;
+  font-size: 12px;
+  padding-left: 20px;
+}
+.turn[open] summary > svg {
+  transform: rotate(90deg);
+}
+.turn.with-error {
+  border-color: color-mix(in srgb, var(--red) 50%, var(--line));
+}
+.trace-event {
+  padding: 9px 0 8px 10px;
+  border-left: 2px solid var(--edge);
+  font-size: 12px;
+}
+.trace-event pre {
+  margin-top: 6px;
+  background: var(--input);
+  max-height: 200px;
+}
+.trace-event.bad {
+  border-color: var(--red);
+}
+.trace-event.bad pre {
+  color: var(--red);
+}
+@media (max-width: 1100px) {
+  .plots,
+  .trend-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plots .plot {
+    max-width: 620px;
+  }
+}
+@media (max-width: 690px) {
+  .compare-pick {
+    gap: 8px;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+  .compare-pick > .icon {
+    grid-row: 1;
+    grid-column: 3;
+  }
+  .compare-pick select,
+  .compare-pick .sub {
+    grid-column: 1/-1;
+    text-align: left;
+  }
+  .plot-card {
+    padding: 14px;
+  }
+  .plot-card .panel-head {
+    gap: 8px;
+  }
+  .plot-card .plot-scroll {
+    margin: 0 -4px;
+  }
+  .plot-card small {
+    font-size: 12px;
+  }
+  .plots,
+  .trend-grid {
+    gap: 14px;
+  }
+  .tabs.detail-tabs {
+    gap: 10px;
+  }
+  .tabs.detail-tabs button {
+    font-size: 12px;
+  }
+  .bottom-nav .compare {
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 690px) {
+  .split .diff-line {
+    font-size: 11px;
+    gap: 4px;
+    padding-inline: 3px;
+  }
+  .split .diff-line b {
+    min-width: 1.5em;
+    font-size: 10px;
+  }
+  .plot text {
+    font-size: 14px;
   }
 }

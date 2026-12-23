@@ -41,7 +41,8 @@ from ez_bench.models import (
     utc_now_iso,
 )
 from ez_bench.proxy import MeteringProxyServer, TrialProxyRoute
-from ez_bench.redaction import redact_text
+from ez_bench.redaction import credential_values, redact_text
+from ez_bench.stats import complete_metering
 from ez_bench.storage import BenchStore
 from ez_bench.telemetry.result import finalize_trial, publish_evidence
 
@@ -174,6 +175,10 @@ async def execute_trial_harbor(
         return store.upsert_trial(trial)
     if native.api_key:
         extra_secrets = (*extra_secrets, native.api_key)
+    opaque = credential_values(native.config)
+    if native.auth:
+        opaque += credential_values(native.auth[1])
+    extra_secrets = tuple(dict.fromkeys((*extra_secrets, *opaque)))
     if proxy is not None and guardrails.use_metering_proxy and native.upstream:
         inject_headers: dict[str, str] = {}
         if native.api_key:
@@ -300,8 +305,12 @@ async def execute_trial_harbor(
         if summary and summary.get("model_mismatch"):
             trial.warnings.append("모델 고정 위반 · 다른 모델 요청이 감지됐습니다.")
             trial.telemetry_status = "partial"
-        if guardrails.strict_metering and not trial.metrics.measured_requests:
-            trial.warnings.append("엄격 계측 · 요청 미관측으로 효율성 비교에서 제외")
+        if trial.metrics.measured_requests and not complete_metering(trial):
+            if trial.telemetry_status == "complete":
+                trial.telemetry_status = "partial"
+            trial.warnings.append("계측 일부 누락 · 생성 요청과 TTFT·사용량 표본 또는 속도를 확인하세요.")
+        if guardrails.strict_metering and not complete_metering(trial):
+            trial.warnings.append("엄격 계측 · 효율성 비교에서 제외")
         if trial.metrics.turns >= guardrails.max_turns:
             trial.warnings.append("관측 턴 수가 경고 기준에 도달했습니다.")
         if trial.metrics.total_tokens >= guardrails.max_tokens:
@@ -375,7 +384,7 @@ async def execute_trial_mock(
     turns = 3 + (seed[2] % 9)
     tool_calls = turns * 2
     edit_calls = 1 + (seed[3] % 4)
-    edit_errors = 0 if passed else (1 + (seed[4] % 2))
+    edit_errors = 0 if passed else min(edit_calls, 1 + (seed[4] % 2))
     tool_errors = edit_errors
     in_tok = 6_000 + turns * 1_400 + (sys_tax // 4)
     out_tok = 900 + turns * 280
@@ -389,7 +398,7 @@ async def execute_trial_mock(
         duration_sec=dur,
         ttft_ms=ttft,
         tokens_per_sec=tps,
-        input_tokens=in_tok,
+        input_tokens=in_tok - int(in_tok * 0.45),
         output_tokens=out_tok,
         cached_tokens=int(in_tok * 0.45),
         total_tokens=in_tok + out_tok,
@@ -427,21 +436,24 @@ async def execute_trial_mock(
         f"+# {target.harness.value} ({target.model}) mock patch for {trial.task_id}\n"
     )
     trial.finished_at = utc_now_iso()
-    trial.trace_path = store.write_trace_events(
-        trial.run_id,
-        trial.id,
-        [
-            {
-                "type": "step_start",
-                "harness": target.harness.value,
-                "model": target.model,
-                "task": trial.task_id,
-            },
-            {"type": "tool_result", "tool": "edit", "isError": bool(edit_errors)},
-            {"type": "verifier", "passed": passed, "reward": metrics.reward},
-        ],
-        attempt=trial.attempt,
-    )
+    trial.diff_status = "simulated"
+    events = []
+    for turn in range(1, turns + 1):
+        events.append({"type": "turn_start", "turn": turn})
+        for call in range((turn - 1) * 2, turn * 2):
+            tool = "edit" if call < edit_calls else "read"
+            events.append(
+                {
+                    "type": "tool_result",
+                    "turn": turn,
+                    "tool": tool,
+                    "isError": call < edit_errors,
+                    "detail": "Mock edit failed" if call < edit_errors else "Mock tool completed",
+                }
+            )
+        events.append({"type": "turn_end", "turn": turn})
+    events.append({"type": "verifier", "passed": passed, "reward": metrics.reward})
+    trial.trace_path = store.write_trace_events(trial.run_id, trial.id, events, attempt=trial.attempt)
     return store.upsert_trial(trial)
 
 
