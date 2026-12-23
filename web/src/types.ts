@@ -386,10 +386,29 @@ export interface UsageMetrics {
   >;
 }
 
+export type UsageGroup = UsageMetrics & {
+  key: string;
+  label: string;
+  providerId?: string;
+  modelId?: string;
+  launch?: {
+    status: string;
+    target_id?: string;
+    model?: string;
+    thinking?: string | null;
+  };
+  benchmarks?: LatestResult[];
+};
+
+export interface Mapping {
+  provider_id: string;
+  target_id: string;
+}
+
 export interface UsageResponse {
   range: { from: string; to: string; tz: string; by: string };
-  groups: (UsageMetrics & { key: string; label: string })[];
-  buckets: (UsageMetrics & { date: string })[];
+  groups: UsageGroup[];
+  buckets: (UsageMetrics & { date: string; groups: UsageGroup[] })[];
   totals: UsageMetrics;
   previous: UsageMetrics;
   coverage: Partial<

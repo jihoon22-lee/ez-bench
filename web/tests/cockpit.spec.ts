@@ -514,3 +514,177 @@ test("느린 연동 목록이 독립 실행 설정을 막지 않음", async ({ p
     resume();
   }
 });
+
+test("조합별 실사용·벤치와 수동 매핑, 쌍 필터", async ({ page }) => {
+  const model = "lab/테스트 모델/A+#";
+  const seen: string[] = [];
+  await page.route("**/api/ez-code/usage?*", async (route) => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const data = await response.json();
+    if (url.searchParams.get("by") === "provider_model") {
+      seen.push(url.search);
+      for (const g of data.groups)
+        if (g.providerId === "pi" && g.modelId === model)
+          g.benchmarks = [
+            {
+              run_id: "run-sample",
+              finished_at: "2026-01-01T00:00:00+00:00",
+              harness: "pi",
+              profile: "stock",
+              thinking: data.benchmark_filter.thinking,
+              benchmark_id: "ez-sanity",
+              dataset_version: "1.0",
+              provider_version: "1.2.0",
+              harness_versions: ["0.0.0"],
+              version_status: "unknown",
+              task_count: 3,
+              repeats: 1,
+              evaluated_trials: 3,
+              infra_error_trials: 0,
+              pass_rate: 0,
+              avg_tokens_per_sec: 15.5,
+              avg_ttft_ms: 572,
+              tokens_per_solved: null,
+              warnings: ["small_sample", "version_unknown"],
+            },
+          ];
+    }
+    await route.fulfill({ json: data });
+  });
+  await page.goto("/#/usage");
+  await page.getByRole("button", { name: "조합별" }).press("Enter");
+  await expect(page.locator(".usage-pair")).toHaveCount(3);
+  await expect(
+    page.getByText("알 수 없는 모델", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("27 추정", { exact: true })).toBeVisible();
+  await expect(page.getByText("통과율 0%", { exact: true })).toBeVisible();
+  await page
+    .locator(".usage-pair")
+    .first()
+    .evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await capture(page, "usage-pairs");
+  expect(seen.length).toBe(1);
+  await page.getByText(/과거 Provider 수동 매핑/).click();
+  await page.getByLabel("과거 Provider ID").fill("previous-pi");
+  await page.getByLabel("이동할 타깃").selectOption("ezcode:pi");
+  await page.getByRole("button", { name: "매핑 추가" }).press("Enter");
+  const remove = page.getByRole("button", { name: "previous-pi 매핑 해제" });
+  await expect(remove).toBeVisible();
+  await capture(page, "usage-mapping");
+  await expect(page.getByText(/수동 매핑 → ezcode:pi/)).toBeVisible();
+  await remove.click();
+  await expect(remove).toHaveCount(0);
+  const form = page.locator("form").filter({ hasText: "조건 적용" });
+  await form.getByLabel("Provider ID").fill("pi");
+  const apply = form.getByRole("button", { name: "조건 적용" });
+  await expect(apply).toBeDisabled();
+  await form.getByLabel("모델 ID").fill(model);
+  await form.getByLabel("벤치 추론 강도").fill("high");
+  await apply.click();
+  await expect(page.locator(".usage-pair")).toHaveCount(1);
+  const link = page.getByRole("link", { name: "실행 설정", exact: true });
+  await expect(link).toHaveAttribute(
+    "href",
+    "#/new?" +
+      new URLSearchParams({ target: "ezcode:pi", model, thinking: "high" }),
+  );
+  await form.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await capture(page, "usage-filter");
+  await link.click();
+  await expect(page.getByLabel("추론 강도", { exact: true })).toHaveValue(
+    "high",
+  );
+});
+
+test("실행 링크는 카탈로그를 기다리고 해시 변경을 다시 검증한다", async ({
+  page,
+}) => {
+  const model = "lab/테스트 모델/A+#";
+  const link =
+    "#/new?" +
+    new URLSearchParams({ target: "ezcode:pi", model, thinking: "high" });
+  let starts = 0;
+  page.on("request", (r) => {
+    if (new URL(r.url()).pathname === "/api/runs" && r.method() === "POST")
+      starts++;
+  });
+  await page.route("**/api/targets?*", async (route) => {
+    if (
+      new URL(route.request().url()).searchParams.get("independent") !== "true"
+    )
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    return route.continue();
+  });
+  await page.goto("/" + link);
+  await expect(page.locator(".pick.selected")).toHaveCount(1);
+  await expect(page.locator(".pick.selected")).toContainText(model);
+  await expect(page.getByLabel("추론 강도", { exact: true })).toHaveValue(
+    "high",
+  );
+  await expect(
+    page.getByRole("combobox", { name: "프로필", exact: true }),
+  ).toHaveValue("stock");
+  await page
+    .locator(".pick.selected")
+    .evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await capture(page, "launch-link");
+  await page.getByRole("button", { name: "실행 확인", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("실모델 실행 확인");
+  await page.keyboard.press("Escape");
+  await page.goto("/" + link.replace("high", "low"));
+  await expect(page.getByLabel("추론 강도", { exact: true })).toHaveValue(
+    "low",
+  );
+  await page.goto("/" + link + "&model=wrong");
+  await expect(page.getByRole("alert")).toContainText("중복");
+  await expect(
+    page.getByRole("button", { name: "실행 확인", exact: true }),
+  ).toHaveCount(0);
+  await capture(page, "launch-rejected");
+  await page.goto("/" + link.replace("high", "unsupported"));
+  await expect(page.getByRole("alert")).toContainText("추론 강도");
+  expect(starts).toBe(0);
+});
+
+test("구형 사용량에서는 기존 두 차원만 제공하고 독립 모델 직접 입력 유지", async ({
+  page,
+}) => {
+  await page.route("**/api/targets?*", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.ez_code_daemon.features = ["usage-ledger", "usage-performance-v1"];
+    await route.fulfill({ json: data });
+  });
+  const id = "synthetic-independent";
+  const response = await page.request.post("/api/targets", {
+    data: {
+      id,
+      name: "독립 예제",
+      model: "demo/base",
+      harness: "pi",
+      executable: "/bin/true",
+    },
+  });
+  expect(response.ok()).toBeTruthy();
+  try {
+    await page.goto("/#/usage");
+    await expect(page.getByText("Provider별 사용량")).toBeVisible();
+    await expect(page.getByRole("button", { name: "조합별" })).toHaveCount(0);
+    await page.getByRole("button", { name: "모델별" }).click();
+    await expect(page.getByText("모델별 사용량")).toBeVisible();
+    await page.goto("/#/new?target=" + id + "&model=demo%2Fcustom");
+    await expect(page.getByRole("alert")).toContainText(
+      "등록되어 있지 않습니다",
+    );
+    await page.goto("/#/new?target=" + id + "&model=demo%2Fbase");
+    const input = page.getByLabel("모델 직접 입력");
+    await input.fill("demo/custom");
+    await input.press("Enter");
+    await expect(page.locator(".pick.selected")).toContainText("demo/custom");
+  } finally {
+    await page.goto("about:blank");
+    expect((await page.request.delete("/api/targets/" + id)).ok()).toBeTruthy();
+  }
+});

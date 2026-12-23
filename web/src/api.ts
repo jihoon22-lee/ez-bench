@@ -1,6 +1,7 @@
 import type {
   BenchmarkSpec,
   LatestResult,
+  Mapping,
   ComparisonMatrix,
   CrossRun,
   HealthInfo,
@@ -53,6 +54,14 @@ export const api = {
   targets: (probe = false, independent = false) =>
     request<TargetsResponse>(
       "/targets?" + qs({ probe_models: probe, independent }),
+    ),
+  mappings: () => request<{ mappings: Mapping[] }>("/ez-code/mappings"),
+  addMapping: (item: Mapping) =>
+    post<{ mappings: Mapping[] }>("/ez-code/mappings", item),
+  removeMapping: (provider_id: string) =>
+    request<{ mappings: Mapping[] }>(
+      "/ez-code/mappings?" + qs({ provider_id }),
+      { method: "DELETE" },
     ),
   usage: (params: object) =>
     request<UsageResponse>("/ez-code/usage?" + qs(params)),

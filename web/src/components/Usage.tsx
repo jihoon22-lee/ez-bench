@@ -14,6 +14,7 @@ import {
 } from "../lib";
 import type { TargetSpec, UsageMetrics, UsageResponse } from "../types";
 import { Alert, Empty, Loading, Metric, Panel, Title } from "./UI";
+import { ProviderMappings, UsagePairs } from "./UsagePairs";
 
 const cost = (metric: UsageMetrics) =>
   metric.pricedTurns && metric.cost != null
@@ -90,68 +91,79 @@ function UsageDetails({
           <Empty>이 기간에 수집된 사용량이 없습니다.</Empty>
         )}
       </Panel>
-      <Panel
-        title={byModel ? "모델별 사용량" : "Provider별 사용량"}
-        meta={<span className="sub">{decimal(data.groups.length)}개 그룹</span>}
-      >
-        {data.groups.length ? (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>{byModel ? "모델" : "Provider"}</th>
-                  <th>턴</th>
-                  <th>토큰</th>
-                  <th>실측 턴</th>
-                  <th>TTFT (ms)</th>
-                  <th>TTFA (ms)</th>
-                  <th>tok/s</th>
-                  <th>비용</th>
-                  <th>벤치마크</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.groups.map((g, i) => {
-                  const pairs = targetsBySource(targets).filter(
-                    (t) =>
-                      t.linked &&
-                      (byModel
-                        ? targetModels(t).includes(g.key)
-                        : t.ez_code_provider_id === g.key),
-                  );
-                  const link =
-                    pairs.length === 1
-                      ? launchUrl(pairs[0].id, byModel ? g.key : undefined)
+      {range.by === "provider_model" ? (
+        <UsagePairs groups={data.groups} />
+      ) : (
+        <Panel
+          title={byModel ? "모델별 사용량" : "Provider별 사용량"}
+          meta={
+            <span className="sub">{decimal(data.groups.length)}개 그룹</span>
+          }
+        >
+          {data.groups.length ? (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{byModel ? "모델" : "Provider"}</th>
+                    <th>턴</th>
+                    <th>토큰</th>
+                    <th>실측 턴</th>
+                    <th>TTFT (ms)</th>
+                    <th>TTFA (ms)</th>
+                    <th>tok/s</th>
+                    <th>비용</th>
+                    <th>벤치마크</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.groups.map((g, i) => {
+                    const pairs = targetsBySource(targets).filter(
+                      (t) =>
+                        t.linked &&
+                        t.id.startsWith("ezcode:") &&
+                        (byModel
+                          ? targetModels(t).includes(g.key)
+                          : t.ez_code_provider_id === g.key),
+                    );
+                    const launch =
+                      pairs.length === 1 &&
+                      (byModel || pairs[0].model !== "default");
+                    const link = launch
+                      ? launchUrl(pairs[0].id, byModel ? g.key : pairs[0].model)
                       : "#/targets?" + qs({ model: g.key });
-                  return (
-                    <tr key={g.key + i}>
-                      <td>
-                        <strong>{g.label || g.key}</strong>
-                        {g.label && g.label !== g.key && <small>{g.key}</small>}
-                      </td>
-                      <td>{decimal(g.turns)}</td>
-                      <td>{decimal(g.total)}</td>
-                      <td>{decimal(g.performance.timedTurns)}</td>
-                      <td>{decimal(g.performance.avgTtftMs)}</td>
-                      <td>{decimal(g.performance.avgTtfaMs)}</td>
-                      <td>{speed(g)}</td>
-                      <td>{cost(g)}</td>
-                      <td>
-                        <a href={link} className="text-link">
-                          {pairs.length === 1 ? "실행 설정" : "타깃 찾기"}
-                          <ArrowRight size={14} />
-                        </a>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <Empty>선택한 기준의 집계가 없습니다.</Empty>
-        )}
-      </Panel>
+                    return (
+                      <tr key={g.key + i}>
+                        <td>
+                          <strong>{g.label || g.key}</strong>
+                          {g.label && g.label !== g.key && (
+                            <small>{g.key}</small>
+                          )}
+                        </td>
+                        <td>{decimal(g.turns)}</td>
+                        <td>{decimal(g.total)}</td>
+                        <td>{decimal(g.performance.timedTurns)}</td>
+                        <td>{decimal(g.performance.avgTtftMs)}</td>
+                        <td>{decimal(g.performance.avgTtfaMs)}</td>
+                        <td>{speed(g)}</td>
+                        <td>{cost(g)}</td>
+                        <td>
+                          <a href={link} className="text-link">
+                            {launch ? "실행 설정" : "타깃 찾기"}
+                            <ArrowRight size={14} />
+                          </a>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <Empty>선택한 기준의 집계가 없습니다.</Empty>
+          )}
+        </Panel>
+      )}
       <Panel title="계측 범위">
         <div className="form-row">
           <dl>
@@ -200,12 +212,26 @@ function UsageDetails({
 export function Usage() {
   const catalog = useCatalog();
   const daemon = catalog.data?.ez_code_daemon;
-  const [by, setBy] = useState("provider");
+  const paired = daemon?.features.includes("usage-provider-model-v1") ?? false;
+  const [dimension, setBy] = useState("provider");
+  const by = !paired && dimension === "provider_model" ? "provider" : dimension;
+  const [pid, setPid] = useState("");
+  const [model, setModel] = useState("");
+  const incomplete = !!(pid || model) && (!pid.trim() || !model.trim());
+  const [filters, setFilters] = useState<Record<string, string>>({});
+  const hints = useQuery({
+    queryKey: ["mappings"],
+    queryFn: api.mappings,
+    retry: false,
+  });
   const [days, setDays] = useState("7");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [tz, setTz] = useState("Asia/Seoul");
-  const params = days === "custom" ? { from, to, by, tz } : { days, by, tz };
+  const params = {
+    ...(days === "custom" ? { from, to, by, tz } : { days, by, tz }),
+    ...(by === "provider_model" ? filters : {}),
+  };
   const ready = days !== "custom" || !!(from && to);
   const usage = useQuery({
     queryKey: ["usage", params],
@@ -215,6 +241,7 @@ export function Usage() {
   });
   const refresh = async () => {
     const current = await catalog.refetch();
+    await hints.refetch();
     if (ready && current.data?.ez_code_daemon.connected) await usage.refetch();
   };
   return (
@@ -287,6 +314,14 @@ export function Usage() {
         </small>
         <Alert tone="warn">{daemon?.error}</Alert>
       </Panel>
+      <Alert>{hints.error?.message}</Alert>
+      {hints.data && (
+        <ProviderMappings
+          targets={catalog.data?.targets ?? []}
+          rows={hints.data.mappings}
+          groups={usage.data?.groups ?? []}
+        />
+      )}
       {catalog.isPending ? (
         <Loading />
       ) : !daemon?.connected ? (
@@ -303,6 +338,7 @@ export function Usage() {
               {[
                 ["provider", "Provider별"],
                 ["model", "모델별"],
+                ...(paired ? [["provider_model", "조합별"]] : []),
               ].map(([key, name]) => (
                 <button
                   aria-pressed={by === key}
@@ -359,6 +395,82 @@ export function Usage() {
                 />
               </label>
             </div>
+          )}
+          {by === "provider_model" && (
+            <Panel title="실사용과 벤치 조회 조건">
+              <form
+                className="stack tight latest-search"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (incomplete) return;
+                  const next = Object.fromEntries(
+                    new FormData(e.currentTarget),
+                  ) as Record<string, string>;
+                  if (JSON.stringify(next) === JSON.stringify(filters))
+                    void usage.refetch();
+                  else setFilters(next);
+                }}
+              >
+                <small className={incomplete ? "warn" : ""}>
+                  Provider ID와 모델 ID를 함께 입력하거나 둘 다 비워 두세요.
+                </small>
+                <div className="latest-filters">
+                  <label>
+                    Provider ID
+                    <input
+                      name="provider_id"
+                      value={pid}
+                      onChange={(e) => setPid(e.target.value)}
+                      placeholder="전체"
+                    />
+                  </label>
+                  <label>
+                    모델 ID
+                    <input
+                      name="model_id"
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder="전체"
+                    />
+                  </label>
+                  <label>
+                    벤치 추론 강도
+                    <input
+                      name="thinking"
+                      defaultValue={filters.thinking}
+                      placeholder="네이티브 기본"
+                    />
+                  </label>
+                  <label>
+                    벤치 프로필
+                    <select name="profile" defaultValue={filters.profile}>
+                      <option>stock</option>
+                      <option>user</option>
+                    </select>
+                  </label>
+                  <label>
+                    벤치마크 ID
+                    <input
+                      name="benchmark_id"
+                      defaultValue={filters.benchmark_id}
+                      placeholder="전체"
+                    />
+                  </label>
+                  <div className="row end">
+                    <button
+                      className="primary"
+                      disabled={usage.isFetching || incomplete}
+                    >
+                      조건 적용
+                    </button>
+                  </div>
+                </div>
+                <small>
+                  추론 강도·프로필·벤치마크는 실측 조회 조건입니다. 실행 링크는
+                  모델과 추론 강도만 전달하고 순정 프로필로 시작합니다.
+                </small>
+              </form>
+            </Panel>
           )}
           <Alert>{usage.error?.message}</Alert>
           {usage.isFetching && <Loading />}

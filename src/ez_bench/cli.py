@@ -18,7 +18,8 @@ from ez_bench.artifacts.bundle import preflight
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
 from ez_bench.config import BenchPaths
 from ez_bench.ez_code_loader import discover_all_targets, link_target, load_yaml_targets, save_yaml_targets
-from ez_bench.integrations.ez_code.client import EzCodeClient
+from ez_bench.integrations.ez_code.mappings import change_mapping, mappings
+from ez_bench.integrations.ez_code.usage import usage_summary
 from ez_bench.models import (
     ExecutionMode,
     GuardrailConfig,
@@ -48,6 +49,8 @@ app.add_typer(results_app, name="results")
 
 ez_app = typer.Typer(help="Read-only ez-code catalog and real-world aggregates.")
 app.add_typer(ez_app, name="ez-code")
+mapping_app = typer.Typer(help="Local navigation hints for historical Provider IDs.")
+ez_app.add_typer(mapping_app, name="mappings")
 app.add_typer(targets_app, name="targets")
 app.add_typer(benchmarks_app, name="benchmarks")
 app.add_typer(bundle_app, name="bundle")
@@ -114,11 +117,65 @@ def cli_ez_usage(
     start: Annotated[str | None, typer.Option("--from")] = None,
     end: Annotated[str | None, typer.Option("--to")] = None,
     tz: str = "Asia/Seoul",
+    provider_id: str | None = None,
+    model_id: str | None = None,
+    thinking: str | None = None,
+    profile: ProfileMode = ProfileMode.STOCK,
+    benchmark_id: str | None = None,
 ) -> None:
+    """Compare aggregates using --by provider, model, or provider_model.
+
+    For provider_model, specify both --provider-id and --model-id or omit both.
+    """
     try:
-        _print_json(asyncio.run(EzCodeClient().usage(days=days, by=by, start=start, end=end, tz=tz)))
+        _print_json(
+            asyncio.run(
+                usage_summary(
+                    BenchPaths.resolve(),
+                    days=days,
+                    by=by,
+                    start=start,
+                    end=end,
+                    tz=tz,
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    thinking=thinking,
+                    profile=profile,
+                    benchmark_id=benchmark_id,
+                )
+            )
+        )
     except ValueError as exc:
         raise typer.BadParameter(redact_text(str(exc))) from exc
+
+
+def _mapping_command(provider_id: str | None = None, target_id: str | None = None):
+    paths = BenchPaths.resolve()
+    try:
+        targets = asyncio.run(discover_all_targets(paths))["targets"] if target_id is not None else None
+        rows = (
+            mappings(paths)
+            if provider_id is None
+            else change_mapping(paths, provider_id, target_id, targets=targets)
+        )
+        _print_json({"mappings": rows})
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+
+
+@mapping_app.command("list")
+def cli_mappings():
+    _mapping_command()
+
+
+@mapping_app.command("add")
+def cli_add_mapping(provider_id: str, target_id: str):
+    _mapping_command(provider_id, target_id)
+
+
+@mapping_app.command("remove")
+def cli_remove_mapping(provider_id: str):
+    _mapping_command(provider_id)
 
 
 @targets_app.command("link")
