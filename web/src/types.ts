@@ -168,6 +168,20 @@ export interface TrialMetrics {
 }
 
 export interface TrialRecord {
+  diagnostics: {
+    score: number | null;
+    agent_termination: string;
+    verifier_error: string | null;
+    input_tool: string | null;
+    build_failed: boolean;
+    submission_issue: string | null;
+    first_diagnostic: string;
+    provider_version: string | null;
+    version_status: "match" | "mismatch" | "unknown";
+    proxy_complete: boolean;
+    harness_complete: boolean;
+    warning_codes: string[];
+  } | null;
   metrics_version: number;
   task_timeout_sec: number | null;
   effective_timeout_sec: number | null;
@@ -241,6 +255,9 @@ export interface CellStats {
   ttft_trials: number;
   throughput_trials: number;
   complete_trials: number;
+  finished_trials: number;
+  proxy_complete_trials: number | null;
+  harness_complete_trials: number | null;
   http_requests: number;
   measured_requests: number;
   ttft_samples: number;

@@ -22,6 +22,7 @@ from ez_bench.models import (
     TrialStatus,
 )
 from ez_bench.server import create_app
+from ez_bench.telemetry.diagnostics import diagnose
 
 PROVIDERS = [
     {
@@ -129,7 +130,40 @@ async def seed(app):
             t.diff_status = "complete"
             if t.diff_excerpt:
                 t.diff_excerpt = "--- a/solution.py\n+++ b/solution.py\n@@ -1,2 +1,2 @@\n def solve(items):\n-    return len(items)\n+    return sum(items)\n"
+            if idx == 0 and t.task_id == trials[0].task_id:
+                t.telemetry_status = "partial"
+                t.harness_version = "1.2.0"
+                t.metrics.passed = t.harness != "omp"
+                t.metrics.reward = float(t.metrics.passed)
+                t.status = TrialStatus.PASSED
+                t.failure_category = type(t.failure_category).NONE
+                t.failure_reason = ""
+                if t.harness == "omp":
+                    t.status = TrialStatus.INFRA_ERROR
+                    t.verifier_status = "invalid"
+                    t.failure_category = type(t.failure_category).INFRA_VERIFIER
+                    t.failure_reason = t.termination_reason = "RewardFileNotFoundError"
+                    t.verifier_output = "solution.cpp:17:9: error: expected expression\nmake: build stopped"
+                elif t.harness == "opencode":
+                    t.termination_reason = "nonzero_exit"
+                    t.warnings = ["Cancelled a request for input this run cannot answer: Web Search"]
+                else:
+                    t.harness_version = "0.0.0"
+                    t.telemetry_status = "complete"
+                t.diagnostics = diagnose(t, "1.2.0", input_required=t.harness == "opencode")
+            elif idx == 0 and t.harness == "omp":
+                # Historical v2 projection: only the end of the verifier log survived.
+                t.diagnostics = None
+                t.status = TrialStatus.INFRA_ERROR
+                t.metrics.passed = False
+                t.metrics.reward = 0
+                t.verifier_status = "invalid"
+                t.failure_category = type(t.failure_category).INFRA_VERIFIER
+                t.failure_reason = t.verifier_output = "CMake build failed"
+                t.termination_reason = "RewardFileNotFoundError"
             store.upsert_trial(t)
+        if idx == 0:
+            store.recompute_run_counts(run.id)
         if idx == 3:
             # Restore three in-flight samples for timer and stage checks.
             now = datetime.now(UTC)

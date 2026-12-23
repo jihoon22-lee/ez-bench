@@ -89,6 +89,13 @@ test("실행 검색, 트라이얼 필터, 시도와 나란히 보기", async ({ 
   await page.locator(".run-link").first().click();
   await expect(page.getByText("모델 × 하네스")).toBeVisible();
   await capture(page, "metrics");
+  const coverage = page.getByRole("columnheader", {
+    name: "프록시 완전 / 종료",
+  });
+  await coverage.evaluate((el) =>
+    el.scrollIntoView({ block: "center", inline: "center" }),
+  );
+  await capture(page, "diagnostics-coverage");
   await page.getByRole("link", { name: "트라이얼", exact: true }).click();
   await page.getByLabel("타깃 필터").selectOption("example-pi");
   await expect(page.locator("tbody tr")).toHaveCount(10);
@@ -306,4 +313,53 @@ test("실행 간 공통 과제, 조건별 추이와 오프라인 리포트", asy
   await expect(page.locator("svg.plot")).toHaveCount(7);
   await expect(page.getByText("실패 분류", { exact: true })).toBeVisible();
   await capture(page, "offline-report");
+});
+
+test("채점 무효와 제출 오류, 통과 경고, 버전 미확인", async ({ page }) => {
+  await page.goto("/#/runs");
+  await page.getByLabel("실행 검색").fill("어댑터 연결 점검");
+  await expect(page.locator(".run-row")).toHaveCount(1);
+  await page.locator(".run-link").first().click();
+  await expect(
+    page.getByRole("button", { name: "재분석본 만들기" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "트라이얼", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  for (const target of ["omp", "opencode", "pi"]) {
+    await page.getByLabel("타깃 필터").selectOption("example-" + target);
+    const first = page.locator("tbody tr").first();
+    await expect(first).toContainText("경고");
+    await first.locator("button.link").press("Enter");
+    await expect(dialog.getByText("유효 점수")).toBeVisible();
+    if (target === "omp") {
+      await expect(dialog).toContainText("RewardFileNotFoundError");
+      await expect(dialog).toContainText("solution.cpp:17:9");
+      await dialog.getByRole("button", { name: "채점 로그" }).click();
+      await expect(dialog).toContainText("make: build stopped");
+    } else if (target === "opencode") {
+      await expect(dialog.locator(".badge.passed")).toBeVisible();
+      await expect(dialog).toContainText("Web Search 승인 필요");
+      await expect(dialog).toContainText("nonzero_exit");
+    } else {
+      await expect(dialog).toContainText("0.0.0 · 미확인");
+      await expect(dialog).toContainText("1.2.0");
+    }
+    await capture(page, "diagnostics-" + target);
+    await page.keyboard.press("Escape");
+  }
+  await page.getByRole("button", { name: "재분석본 만들기" }).click();
+  await expect(page.getByRole("link", { name: "원본 열기" })).toBeVisible();
+  const id = new URL(page.url()).hash.split("/")[2];
+  expect(id).toMatch(/^analysis-/);
+  try {
+    await page.getByRole("link", { name: "트라이얼", exact: true }).click();
+    await page.getByLabel("타깃 필터").selectOption("example-omp");
+    await page.locator("tbody tr").nth(1).locator("button.link").click();
+    await expect(dialog).toContainText("빌드 실패 · 원인 미상");
+    await expect(dialog).not.toContainText("컴파일 오류");
+    await capture(page, "diagnostics-replay");
+  } finally {
+    await page.goto("about:blank");
+    expect((await page.request.delete("/api/runs/" + id)).ok()).toBeTruthy();
+  }
 });

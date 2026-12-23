@@ -27,7 +27,13 @@ from ez_bench.storage import BenchStore
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker not available")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tail", "reason"), [("", "completed"), ("exit 7", "nonzero_exit"), ("sleep 30", "agent_timeout")]
+    ("tail", "reason"),
+    [
+        ("", "completed"),
+        ("exit 7", "nonzero_exit"),
+        ("sleep 30", "agent_timeout"),
+        ("", "RewardFileNotFoundError"),
+    ],
 )
 async def test_harbor_offline_agent_real_docker_roundtrip(
     tmp_path: Path, monkeypatch, tail: str, reason: str
@@ -37,6 +43,13 @@ async def test_harbor_offline_agent_real_docker_roundtrip(
     try:
         tasks = discover_cached_tasks(paths, "ez-sanity")
         task_dir = next(t for t in tasks if t.name == "sanity-01-fix-parser")
+
+        missing_reward = reason == "RewardFileNotFoundError"
+        if missing_reward:
+            (task_dir / "tests/test.sh").write_text(
+                "#!/bin/bash\necho 'answer.cpp:12:7: error: missing expression' >&2\n"
+                "echo 'CMake build failed' >&2\nexit 1\n"
+            )
 
         # Create a fake offline CLI binary that mimics opencode headless JSON output & solves calc.py
         fake_cli = tmp_path / "fake-opencode"
@@ -65,6 +78,8 @@ async def test_harbor_offline_agent_real_docker_roundtrip(
             encoding="utf-8",
         )
         with fake_cli.open("a") as stream:
+            if reason == "nonzero_exit":
+                stream.write("echo 'Cancelled a request for input this run cannot answer: Web Search'\n")
             stream.write('echo "error-free: $MOCK_API_KEY"\n' + tail + "\n")
         monkeypatch.setenv("MOCK_API_KEY", "synthetic-fixture-secret")
         fake_cli.chmod(0o755)
@@ -110,6 +125,14 @@ async def test_harbor_offline_agent_real_docker_roundtrip(
             pin_single_model=True,
         )
 
+        if missing_reward:
+            assert res.status == TrialStatus.INFRA_ERROR and res.failure_category == "infra_verifier"
+            assert res.diagnostics.verifier_error == reason and res.diagnostics.score is None
+            assert res.diagnostics.submission_issue == "compile_error"
+            assert "12:7" in res.diagnostics.first_diagnostic
+            return
+        if reason == "nonzero_exit":
+            assert {"input_required", "nonzero_exit"} <= set(res.diagnostics.warning_codes)
         assert res.status == TrialStatus.PASSED, f"Expected PASSED, got {res.status}: {res.failure_reason}"
         assert res.termination_reason == reason, res.warnings
         assert res.verifier_status == "valid"
@@ -223,7 +246,9 @@ print('{"type":"turn_end"}')
             paths=paths,
             store=store,
             proxy=proxy,
-            guardrails=GuardrailConfig(task_timeout_sec=30, strict_metering=True, block_container_internet=offline),
+            guardrails=GuardrailConfig(
+                task_timeout_sec=30, strict_metering=True, block_container_internet=offline
+            ),
             profile_mode=ProfileMode.STOCK,
             thinking_level=None,
             pin_single_model=True,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -267,6 +267,23 @@ class TrialMetrics(BaseModel):
     metering_source: str = "harness_json"  # proxy | harness_json | hybrid
 
 
+class TrialDiagnostics(BaseModel):
+    """Optional evidence, absent from original records created before B1."""
+
+    score: float | None
+    agent_termination: str
+    verifier_error: Literal["RewardFileNotFoundError"] | None = None
+    input_tool: Literal["Web Search"] | None = None
+    build_failed: bool
+    submission_issue: Literal["compile_error"] | None = None
+    first_diagnostic: str = ""
+    provider_version: str | None = None
+    version_status: Literal["match", "mismatch", "unknown"]
+    proxy_complete: bool
+    harness_complete: bool
+    warning_codes: list[str]
+
+
 class TrialRecord(BaseModel):
     """Persistent state of a single (target, benchmark, task, repeat) execution."""
 
@@ -303,6 +320,7 @@ class TrialRecord(BaseModel):
     trace_path: str | None = None
     diff_excerpt: str = ""
     verifier_output: str = ""
+    diagnostics: TrialDiagnostics | None = None
     started_at: str | None = None
     finished_at: str | None = None
     updated_at: str = Field(default_factory=utc_now_iso)
@@ -389,6 +407,9 @@ class CellStats(BaseModel):
     ttft_trials: int = 0
     throughput_trials: int = 0
     complete_trials: int = 0
+    finished_trials: int = 0
+    proxy_complete_trials: int | None = None
+    harness_complete_trials: int | None = None
     http_requests: int = 0
     measured_requests: int = 0
     ttft_samples: int = 0
