@@ -1,29 +1,52 @@
-# 사용자 단위 운영 배포
+# ez-bench v0.3.0 설치·전환·원복
 
-[서비스 예시](../examples/ez-bench.service)는 Linux 사용자 systemd에서 동작한다. 기본 주소는 `127.0.0.1:8785`다. 이 애플리케이션에는 사용자 인증 계층이 없으며 실행 API가 로컬 Docker와 데이터에 접근한다. 다른 장치에서 접속할 때는 신뢰하는 사설망으로 접근 범위를 제한한다.
+대시보드와 조회 API는 함께 설치된다. Python 3.12 이상과 `uv`를 사용하며 Harbor 실측에는 Docker와 로컬 하네스가 필요하다. ez-code 설치나 기동은 선택 사항이다. [서비스 예시](../examples/ez-bench.service)는 Linux 사용자 systemd에서 `127.0.0.1:8785`에 바인딩한다. 별도 인증 계층이 없으므로 실행 API와 기록을 신뢰할 수 있는 사용자에게만 허용한다.
 
-## 디렉터리
+## 설치 파일과 경로
 
-- `~/.local/share/ez-bench/releases/v0.2.0/`에 전체 릴리스 아카이브의 내용을 풀고 해당 버전의 `.venv`를 둔다.
-- `~/.local/share/ez-bench/current`는 활성 버전 디렉터리를 가리키는 심볼릭 링크다.
-- DB, 캐시, 트레이스와 설정은 기존 경로를 유지한다. 버전 디렉터리를 바꿔도 그대로 사용할 수 있다.
+- 릴리스의 전체 아카이브 `ez-bench-v0.3.0.tar.gz`, wheel `ez_bench-0.3.0-py3-none-any.whl`, Python 소스 배포본 `ez_bench-0.3.0.tar.gz`와 `SHA256SUMS`를 한 디렉터리에 내려받고 `sha256sum -c SHA256SUMS`로 확인한다. 전체 아카이브에는 버전별 소스, 잠금 파일, 웹 번들 및 두 Python 배포본이 들어 있다.
+- 새 설치 디렉터리의 예는 `~/.local/share/ez-bench/releases/v0.3.0/`이다. 전체 아카이브의 최상위 디렉터리 안에 있는 내용을 여기에 풀고 포함된 wheel을 검증한 파일과 대조한다. 별도 가상환경을 사용하며 전역 도구와 사용자 하네스 프로필을 변경하지 않는다.
+- `~/.local/share/ez-bench/current`는 활성 버전 디렉터리를 가리킨다. 기존 DB·캐시·트레이스와 설정은 버전 디렉터리 밖에 유지한다. 기존 경로와 서비스 환경을 기록하되 인증값을 남기지 않는다.
 
-## 설치와 확인
-
-GitHub 릴리스에서 전체 아카이브와 `SHA256SUMS`를 내려받는다. 아카이브에 포함된 wheel도 릴리스의 체크섬과 대조한다. 새 버전의 디렉터리에서 다음 명령으로 잠긴 의존성과 배포본을 설치한다.
+새 디렉터리에서 잠긴 의존성과 wheel을 설치한다. 폐쇄망에서는 먼저 해당 플랫폼의 의존성을 로컬 캐시나 허용된 저장소에 준비한다.
 
 ```bash
 uv sync --frozen --no-dev --no-install-project
-uv pip install --python .venv/bin/python --no-deps dist/ez_bench-0.2.0-py3-none-any.whl
+uv pip install --python .venv/bin/python --no-deps dist/ez_bench-0.3.0-py3-none-any.whl
 .venv/bin/ez-bench --help
 ```
 
-실행 중인 서버와 다른 포트에서 임시 `EZ_BENCH_DATA_DIR`과 `EZ_BENCH_CONFIG_DIR`을 사용해 `/api/health`와 웹 자산을 확인한다. 운영 DB에 두 서버를 동시에 연결하지 않는다.
+## 운영과 분리한 사전 검사
 
-## 전환과 복구
+빈 임시 디렉터리와 사용하지 않는 루프백 포트를 준비한다. 아래 예시는 현재 셸에서만 설정한다. 설치 디렉터리에서 서버를 포그라운드에서 시작한다. 같은 운영 DB에 서버 두 개를 연결하지 않는다.
 
-- `ez-bench status`로 실행 중·대기 중·일시정지 상태의 작업을 확인한다. 실행 중인 작업이 있으면 정상 종료를 기다린다. 배포 직전에 포트와 프로세스 소유자를 다시 확인한다.
-- 이전 서버를 내린 뒤 SQLite의 온라인 백업 기능이나 `.backup`으로 DB를 별도 보존한다. WAL이 활성화된 파일은 DB 본체만 복사하면 최신 쓰기가 누락될 수 있다.
-- `current`를 새 버전으로 전환하고 사용자 서비스 파일을 `~/.config/systemd/user/ez-bench.service`에 둔다. ez-code 인스턴스를 선택할 때는 해당 서비스에만 `Environment=EZ_CODE_INSTANCE_ROOT=%h/.local/share/ez-code-dev`와 같이 설정한다. 키와 토큰은 유닛에 기록하지 않는다.
-- 처음 설치할 때는 `systemctl --user daemon-reload`와 `systemctl --user enable --now ez-bench.service`를 사용한다. 기존 서비스는 작업이 끝난 것을 확인한 뒤 재시작한다. `systemctl --user status ez-bench.service`, `/api/health`, `/api/runs`, `/api/ez-code/status`로 버전과 기록을 검증한다.
-- 문제가 있으면 새 실행을 시작하기 전에 서버를 내리고 `current`를 검증한 이전 버전으로 되돌린다. DB는 새 버전에서 쌓인 데이터까지 따로 보존하고 호환성을 확인한 뒤에만 복구한다. 프로필, 캐시와 트라이얼 원본은 그대로 둔다.
+```bash
+(
+  set -eu
+  root="$(mktemp -d)"
+  export HOME="$root" EZ_BENCH_DATA_DIR="$root/data" EZ_BENCH_CONFIG_DIR="$root/config"
+  export EZ_BENCH_EZ_CODE=off
+  .venv/bin/ez-bench results latest
+  .venv/bin/ez-bench serve --host 127.0.0.1 --port 18785
+)
+```
+
+다른 터미널에서 같은 포트의 다음 경로를 GET으로 확인한다. 검사를 마치면 시작한 임시 서버만 종료한다.
+
+- `/api/health`의 버전은 `0.3.0`이고 `/`에서 로컬 웹 자산을 읽을 수 있어야 한다.
+- `/api/ez-code/status`의 `transport`는 `disabled`다. `/api/targets?independent=true`에서 독립 타깃 목록을 확인할 수 있다. 등록된 타깃이 없어도 동작한다.
+- `/api/v1/results/latest`와 CLI 모두 빈 이력에서 `{"api_version":1,"results":[]}`를 반환한다. 모델 호출이나 실행 생성은 필요 없다.
+
+## 연동과 버전 호환
+
+- 기본값은 `EZ_BENCH_EZ_CODE=auto`다. 독립 사용만 원하면 해당 서비스와 CLI 프로세스에 각각 `EZ_BENCH_EZ_CODE=off`를 적용한다. 이때 연결 타깃의 새 실행·재개·재시도는 불가하고 저장된 결과와 독립 타깃은 유지된다. 이 설정은 모델 통신이나 컨테이너 인터넷 정책과 별개다.
+- 연동을 사용하는 경우 기존 인스턴스 선택을 유지한다. 카탈로그가 404·405를 반환하는 구버전만 기존 상태 조회로 전환한다. 조합 조회 기능이 없으면 Provider별·모델별 통계만 사용한다. 상대 서비스 장애는 독립 실행과 로컬 최신 결과 조회를 막지 않는다. [사용량과 매핑](usage-launch.md)은 별도 문서에 정리했다.
+- v0.2.0의 계측 v2 기록은 그대로 조회한다. [최신 결과](results-v1.md)는 저장된 근거로 경고를 계산하고 원본을 변경하지 않는다. 진단 사본은 명시적으로 재분석했을 때만 추가된다. 원본에 없던 실행 옵션과 잘린 로그는 복원할 수 없다.
+
+## 유휴 시 전환과 원복
+
+1. 기존 서비스의 데이터 경로에서 `ez-bench status --status running`, `--status queued`, `--status paused`를 각각 확인한다. 새 제출을 멈추고 진행 중이거나 대기 중인 작업이 있으면 전환을 미룬다. 포트·프로세스 소유자와 유휴 상태를 직전에 다시 확인한다.
+2. 대상 서비스만 정상 종료한다. 기존 `current` 대상과 서비스 정의, 설정 디렉터리와 매핑, 트레이스 및 트라이얼 원본을 보존한다. DB는 SQLite 온라인 백업 또는 `.backup`으로 별도 보존하고 복사본의 무결성을 확인한다. WAL 사용 중 DB 본체만 복사하면 최신 쓰기가 누락될 수 있다.
+3. `current`를 새 디렉터리로 원자적으로 교체한다. 기존 서비스의 포트와 접근 범위를 유지해 시작한다. 최초 설치라면 서비스 예시를 검토하고 사용자 단위로 등록한다. 키와 토큰을 유닛에 쓰지 않는다.
+4. 새 제출을 받기 전에 서비스 상태와 버전, 기존 실행 건수, 선택한 이전 실행의 점수와 진단, 최신 결과, 연동 상태를 읽기 전용으로 대조한다. 등록 버전과 실행 버전의 불일치, `0.0.0` 미확인, 무효 채점과 미계측을 구분한다. 연결을 확인하려고 실제 모델을 호출하거나 매핑을 추가할 필요가 없다.
+5. 문제가 있으면 신규 제출을 차단하고 유휴 상태에서 새 서비스만 내린다. 새 버전에서 생긴 기록과 설정을 별도로 보존한다. 이전 `current` 대상·서비스 설정으로 되돌리고, 이전 버전의 읽기·쓰기 호환성을 확인할 수 없으면 전환 전 DB와 설정 백업의 복사본을 사용한다. 새 기록을 덮어쓰거나 서로 다른 시점의 DB와 WAL을 섞지 않는다. 이전 버전에서 지원되는 상태·이력 조회로 복구를 확인한다. v0.2.0에서는 최신 결과 API와 명시적 연동 끄기를 기대할 수 없다.
