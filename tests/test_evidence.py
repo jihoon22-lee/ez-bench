@@ -4,8 +4,11 @@ import json
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
 from ez_bench.analysis.replay import reanalyze
+from ez_bench.cli import app as cli
 from ez_bench.config import BenchPaths
 from ez_bench.failure_classifier import classify_trial_failure
 from ez_bench.models import (
@@ -13,14 +16,18 @@ from ez_bench.models import (
     HarnessKind,
     RunRecord,
     RunStatus,
+    TargetSpec,
     TrialMetrics,
     TrialRecord,
     TrialStatus,
 )
 from ez_bench.redaction import redact_obj
+from ez_bench.report import render_static_html_report
+from ez_bench.server import create_app
+from ez_bench.stats import build_comparison_matrix, complete_metering
 from ez_bench.storage import BenchStore
 from ez_bench.telemetry.parser import parse_harness_jsonl
-from ez_bench.telemetry.result import finalize_trial
+from ez_bench.telemetry.result import finalize_trial, publish_evidence
 
 
 def stream(events):
@@ -241,3 +248,197 @@ def test_interactive_tool_and_verifier_setup_are_both_preserved(tmp_path):
     t = trial()
     finalize_trial(t, tmp_path, {"verifier_result": {"rewards": {"reward": 0}}}, duration=10, max_turns=60)
     assert t.failure_reason == "AssertionError: output type mismatch"
+
+
+def proxy_summary(n=1):
+    return dict(
+        http_requests=n,
+        successful_requests=n,
+        measured_requests=n,
+        ttft_samples=n,
+        usage_samples=n,
+        ttft_ms=35,
+        tokens_per_sec=12,
+        input_tokens=20,
+        output_tokens=10,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        reasoning_tokens=0,
+    )
+
+
+def test_compile_diagnostic_separate_from_reward_and_strict(tmp_path):
+    t = trial()
+    t.harness = HarnessKind.OMP
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent/ez-bench-stream.jsonl").write_text(
+        stream([{"type": "turn_start"}, {"type": "turn_end", "usage": {"input": 20}}] * 16)
+    )
+    logs = tmp_path / "verifier"
+    logs.mkdir()
+    (logs / "test-stdout.txt").write_text("CMake Error: setup\nfile.cpp:1: warning: message\n")
+    (logs / "test-stderr.txt").write_text(
+        "file.cpp:3: note: ignored\n/private/source.cpp:17:9: \x1b[31merror:\x1b[0m unexpected '<' "
+        "Bearer hidden-value opaque-literal\n"
+        + "more.cpp:10: error: next\n" * 2500
+        + "X" * 70000
+        + "\nCookie: session=private-data\nCMake build failed\n"
+    )
+    result = {"exception_info": {"exception_type": "RewardFileNotFoundError"}}
+    events = finalize_trial(
+        t, tmp_path, result, duration=30, max_turns=60, proxy=proxy_summary(16), secrets=("opaque-literal",)
+    )
+    d = t.diagnostics
+    assert t.status == TrialStatus.INFRA_ERROR and t.failure_category == FailureCategory.INFRA_VERIFIER
+    assert t.verifier_status == "invalid" and d.score is None
+    assert d.verifier_error == "RewardFileNotFoundError" and d.agent_termination == "unknown"
+    assert d.submission_issue == "compile_error" and d.build_failed
+    assert "compile_error" in d.warning_codes and "build_failed" not in d.warning_codes
+    assert "source.cpp:17:9: error: unexpected" in d.first_diagnostic
+    assert "source.cpp" not in t.verifier_output and t.verifier_output.endswith("CMake build failed")
+    assert len(t.verifier_output) <= 20001 and len(d.first_diagnostic) <= 500
+    assert d.proxy_complete and d.harness_complete and not complete_metering(t)
+    publish_evidence(tmp_path / "saved", t, result, ("opaque-literal",))
+    saved = "".join(f.read_text() for f in (tmp_path / "saved").iterdir())
+    for marker in ("hidden-value", "private-data", "opaque-literal"):
+        assert marker not in saved + t.model_dump_json() + json.dumps(events)
+    r = diagnostic_run()
+    matrix = build_comparison_matrix(r, [t, trial().model_copy(update={"status": TrialStatus.RUNNING})])
+    cell = matrix.overall_by_target[0]
+    assert cell.evaluated_trials == cell.efficiency_trials == cell.complete_trials == 0
+    assert cell.pass_rate is None and cell.infra_error_trials == 1 and cell.http_requests == 16
+    assert cell.finished_trials == cell.proxy_complete_trials == cell.harness_complete_trials == 1
+    doc = render_static_html_report(r, matrix, [t])
+    assert "17행 9열" in doc and "compile_error" in doc and "RewardFileNotFoundError" in doc
+    assert "/private" not in doc and "CMake build failed" not in doc
+
+
+def diagnostic_run():
+    return RunRecord(
+        id="run1",
+        name="test",
+        preset="sanity",
+        metrics_version=2,
+        status="completed",
+        benchmarks=["ez-sanity"],
+        target_ids=["test"],
+        total_trials=1,
+        guardrails={"strict_metering": True},
+        targets_snapshot=[
+            TargetSpec(id="test", name="Test", harness="pi", model="demo/model", provider_version="1.2.0")
+        ],
+    )
+
+
+def test_pass_with_nonzero_exit_and_input_required(tmp_path):
+    t = trial()
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent/ez-bench-stream.jsonl").write_text(
+        stream(
+            [
+                {"type": "step_start"},
+                {"type": "step_finish"},
+                {
+                    "type": "error",
+                    "message": "Cancelled a request for input this run cannot answer: Web Search",
+                },
+                {"type": "error", "message": "exit 1"},
+            ]
+        )
+    )
+    result = {
+        "exception_info": {"exception_type": "NonZeroAgentExitCodeError"},
+        "agent_info": {"version": "opencode v1.2.0"},
+        "verifier_result": {"rewards": {"reward": 1}},
+    }
+    finalize_trial(
+        t, tmp_path, result, duration=2, max_turns=5, proxy=proxy_summary(), provider_version="1.2.0"
+    )
+    d = t.diagnostics
+    assert t.status == TrialStatus.PASSED and t.failure_category == FailureCategory.NONE
+    assert d.score == 1 and d.version_status == "match"
+    assert d.proxy_complete and not d.harness_complete
+    assert set(d.warning_codes) == {"nonzero_exit", "input_required", "partial_harness"}
+    assert "Web Search" in "".join(t.warnings)
+    matrix = build_comparison_matrix(diagnostic_run(), [t])
+    c = matrix.overall_by_target[0]
+    assert c.pass_rate == 1 and c.efficiency_trials == c.complete_trials == 0 and c.avg_ttft_ms is None
+    assert c.proxy_complete_trials == 1 and c.harness_complete_trials == 0
+    doc = render_static_html_report(diagnostic_run(), matrix, [t])
+    assert "input_required" in doc and "Web Search" in doc
+
+
+@pytest.mark.parametrize(
+    ("reported", "status"),
+    [("0.0.0", "unknown"), ("pi v0.0.0", "unknown"), ("1.2.01", "mismatch"), ("1.2.0", "match")],
+)
+def test_versions_and_independent_harness(tmp_path, reported, status):
+    t = trial()
+    t.harness = HarnessKind.PI
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent/ez-bench-stream.jsonl").write_text(
+        stream([{"type": "turn_start"}, {"type": "turn_end", "usage": {"output": 1}}])
+    )
+    finalize_trial(
+        t,
+        tmp_path,
+        {"agent_info": {"version": reported}, "verifier_result": {"rewards": {"reward": 0}}},
+        duration=2,
+        max_turns=5,
+        provider_version="1.2.0",
+        proxy={**proxy_summary(), "usage_samples": 0},
+    )
+    assert t.diagnostics.version_status == status and t.harness_version == reported
+    assert t.diagnostics.harness_complete and not t.diagnostics.proxy_complete
+    assert t.diagnostics.score == 0 and t.failure_category == FailureCategory.MODEL_TEST_FAIL
+
+
+def test_v2_reanalysis_preserves_attempts_original_and_score(tmp_path):
+    app = create_app(paths=BenchPaths.resolve())
+    with TestClient(app) as client:
+        store = app.state.store
+        store.create_run(diagnostic_run())
+        t = trial()
+        t.metrics_version = 2
+        t.harness = HarnessKind.PI
+        t.harness_version = "0.0.0"
+        t.status = TrialStatus.INFRA_ERROR
+        t.failure_category = FailureCategory.INFRA_VERIFIER
+        t.termination_reason = "RewardFileNotFoundError"
+        t.verifier_status = "invalid"
+        t.verifier_output = "main.cc:2: error: unexpected end"
+        store.upsert_trial(t)
+        store.write_trace_events(t.run_id, t.id, [{"type": "error", "detail": "first"}], attempt=1)
+        t.attempt = 2
+        t.verifier_output = "CMake build failed"
+        t.effective_timeout_sec = 81
+        store.upsert_trial(t)
+        before = store.get_trial(t.id)
+        run_before = store.get_run(t.run_id)
+        assert before.diagnostics is None
+        reply = client.post("/api/runs/run1/reanalyze")
+        rid = reply.json()["run"]["id"]
+        copied = store.list_trials(rid)[0]
+        assert copied.metrics == t.metrics and copied.effective_timeout_sec == 81
+        assert copied.status == t.status and copied.failure_category == t.failure_category
+        assert copied.diagnostics.build_failed and not copied.diagnostics.submission_issue
+        assert {"verifier_invalid", "build_failed", "version_unknown"} <= set(
+            copied.diagnostics.warning_codes
+        )
+        assert (
+            copied.diagnostics.version_status == "unknown" and copied.diagnostics.provider_version == "1.2.0"
+        )
+        assert (
+            not copied.diagnostics.first_diagnostic
+            and "compile_error" not in copied.diagnostics.warning_codes
+        )
+        assert client.post(f"/api/runs/{rid}/reanalyze").status_code == 409
+        trace = client.get(f"/api/runs/{rid}/trials/{copied.id}/trace?attempt=1").json()
+        assert trace["attempts"] == [1, 2] and trace["events"][0]["detail"] == "first"
+        assert trace["trial"]["diagnostics"]["submission_issue"] == "compile_error"
+        out = CliRunner().invoke(cli, ["trials", rid])
+        assert json.loads(out.stdout)[0]["diagnostics"] == copied.diagnostics.model_dump()
+        assert "빌드 실패 · 원인 미상" in client.get(f"/api/runs/{rid}/report.html").text
+        assert store.get_trial(t.id) == before and store.get_run(t.run_id) == run_before
+        assert all(a.diagnostics is None for a in store.attempts(t.id))
+        assert store.reset_trials_for_retry(t.run_id, infra_only=True)[0].diagnostics is None

@@ -44,6 +44,7 @@ from ez_bench.proxy import MeteringProxyServer, TrialProxyRoute
 from ez_bench.redaction import credential_values, redact_text
 from ez_bench.stats import complete_metering
 from ez_bench.storage import BenchStore
+from ez_bench.telemetry.diagnostics import diagnose
 from ez_bench.telemetry.result import finalize_trial, publish_evidence
 
 
@@ -132,6 +133,7 @@ async def execute_trial_harbor(
             f"Run `ez-bench prefetch {trial.benchmark_id}` first."
         )
         trial.finished_at = utc_now_iso()
+        trial.diagnostics = diagnose(trial, target.provider_version)
         return store.upsert_trial(trial)
 
     net = corp_net or CorporateNetworkConfig.discover()
@@ -172,6 +174,7 @@ async def execute_trial_harbor(
         trial.termination_reason = "configuration_error"
         trial.failure_reason = redact_text(str(exc), extra_secrets)
         trial.finished_at = utc_now_iso()
+        trial.diagnostics = diagnose(trial, target.provider_version)
         return store.upsert_trial(trial)
     if native.api_key:
         extra_secrets = (*extra_secrets, native.api_key)
@@ -292,13 +295,8 @@ async def execute_trial_harbor(
             error=error,
             secrets=extra_secrets,
             cancelled=cancelled,
+            provider_version=target.provider_version,
         )
-        if (
-            target.provider_version
-            and trial.harness_version
-            and target.provider_version not in trial.harness_version
-        ):
-            trial.warnings.append(f"등록 버전 {target.provider_version} · 실행 버전 {trial.harness_version}")
         if summary and summary.get("successful_requests", 0) < trial.metrics.usage_samples:
             trial.telemetry_status = "partial"
             trial.warnings.append("확인된 모델 응답 수보다 프록시 성공 요청 수가 적습니다.")
@@ -308,7 +306,8 @@ async def execute_trial_harbor(
         if trial.metrics.measured_requests and not complete_metering(trial):
             if trial.telemetry_status == "complete":
                 trial.telemetry_status = "partial"
-            trial.warnings.append("계측 일부 누락 · 생성 요청과 TTFT·사용량 표본 또는 속도를 확인하세요.")
+            if not trial.diagnostics.proxy_complete:
+                trial.warnings.append("프록시 계측 일부 누락 · 생성 요청과 TTFT·사용량 표본 또는 속도를 확인하세요.")
         if guardrails.strict_metering and not complete_metering(trial):
             trial.warnings.append("엄격 계측 · 효율성 비교에서 제외")
         if trial.metrics.turns >= guardrails.max_turns:
@@ -378,6 +377,7 @@ async def execute_trial_mock(
             [{"type": "error", "status": 429, "detail": "Rate limit exceeded (mock)"}],
             attempt=trial.attempt,
         )
+        trial.diagnostics = diagnose(trial, target.provider_version)
         return store.upsert_trial(trial)
 
     passed = score_roll <= harness_bias
@@ -454,6 +454,7 @@ async def execute_trial_mock(
         events.append({"type": "turn_end", "turn": turn})
     events.append({"type": "verifier", "passed": passed, "reward": metrics.reward})
     trial.trace_path = store.write_trace_events(trial.run_id, trial.id, events, attempt=trial.attempt)
+    trial.diagnostics = diagnose(trial, target.provider_version)
     return store.upsert_trial(trial)
 
 

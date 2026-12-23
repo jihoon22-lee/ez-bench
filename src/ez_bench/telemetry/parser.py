@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ez_bench.models import HarnessKind
+from ez_bench.redaction import redact_text
 
 EDIT_TOOL_NAMES = frozenset(
     {
@@ -48,6 +49,7 @@ class ParsedHarnessTelemetry:
     cache_write_tokens: int = 0
     incomplete_lines: int = 0
     diagnostic: str = ""
+    input_request: str = ""
     last_output: str = ""
     last_tool: str = ""
 
@@ -70,14 +72,14 @@ def _obj(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _text(value: Any) -> str:
+def _text(value: Any, secrets: tuple[str, ...]) -> str:
     if isinstance(value, list):
         value = " ".join(
             str(p.get("text", "")) for p in value if isinstance(p, dict) and p.get("type") == "text"
         )
     if isinstance(value, dict):
         value = value.get("message") or value.get("content") or value
-    return str(value or "")[:4096]
+    return redact_text(str(value or ""), secrets)[:4096]
 
 
 def _usage(tel: ParsedHarnessTelemetry, usage: dict, cost: Any = None) -> None:
@@ -117,8 +119,11 @@ def _usage(tel: ParsedHarnessTelemetry, usage: dict, cost: Any = None) -> None:
 
 
 def parse_harness_lines(
-    lines: Iterable[str], harness: HarnessKind, *, keep_events: bool = True
+    lines: Iterable[str], harness: HarnessKind, *, keep_events: bool = True, secrets: tuple[str, ...] = ()
 ) -> ParsedHarnessTelemetry:
+    def safe_text(value: Any) -> str:
+        return _text(value, secrets)
+
     tel = ParsedHarnessTelemetry()
     charged = False
     delta = ""
@@ -129,17 +134,22 @@ def parse_harness_lines(
         if keep_events:
             tel.events.append({"type": kind, "turn": tel.turns, **fields})
 
+    def check_input(text: str) -> None:
+        if "request for input this run cannot answer" in text.lower():
+            tel.input_request = "Web Search" if "web search" in text.lower() else "input"
+
     for line in lines:
         if not line.strip():
             continue
         try:
             ev = _obj(json.loads(line))
         except (ValueError, RecursionError):
+            check_input(line)
             if line.lstrip().startswith("{"):
                 tel.incomplete_lines += 1
                 emit("incomplete", detail="Incomplete JSON event")
             elif any(k in line.lower() for k in ("error", "exception", "failed", "unauthorized")):
-                tel.diagnostic = line[:400].strip()
+                tel.diagnostic = redact_text(line, secrets)[:400].strip()
                 emit("diagnostic", detail=tel.diagnostic)
             continue
         kind = str(ev.get("type") or ev.get("event") or "").lower().replace("-", "_")
@@ -166,13 +176,13 @@ def parse_harness_lines(
                 tel.completed_turns += 1
                 tel.turns = max(tel.turns, tel.completed_turns)
             if kind == "message_end":
-                output = _text(msg.get("content")) or delta
+                output = safe_text(msg.get("content")) or delta
                 if output:
                     tel.last_output = output
                     emit("text", text=output)
                 delta = ""
                 if msg.get("errorMessage"):
-                    tel.error_messages.append(_text(msg["errorMessage"])[:400])
+                    tel.error_messages.append(safe_text(msg["errorMessage"])[:400])
                     emit("error", detail=tel.error_messages[-1])
             usage = _obj(part.get("tokens") or msg.get("usage") or ev.get("usage"))
             if usage and (kind != "turn_end" or not charged):
@@ -188,11 +198,13 @@ def parse_harness_lines(
                 emit("turn_end", reason=part.get("reason") or msg.get("stopReason"))
                 charged = False
         elif kind == "text" or pt == "text":
-            tel.last_output = _text(part.get("text") or ev.get("text"))
+            tel.last_output = safe_text(part.get("text") or ev.get("text"))
             emit("text", text=tel.last_output)
         elif kind == "tool_execution_start":
             tel.last_tool = str(ev.get("toolName") or "")
-            emit("tool_start", tool=tel.last_tool, call_id=ev.get("toolCallId"), args=_text(ev.get("args")))
+            emit(
+                "tool_start", tool=tel.last_tool, call_id=ev.get("toolCallId"), args=safe_text(ev.get("args"))
+            )
         elif pt == "tool" or kind in ("tool_use", "tool_execution_end", "tool_result"):
             state = _obj(part.get("state"))
             status = str(state.get("status") or ev.get("status") or "").lower()
@@ -206,7 +218,7 @@ def parse_harness_lines(
             )
             tel.last_tool = name
             if status in ("pending", "running"):
-                emit("tool_start", tool=name, args=_text(state.get("input")))
+                emit("tool_start", tool=name, args=safe_text(state.get("input")))
                 continue
             cid = str(part.get("callID") or ev.get("toolCallId") or "")
             if cid and cid in seen_tools:
@@ -214,6 +226,8 @@ def parse_harness_lines(
             if cid:
                 seen_tools.add(cid)
             err = state.get("error") or ev.get("error")
+            if err:
+                check_input(str(err))
             failed = bool(err or ev.get("isError") or status in ("failed", "error"))
             tel.tool_calls += 1
             tel.tool_errors += int(failed)
@@ -225,11 +239,12 @@ def parse_harness_lines(
                 tool=name,
                 call_id=cid,
                 isError=failed,
-                args=_text(state.get("input")),
-                detail=_text(err or state.get("output") or ev.get("result")),
+                args=safe_text(state.get("input")),
+                detail=safe_text(err or state.get("output") or ev.get("result")),
             )
         elif kind in ("error", "turn_error", "session.error"):
-            tel.error_messages.append(_text(ev.get("error") or ev.get("message"))[:400])
+            check_input(line)
+            tel.error_messages.append(safe_text(ev.get("error") or ev.get("message"))[:400])
             emit("error", detail=tel.error_messages[-1])
         elif harness not in (HarnessKind.OPENCODE, HarnessKind.PI, HarnessKind.OMP) and ev.get("usage"):
             _usage(tel, _obj(ev.get("usage")))
@@ -243,8 +258,10 @@ def parse_harness_jsonl(raw_text: str, harness: HarnessKind) -> ParsedHarnessTel
     return parse_harness_lines(io.StringIO(raw_text), harness)
 
 
-def parse_log(path: Path, harness: HarnessKind, *, keep_events: bool = True) -> ParsedHarnessTelemetry:
+def parse_log(
+    path: Path, harness: HarnessKind, *, keep_events: bool = True, secrets: tuple[str, ...] = ()
+) -> ParsedHarnessTelemetry:
     if path.is_symlink() or not path.is_file():
         return ParsedHarnessTelemetry()
     with path.open(encoding="utf-8", errors="replace") as stream:
-        return parse_harness_lines(stream, harness, keep_events=keep_events)
+        return parse_harness_lines(stream, harness, keep_events=keep_events, secrets=secrets)

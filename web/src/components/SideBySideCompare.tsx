@@ -30,6 +30,30 @@ function Inspect({
   const { trial: t } = page;
   const events = query.data!.pages.flatMap((p) => p.events);
   const m = t.metrics;
+  const d = t.diagnostics;
+  const warning: Record<string, string> = {
+    version_unknown: "버전 미확인",
+    build_failed: "빌드 실패 · 원인 미상",
+    version_mismatch: "버전 불일치",
+    nonzero_exit: "비정상 종료",
+    input_required:
+      d?.input_tool === "Web Search"
+        ? "Web Search 승인 필요"
+        : "사용자 입력 필요",
+    partial_metering: "프록시 계측 불완전",
+    partial_harness: "하네스 기록 불완전",
+  };
+  const version = { match: "일치", mismatch: "불일치", unknown: "미확인" };
+  const verifier =
+    t.verifier_status === "invalid"
+      ? "무효"
+      : t.verifier_status === "valid"
+        ? "유효"
+        : t.verifier_status;
+  const notices =
+    d?.warning_codes.filter(
+      (c) => c !== "compile_error" && c !== "verifier_invalid",
+    ) ?? [];
   return (
     <div className="inspect stack">
       <div className="spread">
@@ -61,17 +85,51 @@ function Inspect({
         <Alert tone={t.status === "infra_error" ? "warn" : "error"}>
           {t.failure_category}
           <br />
-          {t.failure_reason}
+          {d?.verifier_error ? "채점 파일 누락" : t.failure_reason}
         </Alert>
       )}
-      <Alert tone="warn">{t.warnings.join("\n")}</Alert>
+      {d?.submission_issue && (
+        <Alert tone="warn">
+          <strong>제출 코드 · 컴파일 오류</strong>
+          <div>{d.first_diagnostic}</div>
+        </Alert>
+      )}
+      {!!notices.length && (
+        <Alert tone="warn">
+          경고 · {notices.map((code) => warning[code] ?? code).join(" · ")}
+        </Alert>
+      )}
+      {!!t.warnings.length && (
+        <details open={!d}>
+          <summary>실행 메시지 ({t.warnings.length})</summary>
+          <pre>{t.warnings.join("\n")}</pre>
+        </details>
+      )}
       {mode === "summary" && (
         <>
           <dl>
             <dt>에이전트 종료</dt>
-            <dd>{t.termination_reason}</dd>
+            <dd>{d?.agent_termination ?? t.termination_reason}</dd>
             <dt>채점기</dt>
-            <dd>{t.verifier_status}</dd>
+            <dd>
+              {verifier} {d?.verifier_error}
+            </dd>
+            {d && (
+              <>
+                <dt>유효 점수</dt>
+                <dd>{d.score ?? "—"}</dd>
+                <dt>등록 버전</dt>
+                <dd>{d.provider_version || "—"}</dd>
+                <dt>실행 버전</dt>
+                <dd>
+                  {t.harness_version || "—"} · {version[d.version_status]}
+                </dd>
+                <dt>프록시 계측</dt>
+                <dd>{d.proxy_complete ? "완전" : "불완전"}</dd>
+                <dt>하네스 기록</dt>
+                <dd>{d.harness_complete ? "완전" : "불완전"}</dd>
+              </>
+            )}
             <dt>계측</dt>
             <dd>
               {t.telemetry_status} · {m.usage_source}
@@ -108,8 +166,12 @@ function Inspect({
               </dd>
               <dt>체크섬</dt>
               <dd>{shortDigest(t.task_checksum)}</dd>
-              <dt>하네스</dt>
-              <dd>{t.harness_version || "—"}</dd>
+              {!d && (
+                <>
+                  <dt>실행 버전</dt>
+                  <dd>{t.harness_version || "—"}</dd>
+                </>
+              )}
               <dt>네트워크</dt>
               <dd>{t.network_policy}</dd>
               <dt>준비 / 에이전트 / 채점</dt>
@@ -165,7 +227,10 @@ function Inspect({
       )}
       {mode === "verifier" && (
         <>
-          <strong>채점기 · {t.verifier_status}</strong>
+          <strong>
+            채점기 · {verifier} {d?.verifier_error}
+          </strong>
+          <small>채점 로그 끝부분</small>
           <pre>{t.verifier_output || "저장된 채점 결과가 없습니다."}</pre>
         </>
       )}

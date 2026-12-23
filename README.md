@@ -128,6 +128,18 @@ uv run ez-bench retry <run_id> --infra-only
 uv run ez-bench report <run_id> -o /tmp/report.html
 ```
 
+#### 트라이얼 진단 (B1 개발판)
+
+대시보드 **트라이얼 → 과제명 → 결과 요약 / 채점 로그**와 CLI에서 같은 시도의 점수, 하네스 종료, 채점 유효성, 제출 코드 진단을 확인합니다. 예를 들어 채점 파일이 없으면 점수는 — 이고 인프라 오류로 집계합니다. 제출 코드의 컴파일 오류가 함께 발견되면 별도 표시합니다. 승인 요청으로 비정상 종료해도 채점에 통과했다면 통과와 경고가 함께 보입니다.
+
+```bash
+ez-bench trials RUN_ID
+ez-bench trace TRIAL_ID --attempt 1
+ez-bench reanalyze RUN_ID
+```
+
+신규 실행에 진단이 남습니다. 종료된 v1·v2 원본은 **재분석본 만들기**로 별도 사본을 만들 수 있습니다. 모델 호출은 없습니다. 이전에 잘린 로그는 복원할 수 없습니다. 공유용 HTML에는 진단 코드와 컴파일 오류 행·열만 담고 로그는 제외합니다. [점수와 계측 분모](docs/architecture.md#트라이얼-진단-b1)를 참고하세요.
+
 ### 4. 실행 간 비교
 
 ```bash

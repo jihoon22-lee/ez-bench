@@ -162,11 +162,12 @@ def aggregate_cell(
     )
     # Request failures (including terminal infrastructure errors) must stay visible
     # even when the trial has been excluded from the quality/efficiency denominator.
-    network = [
-        t.metrics
-        for t in trials
-        if t.status in (TrialStatus.PASSED, TrialStatus.FAILED, TrialStatus.INFRA_ERROR)
+    finished = [
+        t for t in trials if t.status in (TrialStatus.PASSED, TrialStatus.FAILED, TrialStatus.INFRA_ERROR)
     ]
+    network = [t.metrics for t in finished]
+    diagnostics = [t.diagnostics for t in finished if t.diagnostics]
+    covered = len(diagnostics) == len(finished)
     return CellStats(
         target_id=target_id,
         target_name=target_name,
@@ -186,6 +187,9 @@ def aggregate_cell(
         task_std=round(stdev(means), 4) if len(means) > 1 else None,
         efficiency_trials=len(measured),
         complete_trials=sum(complete_metering(t) for t in evaluated),
+        finished_trials=len(finished),
+        proxy_complete_trials=sum(d.proxy_complete for d in diagnostics) if covered else None,
+        harness_complete_trials=sum(d.harness_complete for d in diagnostics) if covered else None,
         proxy_trials=sum(t.metrics.measured_requests > 0 for t in evaluated),
         usage_trials=len(usage),
         ttft_trials=len(ttfts),

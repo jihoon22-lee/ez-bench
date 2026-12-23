@@ -4,9 +4,34 @@ import json
 import shutil
 import uuid
 
-from ez_bench.models import RunRecord, RunStatus, TrialStatus, utc_now_iso
+from ez_bench.models import RunRecord, RunStatus, TrialRecord, TrialStatus, utc_now_iso
 from ez_bench.storage import BenchStore
+from ez_bench.telemetry.diagnostics import diagnose
 from ez_bench.telemetry.result import finalize_trial
+
+
+def copy_v2(store: BenchStore, trial: TrialRecord, run_id: str, trial_id: str, version: str | None):
+    # v2 stores a sanitized tail in the DB and normalized events, not raw Harbor logs.
+    # Never feed that projection back into the legacy scorer.
+    path = store.trace_file_path(trial.run_id, trial.id, trial.attempt)
+    trial.run_id = run_id
+    trial.id = trial_id
+    trial.trace_path = None
+    if path.is_file() and not path.is_symlink() and not path.parent.is_symlink():
+        trial.trace_path = store.write_trace_events(
+            run_id, trial_id, store.trace_events(path), attempt=trial.attempt
+        )
+    if trial.diagnostics is None and trial.status not in (TrialStatus.PENDING, TrialStatus.SKIPPED):
+        warnings = "\n".join(trial.warnings)
+        trial.diagnostics = diagnose(
+            trial,
+            version,
+            incomplete="미완성 JSON 이벤트" in warnings,
+            input_required="비대화형 실행" in warnings
+            or "request for input this run cannot answer" in warnings.lower(),
+            proxy_mismatch="모델 고정 위반" in warnings,
+        )
+    store.upsert_trial(trial)
 
 
 def reanalyze(store: BenchStore, run_id: str) -> RunRecord:
@@ -14,8 +39,8 @@ def reanalyze(store: BenchStore, run_id: str) -> RunRecord:
         source = store.get_run(run_id)
         if not source or source.status not in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED):
             raise ValueError("Only a finished Run can be reanalyzed")
-        if source.metrics_version >= 2 or source.reanalysis_of:
-            raise ValueError("This Run already uses metrics v2")
+        if source.metrics_version > 2 or source.reanalysis_of:
+            raise ValueError("Only original v1 or v2 runs can be reanalyzed")
         result = source.model_copy(deep=True)
         result.id = f"analysis-{uuid.uuid4().hex[:12]}"
         result.created_at = utc_now_iso()
@@ -24,7 +49,17 @@ def reanalyze(store: BenchStore, run_id: str) -> RunRecord:
         result.metrics_version = 2
         result.status = RunStatus.COMPLETED
         trials = store.list_trials(source.id)
+        versions = {t.id: t.provider_version for t in source.targets_snapshot}
         try:
+            if source.metrics_version == 2:
+                store.create_run(result)
+                for t in trials:
+                    new_id = f"{result.id}-{uuid.uuid4().hex[:12]}"
+                    for attempt in store.attempts(t.id):
+                        if attempt.attempt != t.attempt:
+                            copy_v2(store, attempt, result.id, new_id, versions.get(t.target_id))
+                    copy_v2(store, t, result.id, new_id, versions.get(t.target_id))
+                return store.recompute_run_counts(result.id) or result
             for t in trials:
                 directory = store.paths.trials_dir / run_id / t.id
                 t.id = f"{result.id}-{uuid.uuid4().hex[:12]}"
@@ -51,6 +86,7 @@ def reanalyze(store: BenchStore, run_id: str) -> RunRecord:
                         data,
                         duration=t.metrics.duration_sec,
                         max_turns=source.guardrails.max_turns,
+                        provider_version=versions.get(t.target_id),
                     )
                 except (OSError, ValueError, TypeError, AttributeError):
                     t.telemetry_status = "missing"

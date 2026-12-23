@@ -130,6 +130,8 @@ export function CoverageTable({
               <th>타깃</th>
               <th>프록시 관측 / 평가</th>
               <th>완전 계측</th>
+              <th>프록시 완전 / 종료</th>
+              <th>하네스 완전 / 종료</th>
               <th>효율 비교</th>
               <th>사용량</th>
               <th>TTFT</th>
@@ -157,6 +159,12 @@ export function CoverageTable({
                 >
                   {pct(ratio(c.complete_trials, c.evaluated_trials))}
                 </td>
+                <td>
+                  {c.proxy_complete_trials ?? "—"} / {c.finished_trials}
+                </td>
+                <td>
+                  {c.harness_complete_trials ?? "—"} / {c.finished_trials}
+                </td>
                 <td>{c.efficiency_trials}</td>
                 <td>{c.usage_trials}</td>
                 <td>{c.ttft_trials}</td>
@@ -176,8 +184,9 @@ export function CoverageTable({
         </table>
       </div>
       <small>
-        프록시 관측부터 생성 속도까지는 트라이얼 기준입니다. HTTP 수치는 인프라
-        오류가 발생한 마지막 시도도 포함합니다.{" "}
+        완전 계측은 평가 건수, 프록시·하네스 완전은 인프라 오류를 포함한 종료
+        건수가 분모입니다. HTTP 수치는 인프라 오류가 발생한 마지막 시도도
+        포함합니다.{" "}
         {incomplete &&
           (strict
             ? "계측 불완전 트라이얼을 효율 비교에서 제외했습니다."

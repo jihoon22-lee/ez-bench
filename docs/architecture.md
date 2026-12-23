@@ -60,6 +60,16 @@ Harbor가 채점한 결과와 에이전트 종료 사유는 서로 독립적이�
 
 종료한 이전 버전의 실행은 `ez-bench reanalyze RUN_ID` 또는 `POST /api/runs/{id}/reanalyze`로 다시 집계한다. 새 모델 호출이 없는 읽기 전용 분석본이며 원본은 유지된다. `GET /api/runs/{id}/trials/{trial_id}/trace`의 `attempt`, `offset`, `limit`으로 개별 시도의 전체 타임라인을 읽는다.
 
+### 트라이얼 진단 (B1)
+
+신규 시도와 명시적 재분석 사본에만 선택 필드 `diagnostics`를 저장한다. 계측 규격은 v2를 유지한다. 조회할 때 이전 기록을 보정하거나 DB와 로그를 다시 쓰지 않는다. v1 재분석은 기존 Harbor 로그 복구 절차를 따른다. v2 재분석은 저장된 시도별 판정·계측·과제 제한을 복사하고 정규화된 트레이스를 다시 마스킹해 별도 파일로 쓴다. 원본에서 사라진 로그나 시도는 추정하지 않는다. 분석본을 다시 분석하거나 재시도할 수 없다.
+
+- `score`는 채점이 유효할 때만 숫자다. 기존 `metrics.reward`의 기본값 0과 구별한다. `RewardFileNotFoundError`는 `verifier_error`이며 채점은 무효, 실패 분류는 `infra_verifier`다. 이 예외만으로 에이전트의 종료 사유를 알 수 없어 `agent_termination`은 `unknown`이다. 호환용 `termination_reason`은 Harbor 예외를 그대로 보존한다.
+- 채점 stdout과 stderr 순으로 파일·행 번호와 오류 메시지가 있는 C/C++ 컴파일 진단을 찾는다. ANSI 색상 제거와 비밀값 마스킹 후 첫 진단 500자를 `first_diagnostic`에, 끝부분은 각각 16,000자와 4,000자까지 `verifier_output`에 보관한다. 64 KiB를 넘는 단일 행은 전체를 생략한다. `submission_issue=compile_error`는 로그에서 발견한 증거다. 빌드 실패 문구만 남으면 `build_failed=true`로 기록하고 원인 미상으로 표시한다. 경고 코드에는 이때만 `build_failed`를 쓰며, 구체적인 진단이 있으면 `compile_error`를 쓴다. HTML에는 원문·경로 대신 코드와 행·열만 남긴다.
+- 채점 통과와 `nonzero_exit`·`input_required` 경고가 공존할 수 있다. `provider_version`은 실행 시점의 등록 값, `harness_version`은 실행 파일의 보고 값이다. 둘 중 하나라도 미확인(예: `0.0.0`)이면 `version_status=unknown`이다.
+- `finished_trials`는 통과·실패·인프라 오류의 마지막 시도 수다. 취소·건너뜀·진행 중·대기 중은 제외한다. `proxy_complete_trials`와 `harness_complete_trials`의 분모는 모두 이 종료 건수다. 진단 없는 과거 기록이 섞이면 두 값은 `null`이다. 프록시는 생성 요청별 TTFT와 프록시 사용량, 속도, 모델 고정을 확인한다. 하네스는 시작한 턴이 모두 끝났는지, 이벤트가 깨지거나 실행 오류가 있었는지 확인한다. 채점 파일 누락만으로 하네스 기록이 불완전해지지 않는다. 모의 실행의 지표는 시뮬레이션이다.
+- 기존 `complete_trials`와 통과율의 분모는 인프라 오류를 제외한 `evaluated_trials`다. 엄격 계측의 효율 비교는 기존의 종합 계측 조건을 그대로 사용한다. 진단 필드와 경고는 점수, 실패 분류, 재시도 정책에 관여하지 않는다.
+
 ## 6. ez-code와의 독립적 연계
 
 - 로컬 `daemon.sock` 또는 명시한 `EZ_CODE_DAEMON_URL`을 통해 `GET /ipc/health`, `GET /api/state`, `GET /api/usage/summary`만 사용한다. 상태 응답에서 Provider 필드와 지원 기능만 추출한다. 세션·프로젝트·워크스페이스 정보는 저장하거나 클라이언트에 반환하지 않는다.

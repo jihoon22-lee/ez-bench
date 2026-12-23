@@ -10,6 +10,7 @@ from ez_bench.analysis.charts import LABELS, Chart, summary_charts, trend_charts
 from ez_bench.analysis.compare import RunComparison
 from ez_bench.models import CellStats, ComparisonMatrix, PairwiseComparison, RunRecord, TrialRecord
 from ez_bench.redaction import redact_obj, redact_text
+from ez_bench.telemetry.diagnostics import COMPILER
 
 CSS = """
 :root{color-scheme:dark light;--bg:#0b0e12;--card:#13171e;--line:#2d3743;--text:#f1f4fa;--muted:#9daabc;--dim:#bfcbda;--blue:#7eb1ff;--green:#5bdeb0;--purple:#be9bff;--amber:#f6c26e;--red:#ff828d;--teal:#54d8df;--pink:#ed93d6;--ochre:#ffa171}
@@ -59,6 +60,7 @@ def summary_line(c: CellStats) -> str:
         f"· mean@k {pct(c.mean_at_k)} · avg {num(c.avg_duration_sec, suffix='s')} · tax {tax} "
         f"· TTFT {num(c.avg_ttft_ms, suffix=' ms')} · tok/s {num(c.avg_tokens_per_sec)} "
         f"· proxy {c.proxy_trials}/{c.evaluated_trials}"
+        f" · 종료 {c.finished_trials} (인프라 포함) · 프록시 완전 {esc(c.proxy_complete_trials)} · 하네스 완전 {esc(c.harness_complete_trials)}"
     )
 
 
@@ -138,6 +140,9 @@ def coverage_table(cells: list[CellStats]):
             str(c.efficiency_trials),
             str(c.proxy_trials),
             str(c.complete_trials),
+            str(c.finished_trials),
+            esc(c.proxy_complete_trials),
+            esc(c.harness_complete_trials),
             f"{c.usage_trials} / {c.ttft_trials} / {c.throughput_trials}",
             f"{c.ttft_samples} / {c.measured_requests}",
             str(c.http_requests),
@@ -154,6 +159,9 @@ def coverage_table(cells: list[CellStats]):
             "효율 비교",
             "프록시 관측",
             "완전 계측",
+            "종료 (인프라 포함)",
+            "프록시 완전",
+            "하네스 완전",
             "사용량 / TTFT / 속도",
             "TTFT 표본 / 생성 요청",
             "HTTP",
@@ -161,7 +169,7 @@ def coverage_table(cells: list[CellStats]):
             "429 / 5xx / 인증",
         ],
         rows,
-        "앞쪽 열은 트라이얼 수입니다. HTTP 수치는 인프라 오류가 발생한 마지막 시도도 포함합니다. 엄격 계측은 불완전한 트라이얼을 효율 비교에서 제외합니다.",
+        "완전 계측은 평가 건수, 프록시·하네스 완전은 인프라 오류를 포함한 종료 건수가 분모입니다. HTTP 수치는 인프라 오류가 발생한 마지막 시도도 포함합니다. 엄격 계측은 불완전한 트라이얼을 효율 비교에서 제외합니다.",
     )
 
 
@@ -274,15 +282,34 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
     )
     details = []
     for t in trials:
+        d = t.diagnostics
+        location = COMPILER.search(d.first_diagnostic) if d else None
+        issue = esc(d.submission_issue if d else None)
+        if d and d.build_failed and not d.submission_issue:
+            issue = "빌드 실패 · 원인 미상"
+        if location:
+            issue += f"<small>{location[1]}행" + (f" {location[2]}열" if location[2] else "") + "</small>"
         details.append(
             [
                 esc(t.task_id) + f"<small>{esc(t.benchmark_id)}</small>",
                 esc(t.target_id),
                 str(t.repeat_index + 1),
                 esc(t.status.value),
-                esc(t.termination_reason),
-                esc(t.verifier_status),
+                esc(d.agent_termination if d else t.termination_reason),
+                esc(t.verifier_status)
+                + (f"<small>{esc(d.verifier_error)}</small>" if d and d.verifier_error else ""),
+                esc(d.score if d else None),
+                issue,
+                "<br>".join(map(esc, d.warning_codes))
+                + (f"<small>{esc(d.input_tool)}</small>" if d.input_tool else "")
+                if d and d.warning_codes
+                else "—",
+                esc(d.provider_version if d else None),
+                esc(t.harness_version),
+                esc(d.version_status if d else None),
                 esc(t.telemetry_status),
+                ("완전" if d.proxy_complete else "불완전") if d else "—",
+                ("완전" if d.harness_complete else "불완전") if d else "—",
                 esc(t.failure_category.value),
                 num(t.effective_timeout_sec),
                 num(t.metrics.duration_sec),
@@ -299,13 +326,22 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
                 "결과",
                 "에이전트 종료",
                 "채점기",
+                "유효 점수",
+                "제출 코드",
+                "경고",
+                "등록 버전",
+                "실행 버전",
+                "버전 대조",
                 "계측",
+                "프록시",
+                "하네스",
                 "실패 유형",
                 "에이전트 한도 (초)",
                 "총 시간 (초)",
                 "Diff",
             ],
             details,
+            "unknown은 미확인입니다. 진단이 없거나 유효하지 않은 점수는 — 로 표시합니다. 로그 발췌는 로컬 상세에서 확인하세요.",
         )
     )
     return document(

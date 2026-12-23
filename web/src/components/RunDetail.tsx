@@ -84,7 +84,7 @@ function RunActions({ run }: { run: RunRecord }) {
             실행 취소
           </button>
         )}
-        {!isOpen(run) && original && run.metrics_version < 2 && (
+        {!isOpen(run) && original && run.metrics_version <= 2 && (
           <button
             disabled={control.isPending}
             onClick={() => control.mutate("reanalyze")}
@@ -310,6 +310,19 @@ function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
                   </td>
                   <td>
                     <Status value={t.status} />
+                    {t.diagnostics?.build_failed &&
+                      !t.diagnostics.submission_issue && (
+                        <small className="warn">빌드 실패 · 원인 미상</small>
+                      )}
+                    {!!t.diagnostics?.warning_codes.length && (
+                      <small className="warn">
+                        경고 {t.diagnostics.warning_codes.length}
+                        {t.diagnostics.submission_issue && " · 컴파일 오류"}
+                        {t.diagnostics.warning_codes.includes(
+                          "input_required",
+                        ) && " · 입력 필요"}
+                      </small>
+                    )}
                   </td>
                   <td>{t.repeat_index + 1}</td>
                   <td>

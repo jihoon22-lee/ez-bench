@@ -360,6 +360,10 @@ def cli_run(
         )
         for c in matrix.overall_by_target:
             typer.echo(redact_text(summary_line(c)))
+        for t in trials:
+            if t.diagnostics and t.diagnostics.warning_codes:
+                codes = ", ".join(t.diagnostics.warning_codes)
+                typer.echo(redact_text(f"{t.id} · {t.status.value} · 경고 {codes}"))
 
     try:
         asyncio.run(_go())
@@ -397,7 +401,7 @@ def cli_retry(
 
 @app.command("reanalyze")
 def cli_reanalyze(run_id: str) -> None:
-    """Rebuild telemetry from a finished legacy Run without model calls."""
+    """Create a diagnostic copy of a finished v1 or v2 Run without model calls."""
     store = BenchStore(BenchPaths.resolve())
     try:
         analysis = reanalyze(store, run_id)

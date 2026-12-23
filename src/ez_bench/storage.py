@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import threading
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -374,6 +375,8 @@ class BenchStore:
                 t.trace_path = None
                 t.diff_excerpt = t.verifier_output = t.last_output = t.last_tool = ""
                 t.warnings.clear()
+                t.diagnostics = None
+                t.harness_version = None
                 t.metrics = type(t.metrics)()
                 t.termination_reason = t.verifier_status = t.telemetry_status = "unknown"
                 t.status = TrialStatus.PENDING
@@ -460,7 +463,7 @@ class BenchStore:
         self,
         run_id: str,
         trial_id: str,
-        events: list[dict[str, Any]],
+        events: Iterable[dict[str, Any]],
         *,
         extra_secrets: tuple[str, ...] = (),
         attempt: int | None = None,
@@ -482,23 +485,25 @@ class BenchStore:
         path = self.trace_file_path(run_id, trial_id, attempt or trial.attempt)
         if not path.is_file() and (not attempt or attempt == trial.attempt and trial.metrics_version == 1):
             path = self.trace_file_path(run_id, trial_id)
-        if not path.is_file():
-            return []
-        items: list[dict[str, Any]] = []
+        return list(self.trace_events(path, offset=offset, limit=limit))
+
+    @staticmethod
+    def trace_events(path: Path, *, offset: int = 0, limit: int | None = None) -> Iterator[dict[str, Any]]:
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            return
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for idx, line in enumerate(fh):
                 if idx < offset:
                     continue
-                if idx >= offset + limit:
+                if limit is not None and idx >= offset + limit:
                     break
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    items.append(redact_obj(json.loads(line)))
+                    yield redact_obj(json.loads(line))
                 except json.JSONDecodeError:
-                    items.append({"type": "raw", "text": redact_text(line)})
-        return items
+                    yield {"type": "raw", "text": redact_text(line)}
 
     def mark_interrupted_runs_paused(self) -> int:
         """On server restart, convert stranded RUNNING runs/trials cleanly to PAUSED/PENDING."""

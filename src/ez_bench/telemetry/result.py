@@ -10,6 +10,7 @@ from ez_bench.artifacts.workspace import workspace_diff
 from ez_bench.failure_classifier import classify_trial_failure
 from ez_bench.models import FailureCategory, TrialMetrics, TrialRecord, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
+from ez_bench.telemetry.diagnostics import MISSING_REWARD, diagnose, verifier_log
 from ez_bench.telemetry.parser import ParsedHarnessTelemetry, parse_log
 
 VERIFIER_SETUP = re.compile(
@@ -111,16 +112,19 @@ def finalize_trial(
     error: str = "",
     secrets: tuple[str, ...] = (),
     cancelled: bool = False,
+    provider_version: str | None = None,
 ) -> list[dict[str, Any]]:
     agent = directory / "agent"
     verifier = directory / "verifier"
     if agent.is_symlink() or verifier.is_symlink():
         raise ValueError("Invalid Harbor evidence directory")
-    tel = parse_log(agent / "ez-bench-stream.jsonl", trial.harness)
+    tel = parse_log(agent / "ez-bench-stream.jsonl", trial.harness, secrets=secrets)
     trial.metrics_version = 2
     trial.metrics = m = merge_metrics(tel, result, duration, proxy)
     trial.task_checksum = trial.task_checksum or result.get("task_checksum")
-    trial.harness_version = (result.get("agent_info") or {}).get("version") or None
+    trial.harness_version = (
+        redact_text((result.get("agent_info") or {}).get("version") or "", secrets) or None
+    )
     trial.last_output = redact_text(tel.last_output, secrets)
     trial.last_tool = redact_text(tel.last_tool, secrets)
     diff, trial.diff_status = workspace_diff(agent)
@@ -130,14 +134,17 @@ def finalize_trial(
             trial.diff_status = "git"
     trial.diff_excerpt = redact_text(diff, secrets)
     exc = result.get("exception_info") or {}
-    kind = exc.get("exception_type", "")
+    kind = redact_text(exc.get("exception_type") or "", secrets)
+    if not kind and error.startswith(MISSING_REWARD):
+        kind = MISSING_REWARD
+    message = redact_text(exc.get("exception_message") or "", secrets)
     timed_out = kind == "AgentTimeoutError" or error.startswith("TimeoutError:")
     if tel.error_messages:
         error = tel.error_messages[-1]
     elif kind == "NonZeroAgentExitCodeError" and tel.diagnostic:
         error = tel.diagnostic
     elif kind:
-        error = f"{kind}: {exc.get('exception_message', '')[:400]}"
+        error = f"{kind}: {message[:400]}"
     trial.termination_reason = (
         "cancelled"
         if cancelled
@@ -149,10 +156,11 @@ def finalize_trial(
     )
     rewards = (result.get("verifier_result") or {}).get("rewards") or {}
     m.reward = float(rewards.get("reward") or 0)
-    output = read_tail(verifier / "test-stdout.txt") + read_tail(verifier / "test-stderr.txt", 4000)
-    ran = bool(result.get("verifier") or rewards)
+    first, output = verifier_log(verifier, secrets)
+    ran = bool(result.get("verifier") or rewards or kind == MISSING_REWARD)
     invalid = ran and (
-        not result.get("reward_valid", True)
+        kind == MISSING_REWARD
+        or not result.get("reward_valid", True)
         or "reward" not in rewards
         or (m.reward < 1 and not (verifier / "ctrf.json").is_file() and bool(VERIFIER_SETUP.search(output)))
     )
@@ -161,10 +169,15 @@ def finalize_trial(
     trial.verifier_output = redact_text(output.strip() or (json.dumps(rewards) if rewards else ""), secrets)
     if not m.measured_requests:
         trial.warnings.append("프록시 요청 미관측 · 네트워크 지표 없음")
+    input_required = bool(tel.input_request) or any(
+        "request for input this run cannot answer" in text.lower()
+        for text in (message, error, tel.diagnostic, *tel.error_messages)
+    )
+    if input_required:
+        tool = "Web Search " if tel.input_request == "Web Search" or "web search" in message.lower() else ""
+        trial.warnings.append(f"비대화형 실행에서 {tool}도구가 사용자 입력을 요청했습니다.")
     if error:
-        if "request for input this run cannot answer" in error.lower():
-            trial.warnings.append("비대화형 실행에서 사용자 입력이 필요한 도구 요청으로 중단됐습니다.")
-        trial.warnings.append(redact_text(error[:400], secrets))
+        trial.warnings.append(redact_text(error, secrets)[:400])
     if tel.incomplete_lines:
         trial.warnings.append(f"미완성 JSON 이벤트 {tel.incomplete_lines}건")
     if trial.diff_status in ("unavailable", "partial"):
@@ -200,7 +213,15 @@ def finalize_trial(
         TrialStatus.PASSED if m.passed else (TrialStatus.INFRA_ERROR if cat.is_infra else TrialStatus.FAILED)
     )
     trial.failure_category = cat
-    trial.failure_reason = redact_text(reason[:500], secrets)
+    trial.failure_reason = MISSING_REWARD if kind == MISSING_REWARD else redact_text(reason, secrets)[:500]
+    trial.diagnostics = diagnose(
+        trial,
+        provider_version,
+        first=first,
+        incomplete=bool(tel.incomplete_lines or tel.error_messages),
+        input_required=input_required,
+        proxy_mismatch=bool((proxy or {}).get("model_mismatch")),
+    )
     if cancelled:
         trial.status = TrialStatus.CANCELLED
         trial.failure_category = FailureCategory.NONE
@@ -238,6 +259,8 @@ def publish_evidence(destination: Path, trial: TrialRecord, result: dict, secret
     }
     clean["termination_reason"] = trial.termination_reason
     clean["metrics"] = trial.metrics.model_dump()
+    if trial.diagnostics:
+        clean["diagnostics"] = trial.diagnostics.model_dump()
     (destination / "result.json").write_text(
         json.dumps(redact_obj(clean, secrets), ensure_ascii=False, indent=2), encoding="utf-8"
     )
