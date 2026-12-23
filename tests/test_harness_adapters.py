@@ -76,7 +76,15 @@ def test_opencode_model_thinking_suffix_and_jsonl_parsing() -> None:
         [
             json.dumps({"part": {"type": "step-start"}}),
             json.dumps({"part": {"type": "tool", "tool": "read", "state": {"status": "completed"}}}),
-            json.dumps({"part": {"type": "tool", "tool": "edit", "state": {"status": "error", "error": "oldString not found"}}}),
+            json.dumps(
+                {
+                    "part": {
+                        "type": "tool",
+                        "tool": "edit",
+                        "state": {"status": "error", "error": "oldString not found"},
+                    }
+                }
+            ),
             json.dumps({"part": {"type": "tool", "tool": "edit", "state": {"status": "completed"}}}),
             json.dumps(
                 {
@@ -99,3 +107,74 @@ def test_opencode_model_thinking_suffix_and_jsonl_parsing() -> None:
     assert parsed.output_tokens == 350
     assert parsed.cached_tokens == 400
     assert parsed.cost_usd == 0.012
+
+
+def test_adapter_allowlist_and_versioned_templates():
+    import pytest
+    from pydantic import ValidationError
+
+    from ez_bench.adapters.harness import adapter_snapshot
+    from ez_bench.models import AdapterSnapshot, TargetSpec
+
+    for harness in ("opencode", "pi", "omp"):
+        t = TargetSpec(
+            id="demo",
+            name="Demo",
+            model="demo/private",
+            harness=harness,
+            profile_dir="/private/profile",
+            extra_args=["--session", "private-session"],
+        )
+        snap = adapter_snapshot(
+            t, profile=ProfileMode.STOCK, pinned=True, thinking="private", proxy=True, offline=True
+        )
+        assert snap.has_extra_args and "private" not in snap.model_dump_json()
+        assert "--session" not in snap.options
+        assert "--model" in snap.options
+        if harness == "opencode":
+            assert "--standalone" in snap.options and "--auto" in snap.options
+            assert "<target>#<thinking>" in snap.options
+        if harness == "pi":
+            assert "<isolated>" in snap.options and "--no-context-files" in snap.options
+        if harness == "omp":
+            assert snap.options.count("<target>") == 4
+        with pytest.raises(ValidationError):
+            AdapterSnapshot.model_validate({**snap.model_dump(), "options": ["--session", "/private"]})
+
+
+def test_new_turn_can_reuse_synthetic_response_id():
+    message = {"role": "assistant", "id": "constant", "usage": {"input": 3, "output": 4}}
+    events = [
+        {"type": "turn_start"},
+        {"type": "message_end", "message": message},
+        {"type": "turn_end", "message": message},
+    ]
+    parsed = parse_harness_jsonl("\n".join(map(json.dumps, events * 2)), HarnessKind.OMP)
+    assert parsed.usage_samples == 2 and parsed.input_tokens == 6 and parsed.output_tokens == 8
+
+
+def test_adapter_templates_cover_every_supported_harness_without_launching():
+    from itertools import product
+
+    from ez_bench.adapters.harness import adapter_snapshot
+    from ez_bench.models import TargetSpec
+
+    for kind, profile, pinned, thinking, suffix in product(
+        HarnessKind, ProfileMode, (False, True), (None, "high"), ("", "#variant-name")
+    ):
+        target = TargetSpec(id="lab", name="Lab", model=f"lab/private{suffix}", harness=kind)
+        snapshot = adapter_snapshot(
+            target, profile=profile, pinned=pinned, thinking=thinking, proxy=True, offline=True
+        )
+        assert snapshot.profile == profile and snapshot.pin_single_model == pinned
+        assert "private" not in snapshot.model_dump_json()
+        assert "variant-name" not in snapshot.model_dump_json()
+        if kind == HarnessKind.CODEX:
+            assert snapshot.options == [
+                "exec",
+                "--json",
+                "--model",
+                "<target>#<variant>" if suffix else "<target>",
+            ]
+        if kind == HarnessKind.CUSTOM:
+            assert not snapshot.options

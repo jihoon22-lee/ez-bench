@@ -8,7 +8,14 @@ from html import escape
 
 from ez_bench.analysis.charts import LABELS, Chart, summary_charts, trend_charts
 from ez_bench.analysis.compare import RunComparison
-from ez_bench.models import CellStats, ComparisonMatrix, PairwiseComparison, RunRecord, TrialRecord
+from ez_bench.models import (
+    AdapterSnapshot,
+    CellStats,
+    ComparisonMatrix,
+    PairwiseComparison,
+    RunRecord,
+    TrialRecord,
+)
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.telemetry.diagnostics import COMPILER
 
@@ -49,6 +56,17 @@ def num(value: float | None, digits=1, suffix="") -> str:
 
 def pct(value: float | None) -> str:
     return "—" if value is None else f"{value:.1%}"
+
+
+def adapter_html(snapshot: AdapterSnapshot | None) -> str:
+    if not snapshot:
+        return "기록 없음"
+    extra = '<small class="warn">추가 인수 사용 · 재현 제한</small>' if snapshot.has_extra_args else ""
+    return (
+        f"<details><summary>v{snapshot.version}</summary>"
+        f'<small style="white-space:normal;width:240px">{esc(" ".join(snapshot.options))}</small>'
+        f"</details>{extra}"
+    )
 
 
 def summary_line(c: CellStats) -> str:
@@ -266,6 +284,7 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
                 esc(target.name),
                 esc(target.model),
                 esc(target.thinking_level or "기본"),
+                adapter_html(target.adapter_snapshot),
                 esc(target.provider_version),
                 esc(", ".join(reported) or None),
                 esc(target.binary_digest[:12] if target.binary_digest else None),
@@ -275,7 +294,7 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
     parts.append(
         table(
             "실행 파일과 설정",
-            ["타깃", "모델", "추론 강도", "등록 버전", "실행 버전", "ELF 지문", "설정 지문"],
+            ["타깃", "모델", "추론 강도", "어댑터 계획", "등록 버전", "실행 버전", "ELF 지문", "설정 지문"],
             versions,
             "등록 버전은 Provider의 메타데이터입니다. 실제 실행 파일이 보고한 버전과 다를 수 있습니다.",
         )
@@ -307,6 +326,9 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
                 esc(d.provider_version if d else None),
                 esc(t.harness_version),
                 esc(d.version_status if d else None),
+                adapter_html(t.adapter_snapshot)
+                + (f"<small>{esc(t.adapter_status)}</small>" if t.adapter_status else ""),
+                esc(d.repeated_tool_name_errors if d else None),
                 esc(t.telemetry_status),
                 ("완전" if d.proxy_complete else "불완전") if d else "—",
                 ("완전" if d.harness_complete else "불완전") if d else "—",
@@ -332,6 +354,8 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
                 "등록 버전",
                 "실행 버전",
                 "버전 대조",
+                "시도 어댑터",
+                "중복 도구명 오류",
                 "계측",
                 "프록시",
                 "하네스",
@@ -385,6 +409,7 @@ def render_comparison_report(result: RunComparison) -> str:
                 esc(point.overall.model),
                 esc(point.profile),
                 esc(point.thinking or "기본"),
+                adapter_html(point.adapter_snapshot),
                 esc(point.provider_version),
                 esc(", ".join(point.harness_versions) or None),
                 esc(point.binary_digest[:12] if point.binary_digest else None),
@@ -404,6 +429,7 @@ def render_comparison_report(result: RunComparison) -> str:
                 "모델",
                 "프로필",
                 "추론",
+                "어댑터 계획",
                 "등록 버전",
                 "실행 버전",
                 "ELF 지문",

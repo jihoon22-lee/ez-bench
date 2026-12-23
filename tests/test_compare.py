@@ -242,3 +242,26 @@ def test_escaped_local_svg_and_private_metadata():
     for chart in charts:
         assert chart.svg() in doc
         assert ElementTree.fromstring(chart.svg()).tag == "svg"
+
+
+def test_adapter_history_distinguishes_missing_version_and_option_changes(store):
+    from ez_bench.adapters.harness import adapter_snapshot
+
+    for day in range(1, 5):
+        run = record(f"r{day}", day=day)
+        t = run.targets_snapshot[0]
+        if day > 1:
+            t.adapter_snapshot = adapter_snapshot(
+                t, profile=run.profile_mode, pinned=True, thinking=None, proxy=day != 4, offline=False
+            )
+            t.adapter_snapshot.version = 1 if day == 2 else 2
+        store.create_run(run)
+        store.upsert_trial(sample(run.id))
+    missing = compare_runs(store, ["r1", "r2"])
+    assert "어댑터 기록 유무" in missing.changes and "어댑터 버전" not in missing.changes
+    assert store.get_run("r1").targets_snapshot[0].adapter_snapshot is None
+    versions = compare_runs(store, ["r2", "r3"])
+    assert "어댑터 버전" in versions.changes and "어댑터 옵션" not in versions.changes
+    options = compare_runs(store, ["r3", "r4"])
+    assert "어댑터 옵션" in options.changes and "어댑터 버전" not in options.changes
+    assert "--no-session" in render_comparison_report(options)

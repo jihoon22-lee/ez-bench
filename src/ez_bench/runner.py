@@ -16,6 +16,7 @@ from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfi
 from harbor.trial.hooks import TrialEvent, TrialHookEvent
 from harbor.trial.trial import Trial
 
+from ez_bench.adapters.harness import adapter_snapshot
 from ez_bench.adapters.native import binary_digest, prepare_native
 from ez_bench.artifacts.bundle import export_offline_bundle as export_offline_bundle
 from ez_bench.artifacts.bundle import import_offline_bundle as import_offline_bundle
@@ -202,6 +203,21 @@ async def execute_trial_harbor(
         proxy_active = True
         extra_secrets = (*extra_secrets, proxy_url_for_container)
 
+    trial.adapter_snapshot = adapter_snapshot(
+        target,
+        profile=profile_mode,
+        pinned=pin_single_model,
+        thinking=thinking_level or target.thinking_level,
+        proxy=proxy_active,
+        offline=guardrails.block_container_internet,
+    )
+    if target.adapter_snapshot is None:
+        trial.adapter_status = "unrecorded"
+    elif target.adapter_snapshot != trial.adapter_snapshot:
+        trial.adapter_status = "changed"
+        trial.warnings.append("실행 계획과 현재 어댑터 버전 또는 옵션이 다릅니다.")
+    else:
+        trial.adapter_status = "match"
     trial.metrics_version = 2
     destination = paths.trials_dir / trial.run_id / trial.id / f"attempt-{trial.attempt}"
 
@@ -307,7 +323,9 @@ async def execute_trial_harbor(
             if trial.telemetry_status == "complete":
                 trial.telemetry_status = "partial"
             if not trial.diagnostics.proxy_complete:
-                trial.warnings.append("프록시 계측 일부 누락 · 생성 요청과 TTFT·사용량 표본 또는 속도를 확인하세요.")
+                trial.warnings.append(
+                    "프록시 계측 일부 누락 · 생성 요청과 TTFT·사용량 표본 또는 속도를 확인하세요."
+                )
         if guardrails.strict_metering and not complete_metering(trial):
             trial.warnings.append("엄격 계측 · 효율성 비교에서 제외")
         if trial.metrics.turns >= guardrails.max_turns:

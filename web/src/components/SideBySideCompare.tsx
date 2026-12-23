@@ -1,3 +1,4 @@
+import { AdapterOptions } from "./AdapterOptions";
 import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { api } from "../api";
@@ -87,6 +88,12 @@ function Inspect({
           <div>{d.first_diagnostic}</div>
         </Alert>
       )}
+      {!!d?.repeated_tool_name_errors && (
+        <Alert tone="warn">
+          이름이 중복된 도구 호출 오류 {d.repeated_tool_name_errors}건 · 턴
+          타임라인에서 확인하세요.
+        </Alert>
+      )}
       {!!notices.length && (
         <Alert tone="warn">
           경고 · {warningLabels(notices, d?.input_tool)}
@@ -127,6 +134,19 @@ function Inspect({
             <dd>
               {t.telemetry_status} · {m.usage_source}
             </dd>
+            {d &&
+              (d.harness_usage_samples != null ||
+                d.proxy_usage_samples != null) && (
+                <>
+                  <dt>사용량 표본</dt>
+                  <dd>
+                    하네스 {d.harness_usage_samples ?? "—"} · 프록시{" "}
+                    {d.proxy_usage_samples ?? "—"}
+                  </dd>
+                  <dt>위임 도구 호출</dt>
+                  <dd>{d.delegation_calls ?? "—"}</dd>
+                </>
+              )}
             <dt>시간 / 한도</dt>
             <dd>
               {duration(m.duration_sec)} / {duration(t.effective_timeout_sec)}
@@ -150,6 +170,10 @@ function Inspect({
               {m.edit_errors} / {m.edit_calls}
             </dd>
           </dl>
+          <AdapterOptions
+            snapshot={t.adapter_snapshot}
+            status={t.adapter_status}
+          />
           <details>
             <summary>상세 계측과 과제 정보</summary>
             <dl>

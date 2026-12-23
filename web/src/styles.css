@@ -2247,3 +2247,16 @@ tr:hover td {
   border-top: 1px solid var(--line);
   padding-top: 12px;
 }
+
+.adapter-options {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+td .adapter-options {
+  min-width: 150px;
+  max-width: 340px;
+}
+.adapter-options pre {
+  margin: 8px 0;
+}

@@ -167,7 +167,19 @@ export interface TrialMetrics {
   metering_source: string;
 }
 
+export interface AdapterSnapshot {
+  version: number;
+  options: string[];
+  profile: ProfileMode;
+  pin_single_model: boolean;
+  proxy: boolean;
+  offline: boolean;
+  has_extra_args: boolean;
+}
+
 export interface TrialRecord {
+  adapter_snapshot: AdapterSnapshot | null;
+  adapter_status: "match" | "changed" | "unrecorded" | null;
   diagnostics: {
     score: number | null;
     agent_termination: string;
@@ -181,6 +193,10 @@ export interface TrialRecord {
     proxy_complete: boolean;
     harness_complete: boolean;
     warning_codes: string[];
+    repeated_tool_name_errors: number | null;
+    delegation_calls: number | null;
+    harness_usage_samples: number | null;
+    proxy_usage_samples: number | null;
   } | null;
   metrics_version: number;
   task_timeout_sec: number | null;
@@ -344,6 +360,7 @@ export interface RunEventItem {
 }
 
 export interface TargetSpec {
+  adapter_snapshot: AdapterSnapshot | null;
   provider_version: string | null;
   management: string | null;
   catalog_state: string | null;
@@ -435,6 +452,7 @@ export interface RunPreview {
     | "provider_version"
     | "binary_digest"
     | "config_digest"
+    | "adapter_snapshot"
   > & { estimated_duration_sec: number | null })[];
   tasks: {
     benchmark_id: string;
@@ -496,6 +514,7 @@ export interface Chart {
   items: Shape[];
 }
 export interface Observation {
+  adapter_snapshot: AdapterSnapshot | null;
   run_id: string;
   run_name: string;
   captured_at: string;

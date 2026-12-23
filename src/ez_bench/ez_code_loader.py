@@ -314,6 +314,7 @@ def load_yaml_targets(targets_yaml: Path) -> list[TargetSpec]:
         if not isinstance(entry, dict):
             continue
         data = dict(entry)
+        data.pop("adapter_snapshot", None)
         data.setdefault("source", "yaml")
         harness = HarnessKind(str(data.get("harness", "opencode")))
         if data.get("ez_code_provider_id"):
@@ -338,6 +339,7 @@ def save_yaml_targets(targets_yaml: Path, targets: list[TargetSpec]) -> None:
         d = t.model_dump(
             mode="json",
             exclude={
+                "adapter_snapshot",
                 "binary_exists",
                 "binary_glibc_max",
                 "available_models",

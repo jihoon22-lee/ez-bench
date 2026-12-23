@@ -1,3 +1,4 @@
+import { AdapterOptions } from "./AdapterOptions";
 import { useId, useState } from "react";
 import {
   useMutation,
@@ -170,6 +171,9 @@ function Preview({ plan, refresh }: { plan: RunPreview; refresh: () => void }) {
               {t.provider_version || "버전 미상"} ·{" "}
               {shortDigest(t.binary_digest)}
             </small>
+            {t.adapter_snapshot && (
+              <AdapterOptions snapshot={t.adapter_snapshot} />
+            )}
           </div>
         ))}
       </div>

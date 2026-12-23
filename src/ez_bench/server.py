@@ -319,7 +319,7 @@ def create_app(
         status: RunStatus | None = None,
     ) -> dict[str, Any]:
         runs, total = await asyncio.to_thread(store.search_runs, limit, offset, q, status)
-        return {"runs": [r.model_dump(mode="json") for r in runs], "total": total}
+        return {"runs": [r.public_record() for r in runs], "total": total}
 
     @app.post("/api/runs/preview")
     async def preview_run(req: RunCreateRequest):
@@ -345,21 +345,21 @@ def create_app(
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
         if autostart:
             scheduler.start_run_background(run.id)
-        return {"run": (store.get_run(run.id) or run).model_dump(mode="json")}
+        return {"run": (store.get_run(run.id) or run).public_record()}
 
     @app.get("/api/runs/{run_id}")
     async def get_run_route(run_id: str) -> dict[str, Any]:
         run = store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        return {"run": run.model_dump(mode="json")}
+        return {"run": run.public_record()}
 
     @app.patch("/api/runs/{run_id}")
     async def rename_run_route(run_id: str, req: RenameRequest):
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
         try:
-            return {"run": store.rename_run(run_id, req.name).model_dump(mode="json")}
+            return {"run": store.rename_run(run_id, req.name).public_record()}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
@@ -377,21 +377,21 @@ def create_app(
     @app.post("/api/runs/{run_id}/pause")
     async def pause_run_route(run_id: str) -> dict[str, Any]:
         try:
-            return {"run": scheduler.pause_run(run_id).model_dump(mode="json")}
+            return {"run": scheduler.pause_run(run_id).public_record()}
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
 
     @app.post("/api/runs/{run_id}/resume")
     async def resume_run_route(run_id: str) -> dict[str, Any]:
         try:
-            return {"run": scheduler.resume_run(run_id).model_dump(mode="json")}
+            return {"run": scheduler.resume_run(run_id).public_record()}
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
 
     @app.post("/api/runs/{run_id}/cancel")
     async def cancel_run_route(run_id: str) -> dict[str, Any]:
         try:
-            return {"run": scheduler.cancel_run(run_id).model_dump(mode="json")}
+            return {"run": scheduler.cancel_run(run_id).public_record()}
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
 
@@ -406,7 +406,7 @@ def create_app(
     async def reanalyze_run_route(run_id: str) -> dict[str, Any]:
         try:
             result = await asyncio.to_thread(reanalyze, store, run_id)
-            return {"run": result.model_dump(mode="json")}
+            return {"run": result.public_record()}
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=redact_text(str(exc))) from exc
 

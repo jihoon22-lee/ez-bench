@@ -442,3 +442,64 @@ def test_v2_reanalysis_preserves_attempts_original_and_score(tmp_path):
         assert store.get_trial(t.id) == before and store.get_run(t.run_id) == run_before
         assert all(a.diagnostics is None for a in store.attempts(t.id))
         assert store.reset_trials_for_retry(t.run_id, infra_only=True)[0].diagnostics is None
+
+
+@pytest.mark.parametrize(("harness", "tool"), [("opencode", "read.read"), ("pi", "bash.bash")])
+def test_failed_repeated_tool_names_are_evidence_only(tmp_path, harness, tool):
+    record = trial()
+    record.harness = HarnessKind(harness)
+    folder = tmp_path / "agent"
+    folder.mkdir()
+    events = [
+        {
+            "type": "tool_use",
+            "part": {"type": "tool", "tool": tool, "callID": "bad", "state": {"status": "error"}},
+        },
+        {"type": "tool_execution_end", "toolName": tool, "toolCallId": "bad", "isError": True},
+        {"type": "tool_execution_end", "toolName": tool, "toolCallId": "success"},
+        {"type": "tool_execution_end", "toolName": "namespace.read", "toolCallId": "other", "isError": True},
+    ]
+    (folder / "ez-bench-stream.jsonl").write_text(stream(events))
+    trace = finalize_trial(
+        record, tmp_path, {"verifier_result": {"rewards": {"reward": 1}}}, duration=2, max_turns=9
+    )
+    assert record.status == TrialStatus.PASSED and record.diagnostics.repeated_tool_name_errors == 1
+    assert record.metrics.tool_calls == 3 and record.metrics.tool_errors == 2
+    assert [ev["tool"] for ev in trace if ev.get("issue") == "repeated_tool_name"] == [tool]
+
+
+def test_omp_nested_tool_and_usage_envelopes_are_not_additive(tmp_path):
+    folder = tmp_path / "agent"
+    folder.mkdir()
+    parent = {"id": "p1", "role": "assistant", "usage": {"input": 70, "output": 10}}
+    child = {"id": "child", "role": "assistant", "usage": {"input": 20, "output": 5}}
+    result = {"role": "toolResult", "details": {"messages": [child], "usage": child["usage"]}}
+    final = {**parent, "id": "p2"}
+    log = stream(
+        [
+            {"type": "turn_start"},
+            {"type": "message_update", "usage": parent["usage"]},
+            {"type": "message_end", "message": parent},
+            {"type": "message_end", "message": parent},
+            {"type": "tool_execution_end", "toolCallId": "one", "toolName": "task", "result": result},
+            {"type": "tool_result", "toolCallId": "one", "toolName": "task", "result": result},
+            {"type": "message_end", "message": result},
+            {"type": "turn_end", "message": parent},
+            {"type": "turn_start"},
+            {"type": "message_end", "message": final},
+            {"type": "turn_end", "message": final},
+            {"type": "agent_end", "messages": [parent, result, final]},
+        ]
+    )
+    (folder / "ez-bench-stream.jsonl").write_text(log)
+    t = trial()
+    t.harness = HarnessKind.OMP
+    proxy = {**proxy_summary(3), "input_tokens": 160, "output_tokens": 25}
+    finalize_trial(t, tmp_path, {}, duration=2, max_turns=20, proxy=proxy)
+    assert t.diagnostics.delegation_calls == t.metrics.tool_calls == 1
+    assert t.diagnostics.harness_usage_samples == 2 and t.diagnostics.proxy_usage_samples == 3
+    assert t.metrics.usage_source == "proxy" and t.metrics.total_tokens == 185
+    finalize_trial(t, tmp_path, {}, duration=2, max_turns=20)
+    assert t.metrics.usage_source == "harness_json" and t.metrics.total_tokens == 160
+    assert t.diagnostics.proxy_usage_samples is None
+    assert any("하위 요청" in w for w in t.warnings)

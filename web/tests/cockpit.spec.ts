@@ -688,3 +688,72 @@ test("구형 사용량에서는 기존 두 차원만 제공하고 독립 모델 
     expect((await page.request.delete("/api/targets/" + id)).ok()).toBeTruthy();
   }
 });
+
+test("어댑터 기본 옵션과 재개 시도 상태", async ({ page }) => {
+  await page.goto(
+    "/#/new?" +
+      new URLSearchParams({
+        target: "ezcode:omp",
+        model: "demo/Orion 32B",
+        thinking: "high",
+      }),
+  );
+  const adapter = page.locator(".preview .adapter-options");
+  await adapter.locator("summary").press("Enter");
+  await expect(adapter).toContainText("--offline");
+  await expect(adapter).toContainText(
+    "--smol <target> --slow <target> --plan <target>",
+  );
+  await expect(adapter).not.toContainText("/tmp");
+  await adapter.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await capture(page, "adapter-preview");
+  await page.route("**/api/runs/*/trials/*/trace?*", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.trial.adapter_status = "changed";
+    data.trial.metrics.tool_errors = 1;
+    data.trial.adapter_snapshot = {
+      version: 1,
+      profile: "stock",
+      pin_single_model: true,
+      proxy: true,
+      offline: true,
+      has_extra_args: true,
+      options: [
+        "--print",
+        "--mode",
+        "json",
+        "--no-session",
+        "--agent-dir",
+        "<isolated>",
+        "--model",
+        "<target>",
+        "--no-extensions",
+      ],
+    };
+    Object.assign(data.trial.diagnostics, {
+      repeated_tool_name_errors: 1,
+      delegation_calls: 0,
+      harness_usage_samples: 2,
+      proxy_usage_samples: 2,
+    });
+    await route.fulfill({ json: data });
+  });
+  await page.goto("/#/runs");
+  await page.getByLabel("실행 검색").fill("코드 편집");
+  await expect(page.locator(".run-row")).toHaveCount(1);
+  await page.locator(".run-link").first().click();
+  await page.getByRole("link", { name: "트라이얼", exact: true }).click();
+  await page.getByLabel("타깃 필터").selectOption("example-pi");
+  await page.locator("tbody tr").first().locator("button.link").press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("이름이 중복된 도구 호출 오류");
+  await expect(dialog).toContainText("계획과 다름");
+  await dialog.locator(".adapter-options summary").press("Enter");
+  await expect(dialog).toContainText("추가 인수 사용");
+  await dialog
+    .locator(".adapter-options")
+    .evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await capture(page, "adapter-attempt");
+  await page.keyboard.press("Escape");
+});

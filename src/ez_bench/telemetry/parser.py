@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +36,8 @@ class ParsedHarnessTelemetry:
     turns: int = 0
     tool_calls: int = 0
     tool_errors: int = 0
+    repeated_tool_name_errors: int = 0
+    delegation_calls: int = 0
     edit_calls: int = 0
     edit_errors: int = 0
     input_tokens: int = 0
@@ -129,6 +132,7 @@ def parse_harness_lines(
     delta = ""
     seen_tools: set[str] = set()
     seen_steps: set[str] = set()
+    seen_responses: set[str] = set()
 
     def emit(kind: str, **fields: Any) -> None:
         if keep_events:
@@ -163,6 +167,7 @@ def parse_harness_lines(
             if sid:
                 seen_steps.add(sid)
             tel.turns += 1
+            seen_responses.clear()
             charged = False
             emit("turn_start", timestamp=ev.get("timestamp"))
         elif kind == "message_update":
@@ -185,6 +190,16 @@ def parse_harness_lines(
                     tel.error_messages.append(safe_text(msg["errorMessage"])[:400])
                     emit("error", detail=tel.error_messages[-1])
             usage = _obj(part.get("tokens") or msg.get("usage") or ev.get("usage"))
+            # A delegated tool can include an entire transcript or aggregate usage.
+            # Count only assistant completions here. The proxy already sees child requests.
+            if harness in (HarnessKind.PI, HarnessKind.OMP):
+                response_id = msg.get("id") or msg.get("responseId")
+                if msg.get("role", "assistant") != "assistant":
+                    usage = {}
+                if isinstance(response_id, str) and response_id and usage:
+                    if response_id in seen_responses:
+                        usage = {}
+                    seen_responses.add(response_id)
             if usage and (kind != "turn_end" or not charged):
                 _usage(tel, usage, part.get("cost"))
                 charged = True
@@ -230,7 +245,12 @@ def parse_harness_lines(
                 check_input(str(err))
             failed = bool(err or ev.get("isError") or status in ("failed", "error"))
             tel.tool_calls += 1
+            if (harness, name) in ((HarnessKind.OMP, "task"), (HarnessKind.OPENCODE, "subagent")):
+                tel.delegation_calls += 1
             tel.tool_errors += int(failed)
+            # Record only observed failures. Do not rewrite calls or retry a tool.
+            repeated = failed and bool(re.fullmatch(r"([A-Za-z_][\w-]*)\.\1", name))
+            tel.repeated_tool_name_errors += int(repeated)
             if _is_edit_tool(name):
                 tel.edit_calls += 1
                 tel.edit_errors += int(failed)
@@ -239,6 +259,7 @@ def parse_harness_lines(
                 tool=name,
                 call_id=cid,
                 isError=failed,
+                **({"issue": "repeated_tool_name"} if repeated else {}),
                 args=safe_text(state.get("input")),
                 detail=safe_text(err or state.get("output") or ev.get("result")),
             )

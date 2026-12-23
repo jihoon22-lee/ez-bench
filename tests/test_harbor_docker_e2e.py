@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from ez_bench.adapters.harness import adapter_snapshot
 from ez_bench.catalog import discover_cached_tasks
 from ez_bench.config import BenchPaths
 from ez_bench.models import (
@@ -113,6 +114,11 @@ async def test_harbor_offline_agent_real_docker_roundtrip(
         )
         store.upsert_trial(trial)
 
+        if reason == "completed":
+            target.adapter_snapshot = adapter_snapshot(
+                target, profile=ProfileMode.STOCK, pinned=True, thinking=None, proxy=False, offline=False
+            )
+            target.adapter_snapshot.version = 0
         res = await execute_trial_harbor(
             trial=trial,
             target=target,
@@ -125,6 +131,11 @@ async def test_harbor_offline_agent_real_docker_roundtrip(
             pin_single_model=True,
         )
 
+        if reason == "completed":
+            assert res.adapter_status == "changed" and target.adapter_snapshot.version == 0
+            assert res.adapter_snapshot.version != 0 and "--auto" in res.adapter_snapshot.options
+        else:
+            assert res.adapter_status == "unrecorded" and target.adapter_snapshot is None
         if missing_reward:
             assert res.status == TrialStatus.INFRA_ERROR and res.failure_category == "infra_verifier"
             assert res.diagnostics.verifier_error == reason and res.diagnostics.score is None

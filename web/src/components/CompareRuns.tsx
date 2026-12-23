@@ -1,3 +1,4 @@
+import { AdapterOptions } from "./AdapterOptions";
 import { useEffect, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { FileText, RefreshCw, X } from "lucide-react";
@@ -187,6 +188,7 @@ function Conditions({ points }: { points: Observation[] }) {
               <th>프로필</th>
               <th>등록 버전</th>
               <th>실행 버전</th>
+              <th>어댑터 계획</th>
               <th>추론</th>
               <th>단일 모델</th>
               <th>반복</th>
@@ -209,6 +211,9 @@ function Conditions({ points }: { points: Observation[] }) {
                 <td>{p.profile}</td>
                 <td>{p.provider_version || "—"}</td>
                 <td>{p.harness_versions.join(", ") || "—"}</td>
+                <td>
+                  <AdapterOptions snapshot={p.adapter_snapshot} />
+                </td>
                 <td>{p.thinking || "기본"}</td>
                 <td>{p.pin_single_model ? "고정" : "해제"}</td>
                 <td>{p.repeats}</td>
