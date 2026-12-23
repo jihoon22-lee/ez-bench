@@ -5,7 +5,7 @@ from __future__ import annotations
 import shlex
 from dataclasses import dataclass, field
 
-from ez_bench.models import HarnessKind, ProfileMode
+from ez_bench.models import AdapterSnapshot, HarnessKind, ProfileMode, TargetSpec
 from ez_bench.telemetry.parser import ParsedHarnessTelemetry as ParsedHarnessTelemetry
 from ez_bench.telemetry.parser import parse_harness_jsonl as parse_harness_jsonl
 
@@ -183,4 +183,39 @@ def build_harness_invocation(
         shell_command=shell_cmd,
         env=env,
         fairness_notes=notes,
+    )
+
+
+# Increment when the invocation contract or staging semantics change.
+ADAPTER_VERSION = 1
+
+
+def adapter_snapshot(
+    target: TargetSpec,
+    *,
+    profile: ProfileMode,
+    pinned: bool,
+    thinking: str | None,
+    proxy: bool,
+    offline: bool,
+) -> AdapterSnapshot:
+    # Build from fixed placeholders, never by filtering a real argv, command or environment.
+    template = build_harness_invocation(
+        harness=target.harness,
+        binary_path="",
+        model="<target>#<variant>" if "#" in target.model else "<target>",
+        profile_root="<profile>",
+        prompt_file="",
+        profile_mode=profile,
+        pin_single_model=pinned,
+        thinking_level="<thinking>" if thinking else None,
+    )
+    return AdapterSnapshot(
+        version=ADAPTER_VERSION,
+        options=["<isolated>" if arg == "<profile>/agent" else arg for arg in template.argv[1:]],
+        profile=profile,
+        pin_single_model=pinned,
+        proxy=proxy,
+        offline=offline,
+        has_extra_args=bool(target.extra_args),
     )

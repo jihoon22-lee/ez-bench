@@ -376,6 +376,8 @@ class BenchStore:
                 t.diff_excerpt = t.verifier_output = t.last_output = t.last_tool = ""
                 t.warnings.clear()
                 t.diagnostics = None
+                t.adapter_snapshot = None
+                t.adapter_status = None
                 t.harness_version = None
                 t.metrics = type(t.metrics)()
                 t.termination_reason = t.verifier_status = t.telemetry_status = "unknown"
@@ -531,6 +533,8 @@ class BenchStore:
             trial.termination_reason = "interrupted"
             self.upsert_trial(trial)
             trial.status = TrialStatus.PENDING
+            trial.adapter_snapshot = None
+            trial.adapter_status = None
             self.upsert_trial(trial)
         run.status = RunStatus.PAUSED
         self.save_run(run)

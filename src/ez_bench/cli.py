@@ -519,11 +519,11 @@ def cli_status(
             run = store.get_run(run_id)
             if run is None:
                 raise typer.Exit(code=1)
-            _print_json(run.model_dump(mode="json"))
+            _print_json(run.public_record())
         else:
             runs, total = store.search_runs(limit, offset, q, status)
             if json_out:
-                _print_json({"total": total, "runs": [r.model_dump(mode="json") for r in runs]})
+                _print_json({"total": total, "runs": [r.public_record() for r in runs]})
                 return
             for r in runs:
                 typer.echo(

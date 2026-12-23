@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
+from ez_bench.adapters.harness import adapter_snapshot
 from ez_bench.artifacts.bundle import check_task
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, get_preset
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
@@ -215,8 +216,24 @@ class RunScheduler:
                         (snapshot.source_target_id or snapshot.id, snapshot.model), snapshot
                     )
         for target in selected:
+            target.adapter_snapshot = None
+            if req.execution_mode == ExecutionMode.HARBOR_OFFLINE:
+                target.adapter_snapshot = adapter_snapshot(
+                    target,
+                    profile=req.profile_mode,
+                    pinned=req.pin_single_model,
+                    thinking=target.thinking_level,
+                    proxy=bool(guard.use_metering_proxy and target.proxy_ready),
+                    offline=guard.block_container_internet,
+                )
+                if target.adapter_snapshot.has_extra_args:
+                    warnings.append(f"{target.name} · 추가 인수 사용 · 공개 옵션만으로 완전한 재현 불가")
             prior = last_targets.get((target.source_target_id or target.id, target.model))
             if prior:
+                if not prior.adapter_snapshot:
+                    warnings.append(f"{target.name} · 이전 실행에 어댑터 기록이 없습니다.")
+                elif prior.adapter_snapshot != target.adapter_snapshot:
+                    warnings.append(f"{target.name} · 이전 실행과 어댑터 버전 또는 옵션이 다릅니다.")
                 for attr, label in (
                     ("provider_version", "Provider 버전"),
                     ("binary_digest", "실행 파일"),
@@ -253,6 +270,9 @@ class RunScheduler:
                     "proxy_ready": target.proxy_ready,
                     "estimated_duration_sec": estimate,
                     "provider_version": target.provider_version,
+                    "adapter_snapshot": target.adapter_snapshot.model_dump(mode="json")
+                    if target.adapter_snapshot
+                    else None,
                     "binary_digest": target.binary_digest,
                     "config_digest": target.config_digest,
                 }

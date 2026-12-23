@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ez_bench.config import BenchPaths
 from ez_bench.models import (
+    AdapterSnapshot,
     FailureCategory,
     HarnessKind,
     RunRecord,
@@ -96,6 +97,17 @@ def test_store_checkpoint_infra_retry_and_recovery(tmp_path: Path) -> None:
             benchmark_id="ez-sanity",
             task_id="task-4",
             status=TrialStatus.RUNNING,
+            attempt=1,
+            adapter_status="changed",
+            adapter_snapshot=AdapterSnapshot(
+                version=2,
+                options=["run", "--auto"],
+                profile="stock",
+                pin_single_model=True,
+                proxy=True,
+                offline=False,
+                has_extra_args=False,
+            ),
         )
         for tr in (t_pass, t_model_fail, t_infra, t_stranded):
             store.upsert_trial(tr)
@@ -110,6 +122,10 @@ def test_store_checkpoint_infra_retry_and_recovery(tmp_path: Path) -> None:
         assert recovered == 1
         assert store.get_run("run-001").status == RunStatus.PAUSED
         assert store.get_trial("tr-run").status == TrialStatus.PENDING
+        assert store.get_trial("tr-run").adapter_snapshot is None
+        assert store.get_trial("tr-run").adapter_status is None
+        assert store.attempts("tr-run")[0].adapter_snapshot == t_stranded.adapter_snapshot
+        assert store.attempts("tr-run")[0].adapter_status == "changed"
 
         # Infra-only retry resets ONLY tr-infra, preserving tr-pass and tr-fail
         reset = store.reset_trials_for_retry("run-001", infra_only=True)

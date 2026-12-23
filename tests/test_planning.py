@@ -137,3 +137,64 @@ def test_workspace_diff_includes_untracked_deleted_binary_and_skips_profiles(tmp
     assert "+new" in output and "-old" in output and "deleted file" in output
     assert "added file.txt" in output and "Binary or large file" in output
     assert "secret-value" not in output and "auth.json" not in output
+
+
+def test_adapter_template_preview_status_and_private_extra_args(monkeypatch):
+    import ez_bench.adapters.harness as adapter
+    from ez_bench.ez_code_loader import save_yaml_targets
+    from ez_bench.models import TargetSpec
+
+    paths = BenchPaths.resolve()
+    target = TargetSpec(
+        id="pin",
+        name="Example",
+        model="lab/fixture",
+        harness="omp",
+        executable="/bin/true",
+        extra_args=["--arbitrary", "private-arg", "/private/file"],
+        thinking_level="high",
+    )
+    save_yaml_targets(paths.targets_yaml, [target])
+    body = {"target_ids": ["pin"], "max_tasks_per_benchmark": 1}
+    server = create_app(paths=paths)
+    with TestClient(server) as client:
+
+        def preview():
+            return client.post("/api/runs/preview", json=body).json()
+
+        plan = preview()
+        snap = plan["targets"][0]["adapter_snapshot"]
+        assert snap["has_extra_args"] and snap["profile"] == "stock"
+        assert all(
+            arg in snap["options"]
+            for arg in (
+                "--offline",
+                "--smol",
+                "--slow",
+                "--plan",
+                "--no-judge",
+                "--no-spotlight",
+                "--no-prewalk",
+            )
+        )
+        assert all(
+            value not in str(snap) for value in ("private", "--arbitrary", "/", "fixture", "/bin", "high")
+        )
+        run = client.post("/api/runs?autostart=false", json=body).json()["run"]
+        assert run["targets_snapshot"][0]["adapter_snapshot"] == snap
+        assert server.state.store.get_run(run["id"]).targets_snapshot[0].extra_args == target.extra_args
+        status = CliRunner().invoke(app, ["status", "--run-id", run["id"]])
+        assert json.loads(status.stdout) == client.get("/api/runs/" + run["id"]).json()["run"]
+        assert "private-arg" not in status.stdout and "private-arg" not in str(plan)
+        doc = client.get("/api/runs/" + run["id"] + "/report.html").text
+        assert "--smol" in doc and "private-arg" not in doc
+        monkeypatch.setattr(adapter, "ADAPTER_VERSION", snap["version"] + 1)
+        next_plan = preview()
+        assert next_plan["preview_digest"] != plan["preview_digest"]
+        assert any("어댑터 버전" in w for w in next_plan["warnings"])
+        assert (
+            client.post(
+                "/api/runs?autostart=false", json={**body, "preview_digest": plan["preview_digest"]}
+            ).status_code
+            == 400
+        )

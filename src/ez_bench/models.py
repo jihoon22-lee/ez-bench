@@ -79,6 +79,57 @@ class FailureCategory(StrEnum):
         return self.value.startswith("model_")
 
 
+class AdapterSnapshot(BaseModel):
+    """Public built-in invocation template. Never store a rendered command here."""
+
+    version: int
+    options: list[
+        Literal[
+            "run",
+            "exec",
+            "--json",
+            "json",
+            "stream-json",
+            "-p",
+            "--standalone",
+            "--auto",
+            "--format",
+            "--archived",
+            "--model",
+            "--print",
+            "--mode",
+            "--no-session",
+            "--agent-dir",
+            "--thinking",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-themes",
+            "--no-pty",
+            "--smol",
+            "--slow",
+            "--plan",
+            "--no-prewalk",
+            "--no-judge",
+            "--no-spotlight",
+            "--offline",
+            "--output-format",
+            "<isolated>",
+            "<target>",
+            "<target>#<thinking>",
+            "<target>#<variant>",
+            "<thinking>",
+        ]
+    ]
+    profile: ProfileMode
+    pin_single_model: bool
+    proxy: bool
+    offline: bool
+    has_extra_args: bool
+
+
 class TargetSpec(BaseModel):
     """A concrete (Harness x Model) evaluation target."""
 
@@ -102,6 +153,7 @@ class TargetSpec(BaseModel):
     rpm_limit: int | None = Field(default=None, ge=1)
     tpm_limit: int | None = Field(default=None, ge=1000)
     extra_args: list[str] = Field(default_factory=list)
+    adapter_snapshot: AdapterSnapshot | None = None
     available_models: list[str] = Field(default_factory=list)
     provider_version: str | None = None
     provider_protocol: str | None = None
@@ -282,6 +334,10 @@ class TrialDiagnostics(BaseModel):
     proxy_complete: bool
     harness_complete: bool
     warning_codes: list[str]
+    repeated_tool_name_errors: int | None = None
+    delegation_calls: int | None = None
+    harness_usage_samples: int | None = None
+    proxy_usage_samples: int | None = None
 
 
 class TrialRecord(BaseModel):
@@ -321,6 +377,8 @@ class TrialRecord(BaseModel):
     diff_excerpt: str = ""
     verifier_output: str = ""
     diagnostics: TrialDiagnostics | None = None
+    adapter_snapshot: AdapterSnapshot | None = None
+    adapter_status: Literal["match", "changed", "unrecorded"] | None = None
     started_at: str | None = None
     finished_at: str | None = None
     updated_at: str = Field(default_factory=utc_now_iso)
@@ -346,6 +404,10 @@ class RunRecord(BaseModel):
     total_trials: int = 0
     metrics_version: int = 1
     reanalysis_of: str | None = None
+
+    def public_record(self) -> dict:
+        # Keep private execution inputs usable for resume without exposing free CLI arguments.
+        return self.model_dump(mode="json", exclude={"targets_snapshot": {"__all__": {"extra_args"}}})
 
     @model_validator(mode="before")
     @classmethod

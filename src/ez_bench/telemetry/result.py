@@ -222,6 +222,14 @@ def finalize_trial(
         input_required=input_required,
         proxy_mismatch=bool((proxy or {}).get("model_mismatch")),
     )
+    trial.diagnostics.delegation_calls = tel.delegation_calls if tel.events else None
+    trial.diagnostics.repeated_tool_name_errors = tel.repeated_tool_name_errors if tel.events else None
+    trial.diagnostics.harness_usage_samples = tel.usage_samples if tel.events else None
+    trial.diagnostics.proxy_usage_samples = (proxy or {}).get("usage_samples")
+    if tel.delegation_calls and not trial.diagnostics.proxy_complete:
+        trial.warnings.append("위임 도구 관측 · 하위 요청의 전체 사용량을 확인할 수 없습니다.")
+    if tel.repeated_tool_name_errors:
+        trial.warnings.append(f"도구 이름이 중복된 호출 오류 {tel.repeated_tool_name_errors}건")
     if cancelled:
         trial.status = TrialStatus.CANCELLED
         trial.failure_category = FailureCategory.NONE
@@ -259,6 +267,8 @@ def publish_evidence(destination: Path, trial: TrialRecord, result: dict, secret
     }
     clean["termination_reason"] = trial.termination_reason
     clean["metrics"] = trial.metrics.model_dump()
+    if trial.adapter_snapshot:
+        clean["adapter_snapshot"] = trial.adapter_snapshot.model_dump(mode="json")
     if trial.diagnostics:
         clean["diagnostics"] = trial.diagnostics.model_dump()
     (destination / "result.json").write_text(

@@ -1,3 +1,4 @@
+import { AdapterOptions } from "./AdapterOptions";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -314,6 +315,15 @@ function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
                       !t.diagnostics.submission_issue && (
                         <small className="warn">빌드 실패 · 원인 미상</small>
                       )}
+                    {!!t.diagnostics?.repeated_tool_name_errors && (
+                      <small className="warn">
+                        중복 도구명 오류{" "}
+                        {t.diagnostics.repeated_tool_name_errors}건
+                      </small>
+                    )}
+                    {t.adapter_status === "changed" && (
+                      <small className="warn">어댑터 변경</small>
+                    )}
                     {!!t.diagnostics?.warning_codes.length && (
                       <small className="warn">
                         경고 {t.diagnostics.warning_codes.length}
@@ -427,7 +437,8 @@ function RunSettings({ run }: { run: RunRecord }) {
                 <th>모델</th>
                 <th>추론</th>
                 <th>Provider</th>
-                <th>버전</th>
+                <th>등록 버전</th>
+                <th>어댑터 계획</th>
                 <th>ELF 지문</th>
                 <th>설정 지문</th>
                 <th>동시 실행</th>
@@ -444,6 +455,9 @@ function RunSettings({ run }: { run: RunRecord }) {
                   <td>{t.thinking_level || "기본"}</td>
                   <td>{t.ez_code_provider_id || "독립"}</td>
                   <td>{t.provider_version || "—"}</td>
+                  <td>
+                    <AdapterOptions snapshot={t.adapter_snapshot} />
+                  </td>
                   <td title={t.binary_digest ?? ""}>
                     {shortDigest(t.binary_digest)}
                   </td>

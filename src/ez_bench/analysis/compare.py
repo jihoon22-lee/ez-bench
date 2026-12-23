@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, Field
 
 from ez_bench.models import (
+    AdapterSnapshot,
     CellStats,
     PairwiseComparison,
     RunRecord,
@@ -34,6 +35,7 @@ class Observation(BaseModel):
     metrics_version: int
     reanalysis_of: str | None
     harness_versions: list[str]
+    adapter_snapshot: AdapterSnapshot | None = None
     provider_version: str | None
     binary_digest: str | None
     config_digest: str | None
@@ -178,6 +180,17 @@ def _changed(points: list[Observation], groups: list[_Group], common: set[TaskKe
             values[point.series].add(str(getattr(owner, field)))
         if any(len(v) > 1 for v in values.values()):
             changes.append(label)
+    snapshots = defaultdict(list)
+    for point in points:
+        snapshots[point.series].append(point.adapter_snapshot)
+    for records in snapshots.values():
+        present = [a for a in records if a]
+        if present and len(present) != len(records):
+            changes.append("어댑터 기록 유무")
+        if len({a.version for a in present}) > 1:
+            changes.append("어댑터 버전")
+        if len({a.model_dump_json(exclude={"version"}) for a in present}) > 1:
+            changes.append("어댑터 옵션")
     budgets = defaultdict(set)
     images = defaultdict(set)
     for point, group in zip(points, groups, strict=True):
@@ -189,7 +202,7 @@ def _changed(points: list[Observation], groups: list[_Group], common: set[TaskKe
         changes.append("과제별 시간 한도")
     if any(len(v) > 1 for v in images.values()):
         changes.append("이미지 지문")
-    return changes
+    return list(dict.fromkeys(changes))
 
 
 def compare_runs(
@@ -216,6 +229,10 @@ def compare_runs(
         common = set()
     if any(r.status != RunStatus.COMPLETED for r in runs.values()):
         warnings.append("완료되지 않은 실행이 포함됩니다. 평가가 끝난 과제만 반영합니다.")
+    if any(g.target.adapter_snapshot and g.target.adapter_snapshot.has_extra_args for g in groups):
+        warnings.append("추가 인수의 내용은 비교하지 않습니다. 기록된 옵션만으로 완전한 재현이 어렵습니다.")
+    if any(t.adapter_status == "changed" for g in groups for t in g.trials):
+        warnings.append("계획과 다른 어댑터로 실행한 시도가 있습니다. 트라이얼별 옵션을 확인하세요.")
     if any(g.run.metrics_version < 2 or any(t.metrics_version < 2 for t in g.trials) for g in groups):
         warnings.append("v1 계측이 포함됩니다. 턴과 토큰을 비교하기 전에 원본을 재분석하세요.")
     if any(not t.dataset_version for g in groups for t in g.trials):
@@ -250,6 +267,7 @@ def compare_runs(
             reanalysis_of=r.reanalysis_of,
             harness_versions=sorted({tr.harness_version for tr in group.trials if tr.harness_version}),
             provider_version=t.provider_version,
+            adapter_snapshot=t.adapter_snapshot,
             binary_digest=t.binary_digest,
             config_digest=t.config_digest,
             timeout_policy=r.guardrails.timeout_policy,
