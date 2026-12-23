@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from ez_bench import __version__
 from ez_bench.analysis.charts import summary_charts, trend_charts
 from ez_bench.analysis.compare import compare_runs
+from ez_bench.analysis.latest import Harness, latest_results
 from ez_bench.analysis.replay import reanalyze
 from ez_bench.artifacts.bundle import preflight
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
@@ -28,7 +29,7 @@ from ez_bench.ez_code_loader import (
     save_yaml_targets,
 )
 from ez_bench.integrations.ez_code.client import EzCodeClient
-from ez_bench.models import RunCreateRequest, RunStatus, TargetSpec, TrialStatus
+from ez_bench.models import ProfileMode, RunCreateRequest, RunStatus, TargetSpec, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.report import render_comparison_report, render_static_html_report
 from ez_bench.runner import export_offline_bundle, import_offline_bundle, prefetch_benchmark
@@ -121,13 +122,16 @@ def create_app(
             },
         }
 
-    ez_client = EzCodeClient(ez_code_root, daemon_url)
     last_connected = None
 
-    async def catalog(probe: bool = False) -> dict:
+    async def catalog(probe: bool = False, independent: bool = False) -> dict:
         nonlocal last_connected
         info = await discover_all_targets(
-            resolved_paths, ez_code_root=ez_code_root, daemon_url=daemon_url, probe_models=probe
+            resolved_paths,
+            ez_code_root=ez_code_root,
+            daemon_url=daemon_url,
+            probe_models=probe,
+            independent=independent,
         )
         state = info["ez_code_daemon"]
         if state["connected"]:
@@ -156,13 +160,15 @@ def create_app(
         tz: str = "Asia/Seoul",
     ):
         try:
-            return await ez_client.usage(days=days, by=by, start=start, end=end, tz=tz)
+            return await EzCodeClient(ez_code_root, daemon_url).usage(
+                days=days, by=by, start=start, end=end, tz=tz
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.get("/api/targets")
-    async def get_targets(probe_models: bool = Query(default=False)) -> dict[str, Any]:
-        info = await catalog(probe_models)
+    async def get_targets(probe_models: bool = False, independent: bool = False) -> dict[str, Any]:
+        info = await catalog(probe_models, independent)
         info.pop("providers")
         return {**info, "targets": [redact_obj(t.model_dump(mode="json")) for t in info["targets"]]}
 
@@ -238,6 +244,25 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=redact_text(str(exc))) from exc
 
+    @app.get("/api/v1/results/latest")
+    def results_latest(
+        provider_id: str | None = None,
+        harness: Harness | None = None,
+        model: str | None = None,
+        thinking: str | None = None,
+        profile: ProfileMode = ProfileMode.STOCK,
+        benchmark_id: str | None = None,
+    ):
+        return latest_results(
+            resolved_paths.db_path,
+            provider_id=provider_id,
+            harness=harness,
+            model=model,
+            thinking=thinking,
+            profile=profile,
+            benchmark_id=benchmark_id,
+        )
+
     @app.get("/api/runs")
     async def list_runs_route(
         limit: int = Query(default=50, ge=1, le=200),
@@ -250,7 +275,9 @@ def create_app(
 
     @app.post("/api/runs/preview")
     async def preview_run(req: RunCreateRequest):
-        info = await catalog()
+        info = await discover_all_targets(
+            resolved_paths, ez_code_root=ez_code_root, daemon_url=daemon_url, target_ids=req.target_ids
+        )
         try:
             _, preview = await asyncio.to_thread(scheduler.plan_run, req, info["targets"])
             return redact_obj(preview)
@@ -262,7 +289,7 @@ def create_app(
         req: RunCreateRequest, autostart: bool = Query(default=True)
     ) -> dict[str, Any]:
         discovered = await discover_all_targets(
-            resolved_paths, ez_code_root=ez_code_root, daemon_url=daemon_url, probe_models=False
+            resolved_paths, ez_code_root=ez_code_root, daemon_url=daemon_url, target_ids=req.target_ids
         )
         try:
             run = await asyncio.to_thread(scheduler.create_run, req, discovered["targets"])

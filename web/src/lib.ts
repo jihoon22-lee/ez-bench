@@ -125,3 +125,32 @@ export function route(hash: string) {
     params: new URLSearchParams(query),
   };
 }
+
+export const versionLabels = {
+  match: "일치",
+  mismatch: "불일치",
+  unknown: "미확인",
+};
+
+const resultWarnings: Record<string, string> = {
+  version_unknown: "버전 미확인",
+  version_mismatch: "버전 불일치",
+  verifier_invalid: "채점 무효",
+  build_failed: "빌드 실패 · 원인 미상",
+  compile_error: "컴파일 오류",
+  nonzero_exit: "비정상 종료",
+  input_required: "사용자 입력 필요",
+  partial_metering: "프록시 계측 불완전",
+  partial_harness: "하네스 기록 불완전",
+  small_sample: "소표본 (5과제 미만)",
+};
+
+export function warningLabels(codes: string[], inputTool?: string | null) {
+  return codes
+    .map((code) =>
+      code === "input_required" && inputTool === "Web Search"
+        ? "Web Search 승인 필요"
+        : (resultWarnings[code] ?? "기타 경고"),
+    )
+    .join(" · ");
+}

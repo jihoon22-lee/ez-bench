@@ -116,3 +116,16 @@ def diagnose(
         harness_complete=harness_complete,
         warning_codes=codes,
     )
+
+
+def diagnose_saved(trial: TrialRecord, version: str | None) -> TrialDiagnostics:
+    """Apply the same compatibility rules in explicit copies and read-only summaries."""
+    warnings = "\n".join(trial.warnings)
+    return diagnose(
+        trial,
+        version,
+        incomplete="미완성 JSON 이벤트" in warnings,
+        input_required="비대화형 실행" in warnings
+        or "request for input this run cannot answer" in warnings.lower(),
+        proxy_mismatch="모델 고정 위반" in warnings,
+    )

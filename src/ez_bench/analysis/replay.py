@@ -6,7 +6,7 @@ import uuid
 
 from ez_bench.models import RunRecord, RunStatus, TrialRecord, TrialStatus, utc_now_iso
 from ez_bench.storage import BenchStore
-from ez_bench.telemetry.diagnostics import diagnose
+from ez_bench.telemetry.diagnostics import diagnose_saved
 from ez_bench.telemetry.result import finalize_trial
 
 
@@ -22,15 +22,7 @@ def copy_v2(store: BenchStore, trial: TrialRecord, run_id: str, trial_id: str, v
             run_id, trial_id, store.trace_events(path), attempt=trial.attempt
         )
     if trial.diagnostics is None and trial.status not in (TrialStatus.PENDING, TrialStatus.SKIPPED):
-        warnings = "\n".join(trial.warnings)
-        trial.diagnostics = diagnose(
-            trial,
-            version,
-            incomplete="미완성 JSON 이벤트" in warnings,
-            input_required="비대화형 실행" in warnings
-            or "request for input this run cannot answer" in warnings.lower(),
-            proxy_mismatch="모델 고정 위반" in warnings,
-        )
+        trial.diagnostics = diagnose_saved(trial, version)
     store.upsert_trial(trial)
 
 

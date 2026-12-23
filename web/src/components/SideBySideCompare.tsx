@@ -2,7 +2,13 @@ import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import type { TrialRecord } from "../types";
-import { decimal, duration, shortDigest } from "../lib";
+import {
+  decimal,
+  duration,
+  shortDigest,
+  versionLabels,
+  warningLabels,
+} from "../lib";
 import { Alert, Harness, Loading, Modal, Status } from "./UI";
 
 import { Patch, Timeline } from "./Trace";
@@ -31,19 +37,6 @@ function Inspect({
   const events = query.data!.pages.flatMap((p) => p.events);
   const m = t.metrics;
   const d = t.diagnostics;
-  const warning: Record<string, string> = {
-    version_unknown: "버전 미확인",
-    build_failed: "빌드 실패 · 원인 미상",
-    version_mismatch: "버전 불일치",
-    nonzero_exit: "비정상 종료",
-    input_required:
-      d?.input_tool === "Web Search"
-        ? "Web Search 승인 필요"
-        : "사용자 입력 필요",
-    partial_metering: "프록시 계측 불완전",
-    partial_harness: "하네스 기록 불완전",
-  };
-  const version = { match: "일치", mismatch: "불일치", unknown: "미확인" };
   const verifier =
     t.verifier_status === "invalid"
       ? "무효"
@@ -96,7 +89,7 @@ function Inspect({
       )}
       {!!notices.length && (
         <Alert tone="warn">
-          경고 · {notices.map((code) => warning[code] ?? code).join(" · ")}
+          경고 · {warningLabels(notices, d?.input_tool)}
         </Alert>
       )}
       {!!t.warnings.length && (
@@ -122,7 +115,7 @@ function Inspect({
                 <dd>{d.provider_version || "—"}</dd>
                 <dt>실행 버전</dt>
                 <dd>
-                  {t.harness_version || "—"} · {version[d.version_status]}
+                  {t.harness_version || "—"} · {versionLabels[d.version_status]}
                 </dd>
                 <dt>프록시 계측</dt>
                 <dd>{d.proxy_complete ? "완전" : "불완전"}</dd>

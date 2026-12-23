@@ -3,7 +3,16 @@
 from pathlib import Path
 
 from ez_bench.adapters.native import binary_digest, prepare_native
+from ez_bench.config import ez_code_disabled
 from ez_bench.models import ExecutionMode, RunCreateRequest, TargetSpec
+
+
+def ensure_targets_enabled(targets: list[TargetSpec]) -> None:
+    if ez_code_disabled() and any(
+        t.ez_code_provider_id or t.id.startswith("ezcode:") or t.source.startswith("ez_code_")
+        for t in targets
+    ):
+        raise ValueError("ez-code 연동이 비활성화되어 있습니다.")
 
 
 def select_targets(req: RunCreateRequest, available: list[TargetSpec]) -> list[TargetSpec]:
@@ -21,6 +30,7 @@ def select_targets(req: RunCreateRequest, available: list[TargetSpec]) -> list[T
         base = catalog.get(tid)
         if not base:
             raise ValueError(f"Target not found: {tid}")
+        ensure_targets_enabled([base])
         models = list(dict.fromkeys(req.model_overrides.get(tid) or [base.model]))
         for model in models:
             target = base.model_copy(deep=True)

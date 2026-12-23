@@ -51,7 +51,7 @@ export interface TargetsResponse {
   ez_code_instance_root: string | null;
   ez_code_daemon: {
     connected: boolean;
-    transport: "standalone" | "http" | "unix" | "static";
+    transport: "disabled" | "standalone" | "http" | "unix" | "static";
     checked_at: string;
     last_connected: string | null;
     features: string[];
@@ -516,4 +516,43 @@ export interface CrossRun {
   changes: string[];
   points: Observation[];
   charts: Chart[];
+}
+
+export interface LatestResult extends Pick<
+  CellStats,
+  | "harness"
+  | "model"
+  | "benchmark_id"
+  | "passed_trials"
+  | "evaluated_trials"
+  | "infra_error_trials"
+  | "pass_rate"
+  | "wilson_low"
+  | "wilson_high"
+  | "avg_ttft_ms"
+  | "avg_tokens_per_sec"
+  | "tokens_per_solved"
+  | "avg_duration_sec"
+  | "tool_error_rate"
+  | "edit_error_rate"
+  | "complete_trials"
+  | "proxy_complete_trials"
+  | "harness_complete_trials"
+> {
+  run_id: string;
+  finished_at: string;
+  provider_id: string | null;
+  thinking: string | null;
+  profile: ProfileMode;
+  dataset_version: string | null;
+  task_count: number;
+  repeats: number;
+  pin_single_model: boolean;
+  timeout_policy: string;
+  strict_metering: boolean;
+  provider_version: string | null;
+  harness_versions: string[];
+  version_status: "match" | "mismatch" | "unknown";
+  termination_counts: Record<string, number>;
+  warnings: string[];
 }

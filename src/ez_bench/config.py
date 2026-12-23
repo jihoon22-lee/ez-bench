@@ -132,8 +132,14 @@ def _real_os_home() -> Path:
         return Path.home()
 
 
+def ez_code_disabled() -> bool:
+    return os.environ.get("EZ_BENCH_EZ_CODE", "auto").strip().lower() == "off"
+
+
 def resolve_ez_code_instance_root(explicit: str | Path | None = None) -> Path | None:
     """Locate ez-code instance root read-only without mutating anything."""
+    if ez_code_disabled():
+        return None
     candidates: list[Path] = []
     if explicit:
         root = Path(explicit).expanduser()
@@ -155,6 +161,8 @@ def resolve_ez_code_instance_root(explicit: str | Path | None = None) -> Path | 
 
 
 def resolve_ez_code_daemon_url(explicit: str | None = None) -> str | None:
+    if ez_code_disabled():
+        return None
     raw = explicit or os.environ.get("EZ_CODE_DAEMON_URL") or os.environ.get("EZ_CODE_URL")
     if not raw:
         return None
