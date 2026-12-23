@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS trials (
     FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE
 );
 
+CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trials_run_status ON trials(run_id, status);
 CREATE INDEX IF NOT EXISTS idx_trials_run_target ON trials(run_id, target_id, benchmark_id);
 
@@ -126,18 +127,18 @@ class BenchStore:
         return run
 
     def save_run(self, run: RunRecord) -> RunRecord:
-        run.name = redact_text(run.name)
+        # The executor may hold a snapshot from before a concurrent rename.
+        # Change the name only through rename_run, never on a progress update.
         run.notes = redact_text(run.notes)
         run.updated_at = utc_now_iso()
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE runs
-                SET name = ?, status = ?, preset = ?, payload_json = ?, updated_at = ?
+                SET status = ?, preset = ?, payload_json = json_set(?, '$.name', name), updated_at = ?
                 WHERE id = ?
                 """,
                 (
-                    run.name,
                     run.status.value,
                     run.preset,
                     json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False),
@@ -146,7 +147,23 @@ class BenchStore:
                 ),
             )
             self._conn.commit()
-        return run
+        return self.get_run(run.id) or run
+
+    def rename_run(self, run_id: str, name: str) -> RunRecord:
+        name = redact_text(name.strip())
+        if not 1 <= len(name) <= 160:
+            raise ValueError("실행 이름은 1~160자로 입력하세요.")
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """UPDATE runs SET name=?, updated_at=?,
+                   payload_json=json_set(payload_json, '$.name', ?, '$.updated_at', ?) WHERE id=?""",
+                (name, now, name, now, run_id),
+            )
+            run = self.get_run(run_id)
+            if run is None:
+                raise ValueError("Run not found")
+            return run
 
     def get_run(self, run_id: str) -> RunRecord | None:
         with self._lock:
@@ -156,12 +173,35 @@ class BenchStore:
         return RunRecord.model_validate_json(row["payload_json"])
 
     def list_runs(self, limit: int = 50) -> list[RunRecord]:
+        return self.search_runs(limit=limit)[0]
+
+    def search_runs(
+        self, limit: int = 50, offset: int = 0, q: str = "", status: RunStatus | None = None
+    ) -> tuple[list[RunRecord], int]:
+        conditions, values = [], []
+        if status:
+            conditions.append("status = ?")
+            values.append(status.value)
+        if q.strip():
+            conditions.append("""instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
+                coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
+                coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0""")
+            values.append(q.strip())
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._lock:
+            count = self._conn.execute("SELECT count(*) FROM runs" + where, values).fetchone()[0]
             rows = self._conn.execute(
-                "SELECT payload_json FROM runs ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                "SELECT payload_json FROM runs" + where + " ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
+                (*values, limit, offset),
             ).fetchall()
-        return [RunRecord.model_validate_json(r["payload_json"]) for r in rows]
+        return [RunRecord.model_validate_json(r["payload_json"]) for r in rows], count
+
+    def delete_finished_run(self, run_id: str) -> bool:
+        with self.run_lock(run_id):
+            run = self.get_run(run_id)
+            if run and run.status in (RunStatus.RUNNING, RunStatus.QUEUED, RunStatus.PAUSED):
+                raise ValueError("Finish or cancel this Run before deleting it")
+            return self.delete_run(run_id)
 
     def delete_run(self, run_id: str) -> bool:
         with self._lock:
@@ -380,14 +420,17 @@ class BenchStore:
             self._conn.commit()
             return int(cur.lastrowid or 0)
 
-    def list_events(self, run_id: str, *, after_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+    def list_events(
+        self, run_id: str, *, after_seq: int = 0, limit: int = 200, tail: bool = False
+    ) -> list[dict[str, Any]]:
+        order = "DESC" if tail else "ASC"
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT seq, run_id, kind, message, payload_json, created_at
                 FROM run_events
                 WHERE run_id = ? AND seq > ?
-                ORDER BY seq ASC
+                ORDER BY seq {order}
                 LIMIT ?
                 """,
                 (run_id, after_seq, limit),
@@ -404,7 +447,7 @@ class BenchStore:
                     "created_at": r["created_at"],
                 }
             )
-        return out
+        return out[::-1] if tail else out
 
     def trace_file_path(self, run_id: str, trial_id: str, attempt: int | None = None) -> Path:
         if not all(re.fullmatch(r"[a-zA-Z0-9_-]+", key) for key in (run_id, trial_id)):

@@ -1,8 +1,17 @@
-export type HarnessKind = "opencode" | "pi" | "omp" | "codex" | "claude" | "custom";
+export type HarnessKind =
+  "opencode" | "pi" | "omp" | "codex" | "claude" | "custom";
 export type ProfileMode = "stock" | "user";
 export type ExecutionMode = "harbor_offline" | "ez_code_daemon" | "mock";
-export type RunStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
-export type TrialStatus = "pending" | "running" | "passed" | "failed" | "infra_error" | "cancelled" | "skipped";
+export type RunStatus =
+  "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
+export type TrialStatus =
+  | "pending"
+  | "running"
+  | "passed"
+  | "failed"
+  | "infra_error"
+  | "cancelled"
+  | "skipped";
 
 export interface HealthInfo {
   ok: boolean;
@@ -42,7 +51,10 @@ export interface TargetsResponse {
   ez_code_instance_root: string | null;
   ez_code_daemon: {
     connected: boolean;
-    url: string | null;
+    transport: "standalone" | "http" | "unix" | "static";
+    checked_at: string;
+    last_connected: string | null;
+    features: string[];
     provider_count: number;
     error: string | null;
   };
@@ -78,6 +90,9 @@ export interface PresetSpec {
 }
 
 export interface GuardrailConfig {
+  timeout_policy: "task_default" | "multiplier" | "hard_cap";
+  timeout_multiplier: number;
+  strict_metering: boolean;
   task_timeout_sec: number;
   max_turns: number;
   max_tokens: number;
@@ -90,6 +105,8 @@ export interface GuardrailConfig {
 }
 
 export interface RunRecord {
+  metrics_version: number;
+  reanalysis_of: string | null;
   id: string;
   name: string;
   status: RunStatus;
@@ -115,6 +132,17 @@ export interface RunRecord {
 }
 
 export interface TrialMetrics {
+  measured_requests: number;
+  ttft_samples: number;
+  usage_samples: number;
+  usage_source: string;
+  agent_duration_sec: number | null;
+  verifier_duration_sec: number | null;
+  setup_duration_sec: number | null;
+  reasoning_tokens: number;
+  cache_write_tokens: number;
+  completed_turns: number;
+  http_auth_error_count: number;
   passed: boolean;
   reward: number;
   duration_sec: number;
@@ -140,6 +168,23 @@ export interface TrialMetrics {
 }
 
 export interface TrialRecord {
+  metrics_version: number;
+  task_timeout_sec: number | null;
+  effective_timeout_sec: number | null;
+  stage: string;
+  stage_started_at: string | null;
+  termination_reason: string;
+  telemetry_status: string;
+  verifier_status: string;
+  diff_status: string;
+  network_policy: string;
+  task_checksum: string | null;
+  image_digest: string | null;
+  harness_version: string | null;
+  dataset_version: string | null;
+  last_output: string;
+  last_tool: string;
+  warnings: string[];
   id: string;
   run_id: string;
   target_id: string;
@@ -257,4 +302,120 @@ export interface RunEventItem {
   message: string;
   payload: Record<string, unknown>;
   created_at: string;
+}
+
+export interface TargetSpec {
+  provider_version: string | null;
+  management: string | null;
+  catalog_state: string | null;
+  linked: boolean;
+  default_model: string | null;
+  variants: Record<string, string[]>;
+  lifecycle: string | null;
+  binary_digest: string | null;
+  config_digest: string | null;
+  source_target_id: string | null;
+  proxy_ready: boolean | null;
+  distribution_verified: boolean | null;
+}
+
+export interface UsageMetrics {
+  total?: number;
+  turns?: number;
+  sessions?: number;
+  pricedTurns?: number;
+  cost?: number;
+  input?: number;
+  output?: number;
+  reasoning?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  performance: Partial<
+    Record<
+      | "liveTurns"
+      | "timedTurns"
+      | "avgTtftMs"
+      | "p50TtftMs"
+      | "avgTtfaMs"
+      | "genTokPerSec"
+      | "estTokPerSec"
+      | "toolDurationMs"
+      | "modelDurationMs"
+      | "totalDurationMs",
+      number
+    >
+  >;
+}
+
+export interface UsageResponse {
+  range: { from: string; to: string; tz: string; by: string };
+  groups: (UsageMetrics & { key: string; label: string })[];
+  buckets: (UsageMetrics & { date: string })[];
+  totals: UsageMetrics;
+  previous: UsageMetrics;
+  coverage: Partial<
+    Record<
+      | "sessionsTotal"
+      | "sessionsIngested"
+      | "sessionsOffline"
+      | "sessionsUnreadable",
+      number
+    >
+  >;
+}
+export interface RunPreview {
+  preview_digest: string;
+  targets: (Pick<
+    TargetSpec,
+    | "id"
+    | "model"
+    | "harness"
+    | "thinking_level"
+    | "name"
+    | "concurrency"
+    | "proxy_ready"
+    | "provider_version"
+    | "binary_digest"
+    | "config_digest"
+  > & { estimated_duration_sec: number | null })[];
+  tasks: {
+    benchmark_id: string;
+    task_id: string;
+    task_timeout_sec: number;
+    effective_timeout_sec: number;
+    network_policy: string;
+    verifier_network_policy: string;
+    dataset_version: string;
+    task_checksum: string | null;
+    image_digest?: string;
+  }[];
+  repeats: number;
+  ready: boolean;
+  blockers: string[];
+  warnings: string[];
+  total_trials: number;
+  estimated_duration_sec: number | null;
+  agent_budget_sec: number;
+}
+export interface Preflight {
+  total: number;
+  ready_count: number;
+  ready: boolean;
+  tasks: {
+    benchmark_id: string | null;
+    task_id: string | null;
+    reasons: string[];
+    ready: boolean;
+    image?: string;
+  }[];
+}
+export interface TrialTrace extends TaskCompareEntry {
+  attempts: number[];
+  next_offset: number | null;
+}
+export interface RunQuery {
+  q?: string;
+  status?: RunStatus | "";
+  limit?: number;
+  offset?: number;
 }

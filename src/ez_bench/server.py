@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,7 +26,7 @@ from ez_bench.ez_code_loader import (
     save_yaml_targets,
 )
 from ez_bench.integrations.ez_code.client import EzCodeClient
-from ez_bench.models import RunCreateRequest, TargetSpec, TrialStatus
+from ez_bench.models import RunCreateRequest, RunStatus, TargetSpec, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.report import render_static_html_report
 from ez_bench.runner import export_offline_bundle, import_offline_bundle, prefetch_benchmark
@@ -46,6 +46,11 @@ class BundleExportRequest(BaseModel):
 class PreflightRequest(BaseModel):
     benchmarks: list[str]
     task_ids: list[str] = []
+    verify_runtime: bool = True
+
+
+class RenameRequest(BaseModel):
+    name: str
 
 
 class BundleImportRequest(BaseModel):
@@ -80,7 +85,7 @@ def create_app(
             await scheduler.close()
             store.close()
 
-    app = FastAPI(title="ez-bench", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="ez-bench", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.paths = resolved_paths
     app.state.store = store
     app.state.scheduler = scheduler
@@ -156,6 +161,19 @@ def create_app(
 
     @app.post("/api/targets")
     async def upsert_target(target: TargetSpec) -> dict[str, Any]:
+        if not target.id.strip() or target.id.startswith(("ezcode:", "local:")):
+            raise HTTPException(status_code=400, detail="자동 감지 타깃과 겹치지 않는 ID를 입력하세요.")
+        if target.ez_code_provider_id:
+            providers = (await catalog())["providers"]
+            provider = next(
+                (p for p in providers if p.ez_code_provider_id == target.ez_code_provider_id), None
+            )
+            if (
+                not provider
+                or provider.harness != target.harness
+                or target.model not in provider.available_models
+            ):
+                raise HTTPException(status_code=400, detail="해당 Provider의 하네스와 모델을 확인하세요.")
         existing = load_yaml_targets(resolved_paths.targets_yaml)
         updated = [t for t in existing if t.id != target.id]
         target.source = "yaml"
@@ -196,7 +214,9 @@ def create_app(
     @app.post("/api/benchmarks/preflight")
     async def offline_preflight(req: PreflightRequest):
         try:
-            return await asyncio.to_thread(preflight, resolved_paths, req.benchmarks, req.task_ids)
+            return await asyncio.to_thread(
+                preflight, resolved_paths, req.benchmarks, req.task_ids, verify_runtime=req.verify_runtime
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
@@ -212,9 +232,14 @@ def create_app(
             raise HTTPException(status_code=500, detail=redact_text(str(exc))) from exc
 
     @app.get("/api/runs")
-    async def list_runs_route(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
-        runs = store.list_runs(limit=limit)
-        return {"runs": [r.model_dump(mode="json") for r in runs]}
+    async def list_runs_route(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        q: str = Query("", max_length=160),
+        status: RunStatus | None = None,
+    ) -> dict[str, Any]:
+        runs, total = await asyncio.to_thread(store.search_runs, limit, offset, q, status)
+        return {"runs": [r.model_dump(mode="json") for r in runs], "total": total}
 
     @app.post("/api/runs/preview")
     async def preview_run(req: RunCreateRequest):
@@ -247,18 +272,24 @@ def create_app(
             raise HTTPException(status_code=404, detail="Run not found")
         return {"run": run.model_dump(mode="json")}
 
-    @app.delete("/api/runs/{run_id}")
-    async def delete_run_route(run_id: str) -> dict[str, Any]:
+    @app.patch("/api/runs/{run_id}")
+    async def rename_run_route(run_id: str, req: RenameRequest):
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        if scheduler.is_active(run_id) or store.get_run(run_id).status.value in (
-            "running",
-            "queued",
-            "paused",
-        ):
+        try:
+            return {"run": store.rename_run(run_id, req.name).model_dump(mode="json")}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.delete("/api/runs/{run_id}")
+    async def delete_run_route(run_id: str) -> dict[str, Any]:
+        if scheduler.is_active(run_id):
             raise HTTPException(status_code=409, detail="Finish or cancel this Run before deleting it")
-        with store.run_lock(run_id):
-            store.delete_run(run_id)
+        try:
+            if not store.delete_finished_run(run_id):
+                raise HTTPException(status_code=404, detail="Run not found")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=redact_text(str(exc))) from exc
         return {"ok": True, "deleted": run_id}
 
     @app.post("/api/runs/{run_id}/pause")
@@ -303,11 +334,13 @@ def create_app(
         status: TrialStatus | None = None,
         target_id: str | None = None,
         benchmark_id: str | None = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
         trials = store.list_trials(run_id, status=status, target_id=target_id, benchmark_id=benchmark_id)
-        return {"trials": [t.model_dump(mode="json") for t in trials]}
+        exclude = {"diff_excerpt", "verifier_output", "last_output", "trace_path"} if compact else set()
+        return {"trials": [t.model_dump(mode="json", exclude=exclude) for t in trials]}
 
     @app.get("/api/runs/{run_id}/trials/{trial_id}/trace")
     async def get_trial_trace_route(
@@ -404,33 +437,46 @@ def create_app(
             headers={"Content-Disposition": f'inline; filename="ez-bench-{run.id}.html"'},
         )
 
+    @app.get("/api/runs/{run_id}/history")
+    async def run_history(run_id: str, limit: int = Query(50, ge=1, le=500)):
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"events": store.list_events(run_id, tail=True, limit=limit)}
+
     @app.get("/api/runs/{run_id}/events")
-    async def stream_run_events(run_id: str, after_seq: int = Query(default=0, ge=0)) -> StreamingResponse:
+    async def stream_run_events(
+        run_id: str, after_seq: int = Query(default=0, ge=0), last_event_id: int = Header(0, ge=0)
+    ) -> StreamingResponse:
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
 
         async def _sse():
-            history = store.list_events(run_id, after_seq=after_seq, limit=300)
-            last_seq = after_seq
-            for ev in history:
-                last_seq = max(last_seq, int(ev["seq"]))
-                yield f"id: {ev['seq']}\nevent: {ev['kind']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-
+            # Subscribe first. The queue only wakes the reader, SQLite is authoritative
+            # across reconnects, queue overflow and CLI-owned runs in another process.
             q = scheduler.subscribe(run_id)
+            last_seq = max(after_seq, last_event_id)
             try:
                 while True:
-                    try:
-                        ev = await asyncio.wait_for(q.get(), timeout=15.0)
-                        if int(ev["seq"]) <= last_seq:
-                            continue
+                    while not q.empty():
+                        q.get_nowait()
+                    page = store.list_events(run_id, after_seq=last_seq, limit=300)
+                    for ev in page:
                         last_seq = int(ev["seq"])
                         yield f"id: {ev['seq']}\nevent: {ev['kind']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    if len(page) == 300:
+                        continue
+                    try:
+                        await asyncio.wait_for(q.get(), timeout=3.0)
                     except TimeoutError:
                         yield ": keepalive\n\n"
             finally:
                 scheduler.unsubscribe(run_id, q)
 
-        return StreamingResponse(_sse(), media_type="text/event-stream")
+        return StreamingResponse(
+            _sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # Mount zero-CDN built React cockpit bundle if present
     web_dist = _resolve_web_dist_dir()

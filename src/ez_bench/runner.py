@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
+from harbor.trial.hooks import TrialEvent, TrialHookEvent
 from harbor.trial.trial import Trial
 
 from ez_bench.adapters.native import binary_digest, prepare_native
@@ -116,6 +117,8 @@ async def execute_trial_harbor(
     """Execute one Harbor Trial in-process using EzBenchOfflineAgent + host metering proxy."""
     t0 = time.perf_counter()
     trial.started_at = utc_now_iso()
+    trial.stage = "setup"
+    trial.stage_started_at = trial.started_at
     trial.attempt += 1
     trial.status = TrialStatus.RUNNING
     store.upsert_trial(trial)
@@ -239,6 +242,26 @@ async def execute_trial_harbor(
                     ),
                 )
                 harbor_trial = await Trial.create(cfg)
+
+                async def record_stage(hook: TrialHookEvent) -> None:
+                    # Persist only phase and time. The hook config contains private environment data.
+                    trial.stage = hook.event.value
+                    trial.stage_started_at = hook.timestamp.isoformat()
+                    store.upsert_trial(trial)
+                    store.append_event(
+                        trial.run_id,
+                        "trial_stage",
+                        f"[{target.name}] {trial.task_id} · {trial.stage}",
+                        {"trial_id": trial.id, "stage": trial.stage},
+                    )
+
+                for phase in (
+                    TrialEvent.ENVIRONMENT_START,
+                    TrialEvent.AGENT_START,
+                    TrialEvent.AGENT_END,
+                    TrialEvent.VERIFICATION_START,
+                ):
+                    harbor_trial.add_hook(phase, record_stage)
                 harbor_trial.agent.target = target
                 harbor_trial.agent.native = native
                 harbor_trial.agent.allow_env_values = allow_env_vals
@@ -301,6 +324,8 @@ async def execute_trial_mock(
 ) -> TrialRecord:
     """Fast deterministic simulator for testing UI, scheduler, stats, and retry flows without LLM calls."""
     trial.started_at = utc_now_iso()
+    trial.stage = "simulation"
+    trial.stage_started_at = trial.started_at
     trial.attempt += 1
     trial.metrics_version = 2
     trial.telemetry_status = "simulated"

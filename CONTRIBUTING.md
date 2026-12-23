@@ -4,7 +4,7 @@
 
 ## 로컬 개발 환경
 
-필수 도구: Python 3.12+, `uv`, `bun` (또는 Node.js 24+), Docker (Harbor E2E 실행 시).
+개발에는 Python 3.12+, `uv`, Bun, Node.js 22.12+ 및 Docker가 필요합니다.
 
 ```bash
 make setup
@@ -12,7 +12,11 @@ make build
 make lint
 make test
 make check-docs
+(cd web && bunx playwright install --only-shell chromium)
+make test-ui
 ```
+
+`make test`는 Docker E2E와 Vitest를 포함합니다. `make test-ui`는 별도 임시 데이터·프로필과 모의 서버로 1440×900, 390×844 화면을 점검합니다. `EZ_BENCH_TEST_PORT`로 테스트 전용 포트(기본 19875)를, `EZ_BENCH_SCREENSHOTS`로 캡처 저장 위치(기본 `web/screenshots/`)를 지정합니다. 실행 중인 서버를 재사용하지 않습니다.
 
 ## PR 체크리스트
 

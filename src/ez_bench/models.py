@@ -212,6 +212,7 @@ class RunCreateRequest(BaseModel):
     """Request to create and launch a benchmark matrix run."""
 
     name: str = ""
+    preview_digest: str | None = None
     target_ids: list[str] = Field(min_length=1)
     preset: str = "sanity"
     benchmarks: list[str] = Field(default_factory=list)
@@ -292,6 +293,8 @@ class TrialRecord(BaseModel):
     network_policy: str = "unknown"
     image_digest: str | None = None
     diff_status: str = "unknown"
+    stage: str = "pending"
+    stage_started_at: str | None = None
     harness_version: str | None = None
     last_output: str = ""
     last_tool: str = ""
