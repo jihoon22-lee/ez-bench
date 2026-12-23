@@ -1,5 +1,6 @@
 """Check packaged assets byte for byte, and run the installed wheel outside the checkout."""
 
+import json
 import os
 import subprocess
 import sys
@@ -12,17 +13,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 SMOKE = """
+from importlib.metadata import version
 from pathlib import Path
 from fastapi.testclient import TestClient
 from ez_bench import __version__
 from ez_bench.server import create_app, _resolve_web_dist_dir
 
 base=_resolve_web_dist_dir()
+assert version("ez-bench") == __version__
 assert base and base.name == "_web" and Path.cwd() in base.parents
 with TestClient(create_app()) as client:
     assert client.get("/api/health").json()["version"] == __version__
     assert client.get("/").content == (base / "index.html").read_bytes()
     assert client.get("/api/runs").json()["total"] == 0
+    assert client.get("/api/ez-code/status").json()["transport"] == "disabled"
+    assert client.get("/api/v1/results/latest").json() == {"api_version": 1, "results": []}
     for file in base.rglob("*"):
         if file.is_file():
             response=client.get("/"+file.relative_to(base).as_posix())
@@ -65,11 +70,16 @@ def main():
         env = {k: v for k, v in env.items() if not k.startswith(("EZ_CODE_", "EZ_BENCH_", "PYTHON"))}
         env.update(
             HOME=tmp,
+            EZ_BENCH_EZ_CODE="off",
             EZ_CODE_INSTANCE_ROOT=str(temp / "absent"),
             EZ_BENCH_DATA_DIR=str(temp / "db"),
             EZ_BENCH_CONFIG_DIR=str(temp / "config"),
         )
         subprocess.run([python, "-I", "-c", SMOKE], cwd=temp, env=env, check=True)
+        result = subprocess.check_output(
+            [str(temp / ".venv/bin/ez-bench"), "results", "latest"], cwd=temp, env=env
+        )
+        assert json.loads(result) == {"api_version": 1, "results": []}
 
 
 if __name__ == "__main__":

@@ -25,6 +25,10 @@ def check_versions() -> list[str]:
     errors: list[str] = []
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     py_ver = str(pyproject["project"]["version"])
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    versions = [p["version"] for p in lock["package"] if p["name"] == pyproject["project"]["name"]]
+    if versions != [py_ver]:
+        errors.append(f"Version mismatch: pyproject.toml={py_ver} vs uv.lock={versions}")
 
     init_text = (ROOT / "src" / "ez_bench" / "__init__.py").read_text(encoding="utf-8")
     m = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
@@ -41,14 +45,22 @@ def check_versions() -> list[str]:
     rel_note = ROOT / "release-notes" / f"v{py_ver}.md"
     if not rel_note.is_file() or rel_note.stat().st_size == 0:
         errors.append(f"Missing or empty release notes file: {rel_note.relative_to(ROOT)}")
+    elif rel_note.read_text(encoding="utf-8").splitlines()[0] != f"# ez-bench v{py_ver}":
+        errors.append(f"Incorrect release notes heading for v{py_ver}")
 
     roadmap = (ROOT / "ROADMAP.md").read_text(encoding="utf-8")
     if f"v{py_ver}" not in roadmap:
         errors.append(f"ROADMAP.md does not mention current version v{py_ver}")
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    if f"v{py_ver}" not in readme:
-        errors.append(f"README.md does not mention current version v{py_ver}")
+    if f"(release-notes/v{py_ver}.md)" not in readme:
+        errors.append(f"README.md does not link release notes for v{py_ver}")
+    for name in ("README.md", "docs/deployment.md"):
+        path = ROOT / name
+        if not path.is_file() or f"ez_bench-{py_ver}-py3-none-any.whl" not in path.read_text(
+            encoding="utf-8"
+        ):
+            errors.append(f"Incorrect or missing wheel name in {name}")
 
     return errors
 
@@ -64,6 +76,10 @@ def check_required_files() -> list[str]:
         "Makefile",
         "docs/architecture.md",
         "docs/benchmarks.md",
+        "docs/deployment.md",
+        "docs/results-v1.md",
+        "docs/usage-launch.md",
+        "docs/adapter-evidence.md",
         "examples/targets.example.yaml",
     ]
     errors: list[str] = []
@@ -80,6 +96,7 @@ def check_markdown_links() -> list[str]:
         ROOT / "ROADMAP.md",
         ROOT / "AGENTS.md",
         ROOT / "CONTRIBUTING.md",
+        ROOT / "SECURITY.md",
         *(ROOT / "docs").glob("*.md"),
         *(ROOT / "release-notes").glob("*.md"),
     ]
