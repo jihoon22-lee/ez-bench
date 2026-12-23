@@ -115,6 +115,12 @@ function RunActions({ run }: { run: RunRecord }) {
           <FileText />
           HTML 리포트
         </a>
+        <a
+          className="btn"
+          href={"#/compare?run_id=" + encodeURIComponent(run.id)}
+        >
+          실행 비교
+        </a>
         <RunEditActions
           run={run}
           onDeleted={() => (window.location.hash = "#/runs")}

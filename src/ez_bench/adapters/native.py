@@ -143,6 +143,7 @@ class NativeProfile:
     api_key: str | None = field(repr=False)
     files: list[tuple[Path, str]] = field(repr=False)
     digest: str
+    auth: tuple[str, dict] | None = field(default=None, repr=False)
 
     def render(self, proxy_url: str | None) -> str:
         if proxy_url:
@@ -243,9 +244,12 @@ def prepare_native(target: TargetSpec, mode: ProfileMode, env: dict[str, str] | 
                 continue
         else:
             fingerprint.update(str(source.stat().st_mtime_ns).encode())
-    return NativeProfile(
+    native = NativeProfile(
         path, cfg, settings, url_key, upstream, provider, header, api_key, files, fingerprint.hexdigest()
     )
+    if env is not None:
+        native.auth = auth_entry(target, native)
+    return native
 
 
 def auth_entry(target: TargetSpec, native: NativeProfile) -> tuple[str, dict] | None:

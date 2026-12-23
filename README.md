@@ -2,21 +2,23 @@
 
 **ez-bench**는 실제 서빙되는 사내·로컬·무료/상용 모델과 코딩 에이전트 하네스(`opencode`, `pi`, `omp`)의 **결합 성능(실전 코딩·에이전트 수행력 + 하네스 효율성)**을 격리된 Harbor Docker 샌드박스에서 공정하고 재현 가능하게 비교·측정하는 독립 벤치마크 플랫폼입니다.
 
-[v0.1.0 릴리스 노트](release-notes/v0.1.0.md) · [로드맵 및 검증 기록](ROADMAP.md) · [아키텍처](docs/architecture.md) · [벤치마크 카탈로그](docs/benchmarks.md) · [개발 지침](AGENTS.md)
+[v0.2.0 릴리스 노트](release-notes/v0.2.0.md) · [로드맵 및 검증 기록](ROADMAP.md) · [아키텍처](docs/architecture.md) · [벤치마크 카탈로그](docs/benchmarks.md) · [개발 지침](AGENTS.md)
 
 ## 왜 ez-bench인가?
 
 같은 LLM이라도 **서빙 환경(양자화·컨텍스트·툴콜 파서) + 에이전트 하네스(시스템 프롬프트·편집 도구·서브에이전트 루프)** 조합에 따라 실전 통과율·턴 수·토큰 소모·도구 오류율이 크게 달라집니다. `ez-bench`는 외부 벤치마크 점수에 의존하지 않고, **내가 실제로 쓰는 하네스 바이너리와 서빙 모델 조합**을 표준 벤치마크 위에서 직접 측정합니다.
 
-## v0.1.0 핵심 기능
+## v0.2.0 핵심 기능
 
 - **`ez-code` 읽기 전용 연계** · `$EZ_CODE_INSTANCE_ROOT/providers.json`과 Daemon의 Unix 소켓에서 모델 및 추론 옵션을 읽고 실사용 통계를 조회합니다. 독립 `targets.yaml`도 같은 Harbor 경로로 실행합니다.
 - **Harbor 0.31.0 백엔드 + 오프라인 ELF 어댑터** · 컨테이너 내부에서 외부 인터넷으로 CLI를 설치하지 않고, 호스트의 `opencode` · `pi` · `omp` 단일 ELF 바이너리(`GLIBC_2.17`)를 오프라인 주입합니다.
 - **하네스 공정성 통제** · 기본 `stock`(순정 격리: 사용자 스킬·플러그인·확장·MCP 제외, 모델·인증 정의만 최소 스테이징)과 `user`(실사용 프로필 스냅샷) 모드를 분리하고, `omp`의 보조 모델(`--smol`·`--slow`·`--plan`)까지 대상 모델에 강제 고정(`--offline`·`--no-prewalk`·`--no-judge`·`--no-spotlight`)합니다.
-- **호스트 투명 계측 프록시 + JSON 이중 수집** · `/t/<trial_id>/<임시 경로>` 기반 역프록시로 3개 하네스 공통 TTFT(평균·p95), tok/s, 입출력·캐시 토큰, 해결당 토큰(`tokens/solved`), 턴당 시스템 프롬프트 오버헤드(harness tax), 툴콜·편집 오류율, 429·5xx 재시도를 계측합니다.
-- **6대 벤치마크 · 5단 프리셋 · 결정적 층화 샘플링** · Harbor 공식 레지스트리의 6대 벤치마크(`terminal-bench@2.0`, `aider-polyglot@1.0`, `swebench-verified@1.0`, `swebench_multilingual@1.0`, `swebenchpro@1.0`, `featurebench@1.0`, `livecodebench@6.0`)와 내장 오프라인 `ez-sanity`를 `sanity` · `balanced` · `precision` · `deep` · `custom` 프리셋으로 실행합니다.
+- **호스트 투명 계측 프록시 + JSON 이중 수집** · `/t/<trial_id>/<임시 경로>` 기반 역프록시로 3개 하네스 공통 TTFT(평균·p95), tok/s, 입출력·캐시 토큰, 해결당 토큰(`tokens/solved`), 생성 요청당 시스템 프롬프트와 도구 정의의 크기(harness tax), 툴콜·편집 오류율, 429·5xx 재시도를 계측합니다.
+- **외부 벤치마크 · 5단 프리셋 · 결정적 층화 샘플링** · Harbor 공식 레지스트리의 외부 벤치마크 7종(`terminal-bench@2.0`, `aider-polyglot@1.0`, `swebench-verified@1.0`, `swebench_multilingual@1.0`, `swebenchpro@1.0`, `featurebench@1.0`, `livecodebench@6.0`)와 내장 오프라인 `ez-sanity`를 `sanity` · `balanced` · `precision` · `deep` · `custom` 프리셋으로 실행합니다.
 - **통계 신뢰도 & 자동 오류 분리** · Wilson 95% 신뢰구간, unbiased `pass@k`, `mean@k`, Paired Bootstrap 95% Delta CI, exact McNemar p-value를 계산하며, 인프라 장애(`infra_*`)와 모델 실패(`model_*`)를 자동 분리해 `retry --infra-only`로 인프라 오류만 재시도합니다.
 - **폐쇄망 사전 캐싱 · 에어갭 번들 · 풀 컨트롤 웹 콕핏 (CDN 0)** · `prefetch` 사전 캐시와 `bundle export/import` `.tar.gz` 반입, 실시간 SSE 모니터링·나란히 Diff/트레이스 비교가 가능한 CDN 0 React/TypeScript 웹 대시보드, 단일 정적 HTML 리포트 내보내기를 제공합니다.
+- **실행 간 분석** · 실행별 전체 표본과 공통 과제 표본을 구분합니다. Wilson 구간, 파레토 산점도, 토큰 구성, 하네스 세금 및 실패 분류, 시계열을 로컬 SVG로 표시합니다.
+- **계측과 복구** · 타임아웃 후에도 부분 결과와 마지막 출력을 저장합니다. 각 시도의 로그, Git·일반 작업공간의 변경 내역, 채점 결과를 나란히 볼 수 있습니다.
 
 ## 아키텍처 개요
 
@@ -34,7 +36,7 @@ flowchart TB
   end
   subgraph SANDBOX["Harbor Docker 격리 샌드박스"]
     AGT["EzBenchOfflineAgent (로컬 ELF 마운트 · stock/user)"]
-    VER["6대 벤치마크 + 공식 채점기"]
+    VER["외부 벤치마크 + 공식 채점기"]
   end
   UI["React/TS 웹 콕핏 (CDN 0) & 정적 HTML 리포트"]
   SRC --> SCHED
@@ -52,7 +54,15 @@ flowchart TB
 
 ## 설치 및 빠른 시작
 
-지원 환경은 Linux(x86_64, Ubuntu 24.04 / WSL2 검증)이며 Python 3.12+, `uv`, `bun`(프런트 빌드 시), Docker가 필요합니다.
+지원 환경은 Linux(x86_64, Ubuntu 24.04 / WSL2 검증)입니다. Python 3.12+, `uv`와 Docker를 사용합니다. [릴리스](https://github.com/jihoon22-lee/ez-bench/releases/tag/v0.2.0)에서 받은 wheel에는 웹 번들이 포함되어 있습니다. 다운로드한 파일을 별도 환경에 설치할 수 있습니다.
+
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python ./ez_bench-0.2.0-py3-none-any.whl
+.venv/bin/ez-bench serve
+```
+
+소스에서 개발할 때는 Bun과 Node.js도 준비하세요.
 
 ```bash
 git clone https://github.com/jihoon22-lee/ez-bench.git
@@ -118,7 +128,19 @@ uv run ez-bench retry <run_id> --infra-only
 uv run ez-bench report <run_id> -o /tmp/report.html
 ```
 
-### 4. 웹 대시보드 실행 (PC & 모바일 Tailnet)
+### 4. 실행 간 비교
+
+```bash
+# 같은 타깃 ID를 실행 시각 순으로 추적
+uv run ez-bench compare RUN_A RUN_B --target pics-pi
+# ID가 바뀌었거나 다른 하네스라면 실행마다 타깃을 지정
+uv run ez-bench compare RUN_A RUN_B --pick RUN_A:old-pi --pick RUN_B:new-pi
+uv run ez-bench report RUN_A --compare RUN_B -o /tmp/compare.html
+```
+
+웹 **실행 비교**에서 공통 과제와 각 실행의 전체 과제를 전환할 수 있습니다. `GET /api/compare-runs?run_id=RUN_A&run_id=RUN_B`는 JSON을, 같은 조건의 `GET /api/compare-runs/report.html`은 단일 HTML을 반환합니다. 여러 타깃 중 하나만 비교할 때는 `target_id`, 실행별로 직접 선택할 때는 `pick=RUN_A:old-pi&pick=RUN_B:new-pi`를 사용합니다.
+
+### 5. 웹 대시보드 실행 (PC & 모바일 Tailnet)
 
 ```bash
 # 로컬 PC 전용
@@ -150,6 +172,8 @@ ez-bench reanalyze LEGACY_RUN_ID
 ```
 
 `ez-bench delete RUN_ID`는 확인 후 완료·실패·취소된 실행의 DB 기록을 삭제합니다. 트레이스 파일과 HTML 리포트는 보존됩니다. 계측, 제어 방식과 복구 절차는 [아키텍처](docs/architecture.md)를 참고하세요.
+
+배포본 설치와 전환·복구 절차는 [사용자 단위 운영 배포](docs/deployment.md)를 참고하세요.
 
 ## 데이터 저장과 보안
 

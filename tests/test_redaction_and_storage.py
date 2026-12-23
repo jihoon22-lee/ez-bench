@@ -119,9 +119,75 @@ def test_store_checkpoint_infra_retry_and_recovery(tmp_path: Path) -> None:
         assert store.get_trial("tr-pass").status == TrialStatus.PASSED
 
         # Trace JSONL redaction roundtrip
-        store.write_trace_events("run-001", "tr-pass", [{"token": "abc123456789", "msg": "Bearer xyz987654321"}])
+        store.write_trace_events(
+            "run-001", "tr-pass", [{"token": "abc123456789", "msg": "Bearer xyz987654321"}]
+        )
         lines = store.read_trace_events("run-001", "tr-pass")
         assert lines[0]["token"] == "[REDACTED]"
         assert "xyz987654321" not in lines[0]["msg"]
     finally:
         store.close()
+
+
+def test_server_exception_and_runtime_credentials_are_masked(tmp_path):
+    import json
+    import logging
+
+    from ez_bench.adapters.native import prepare_native
+    from ez_bench.models import ProfileMode, TargetSpec
+    from ez_bench.redaction import MaskedFormatter, credential_values
+
+    provider = tmp_path / "profile"
+    provider.mkdir()
+    (provider / "auth.json").write_text(
+        json.dumps(
+            {
+                "demo": {"type": "oauth", "access": "test_access_code", "refresh": "opaque_refresh_code"},
+                "other": {"key": "unrelated"},
+            }
+        )
+    )
+    target = TargetSpec(id="demo", name="demo", model="demo/model", harness="pi", profile_dir=str(provider))
+    assert prepare_native(target, ProfileMode.STOCK).auth is None
+    profile = prepare_native(target, ProfileMode.STOCK, {})
+    values = credential_values(profile.auth[1])
+    assert values == ("test_access_code", "opaque_refresh_code")
+    assert "test_access_code" not in repr(profile)
+    assert redact_text("printed test_access_code", values) == "printed [REDACTED]"
+    record = logging.LogRecord(
+        "uvicorn.error",
+        logging.ERROR,
+        "",
+        1,
+        "Bearer %s /t/trial/%s/stream",
+        ("synthetic123", "r" * 32),
+        None,
+    )
+    rendered = MaskedFormatter().format(record)
+    assert "synthetic123" not in rendered and "r" * 32 not in rendered
+
+
+def test_cli_invalid_env_does_not_echo_secret():
+    from typer.testing import CliRunner
+
+    from ez_bench.cli import app
+
+    invalid = "sensitive-test-placeholder"
+    result = CliRunner().invoke(
+        app,
+        [
+            "targets",
+            "add",
+            "--id",
+            "demo",
+            "--name",
+            "Demo",
+            "--harness",
+            "pi",
+            "--model",
+            "demo/model",
+            "--api-key-env",
+            invalid,
+        ],
+    )
+    assert result.exit_code != 0 and invalid not in result.output

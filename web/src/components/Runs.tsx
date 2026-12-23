@@ -362,7 +362,7 @@ function Highlight({ run }: { run: RunRecord }) {
               <div className="progress">
                 <span
                   className={c.harness}
-                  style={{ width: pct(c.pass_rate) }}
+                  style={{ width: pct(c.pass_rate ?? 0) }}
                 />
               </div>
               <span>
@@ -469,6 +469,9 @@ export function Runs({ params }: { params: URLSearchParams }) {
         title="실행 기록"
         sub="진행 상황을 확인하고 완료된 결과와 트레이스를 살펴보세요."
       >
+        <a className="btn" href="#/compare">
+          실행 비교
+        </a>
         <a href="#/new" className="btn primary">
           <Plus />새 실행
         </a>

@@ -1,6 +1,7 @@
 import type {
   BenchmarkSpec,
   ComparisonMatrix,
+  CrossRun,
   HealthInfo,
   Preflight,
   PresetSpec,
@@ -102,5 +103,10 @@ export const api = {
     ),
   history: (id: string) =>
     request<{ events: RunEventItem[] }>(runPath(id) + "/history"),
-  matrix: (id: string) => request<ComparisonMatrix>(runPath(id) + "/matrix"),
+  matrix: (id: string, scope?: string) =>
+    request<ComparisonMatrix>(
+      runPath(id) + "/matrix?" + qs({ charts: !!scope, benchmark_id: scope }),
+    ),
+  compare: (params: object) =>
+    request<CrossRun>("/compare-runs?" + qs({ ...params, charts: true })),
 };

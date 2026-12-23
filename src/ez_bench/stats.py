@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 import random
-from collections import defaultdict
+from collections import Counter, defaultdict
+from functools import lru_cache
 from itertools import combinations
+from statistics import fmean, stdev
 from typing import Any
 
 from ez_bench.models import (
@@ -74,123 +76,206 @@ def paired_bootstrap_delta_ci(
     resamples: int = 2000,
     seed: int = 42,
 ) -> tuple[float, float]:
-    """Deterministic paired bootstrap 95% CI for mean(A - B) across shared tasks."""
-    n = len(deltas)
-    if n == 0:
+    """Task-level paired bootstrap. Resample counts of equal deltas together."""
+    if not deltas:
         return 0.0, 0.0
-    if n == 1:
-        v = round(deltas[0], 4)
-        return v, v
+    return _bootstrap(tuple(sorted(Counter(deltas).items())), resamples, seed)
+
+
+@lru_cache(maxsize=512)
+def _bootstrap(counts: tuple[tuple[float, int], ...], resamples: int, seed: int) -> tuple[float, float]:
+    if len(counts) == 1:
+        value = round(counts[0][0], 4)
+        return value, value
     rng = random.Random(seed)
-    means: list[float] = []
+    n = sum(count for _, count in counts)
+    remaining = n
+    distribution = []
+    for value, count in counts[:-1]:
+        distribution.append((value, count / remaining))
+        remaining -= count
+    means = []
     for _ in range(resamples):
+        left = n
         total = 0.0
-        for _ in range(n):
-            total += deltas[rng.randrange(n)]
-        means.append(total / n)
+        for value, probability in distribution:
+            if not left:
+                break
+            draw = rng.binomialvariate(left, probability)
+            total += draw * value
+            left -= draw
+        means.append((total + left * counts[-1][0]) / n)
     means.sort()
-    lo = means[int(0.025 * (resamples - 1))]
-    hi = means[int(0.975 * (resamples - 1))]
-    return round(lo, 4), round(hi, 4)
+    return round(means[int(0.025 * (resamples - 1))], 4), round(means[int(0.975 * (resamples - 1))], 4)
 
 
-def _aggregate_cell(
+def is_evaluated(t: TrialRecord) -> bool:
+    return t.status in (TrialStatus.PASSED, TrialStatus.FAILED) and not t.failure_category.is_infra
+
+
+def complete_metering(t: TrialRecord) -> bool:
+    """A strict comparison requires comparable generation, timing and usage samples."""
+    m = t.metrics
+    return t.telemetry_status in ("complete", "simulated") and (
+        m.measured_requests > 0
+        and m.measured_requests == m.ttft_samples == m.usage_samples
+        and m.ttft_ms is not None
+        and m.tokens_per_sec is not None
+    )
+
+
+def average(values: list[float], digits: int = 2) -> float | None:
+    return round(fmean(values), digits) if values else None
+
+
+def aggregate_cell(
     *,
     target_id: str,
     target_name: str,
     benchmark_id: str,
     trials: list[TrialRecord],
+    strict_metering: bool = False,
 ) -> CellStats:
     first = trials[0]
-    total = len(trials)
-    infra_errs = [t for t in trials if t.status == TrialStatus.INFRA_ERROR or t.failure_category.is_infra]
-    evaluated = [
-        t
+    infra = sum(t.status == TrialStatus.INFRA_ERROR or t.failure_category.is_infra for t in trials)
+    evaluated = [t for t in trials if is_evaluated(t)]
+    n = len(evaluated)
+    passed = sum(t.status == TrialStatus.PASSED for t in evaluated)
+    low, high = wilson_interval(passed, n) if n else (None, None)
+    tasks = outcomes(evaluated)
+    means = [fmean(vals) for vals in tasks.values()]
+    efficient = [t for t in evaluated if not strict_metering or complete_metering(t)]
+    measured = [t.metrics for t in efficient]
+    solved = sum(t.status == TrialStatus.PASSED for t in efficient)
+    durations = [m.duration_sec for m in measured if m.duration_sec > 0]
+    ttfts = [m.ttft_ms for m in measured if m.ttft_ms is not None]
+    tps = [m.tokens_per_sec for m in measured if m.tokens_per_sec is not None]
+    usage = [m for m in measured if m.usage_samples or m.total_tokens > 0]
+    total = sum(m.total_tokens for m in usage)
+    tax = [m.system_prompt_bytes for m in measured if m.measured_requests or m.system_prompt_bytes > 0]
+    tools = sum(m.tool_calls for m in measured)
+    edits = sum(m.edit_calls for m in measured)
+    breakdown = Counter(
+        t.failure_category.value
         for t in trials
-        if t.status in {TrialStatus.PASSED, TrialStatus.FAILED} and not t.failure_category.is_infra
+        if t.failure_category.value != "none" and t.status in (TrialStatus.FAILED, TrialStatus.INFRA_ERROR)
+    )
+    # Request failures (including terminal infrastructure errors) must stay visible
+    # even when the trial has been excluded from the quality/efficiency denominator.
+    network = [
+        t.metrics
+        for t in trials
+        if t.status in (TrialStatus.PASSED, TrialStatus.FAILED, TrialStatus.INFRA_ERROR)
     ]
-    passed = [t for t in evaluated if t.status == TrialStatus.PASSED]
-    model_failed = [t for t in evaluated if t.status == TrialStatus.FAILED]
-
-    n_eval = len(evaluated)
-    n_pass = len(passed)
-    pass_rate = round(n_pass / n_eval, 4) if n_eval > 0 else 0.0
-    w_low, w_high = wilson_interval(n_pass, n_eval)
-
-    # Group evaluated trials by task_id for mean@k, pass@1, and task-level variance
-    by_task: dict[str, list[TrialRecord]] = defaultdict(list)
-    for t in evaluated:
-        by_task[t.task_id].append(t)
-
-    task_means: list[float] = []
-    task_pass1: list[float] = []
-    for task_trials in by_task.values():
-        n_t = len(task_trials)
-        c_t = sum(1 for x in task_trials if x.status == TrialStatus.PASSED)
-        task_means.append(c_t / n_t)
-        task_pass1.append(pass_at_k(n_t, c_t, 1))
-
-    mean_k = round(sum(task_means) / len(task_means), 4) if task_means else 0.0
-    p1 = round(sum(task_pass1) / len(task_pass1), 4) if task_pass1 else 0.0
-    if len(task_means) > 1:
-        avg_tm = sum(task_means) / len(task_means)
-        task_std = round(math.sqrt(sum((x - avg_tm) ** 2 for x in task_means) / (len(task_means) - 1)), 4)
-    else:
-        task_std = 0.0
-
-    # Efficiency metrics across evaluated trials
-    durations = [t.metrics.duration_sec for t in evaluated if t.metrics.duration_sec > 0]
-    ttfts = [t.metrics.ttft_ms for t in evaluated if t.metrics.ttft_ms is not None]
-    tps = [t.metrics.tokens_per_sec for t in evaluated if t.metrics.tokens_per_sec is not None]
-    tokens = [t.metrics.total_tokens for t in evaluated]
-    sys_bytes = [t.metrics.system_prompt_bytes for t in evaluated if t.metrics.system_prompt_bytes > 0]
-    turns = [t.metrics.turns for t in evaluated]
-    tot_tools = sum(t.metrics.tool_calls for t in evaluated)
-    err_tools = sum(t.metrics.tool_errors for t in evaluated)
-    tot_edits = sum(t.metrics.edit_calls for t in evaluated)
-    err_edits = sum(t.metrics.edit_errors for t in evaluated)
-
-    breakdown: dict[str, int] = defaultdict(int)
-    for t in trials:
-        if t.failure_category.value != "none":
-            breakdown[t.failure_category.value] += 1
-
-    total_tokens_sum = sum(tokens)
-    tokens_per_solved = round(total_tokens_sum / n_pass, 1) if n_pass > 0 and total_tokens_sum > 0 else None
-
     return CellStats(
         target_id=target_id,
         target_name=target_name,
         harness=first.harness,
         model=first.model,
         benchmark_id=benchmark_id,
-        total_trials=total,
-        evaluated_trials=n_eval,
-        passed_trials=n_pass,
-        model_failed_trials=len(model_failed),
-        infra_error_trials=len(infra_errs),
-        pass_rate=pass_rate,
-        wilson_low=w_low,
-        wilson_high=w_high,
-        mean_at_k=mean_k,
-        pass_at_1=p1,
-        task_std=task_std,
-        avg_duration_sec=round(sum(durations) / len(durations), 2) if durations else 0.0,
-        p50_duration_sec=round(percentile(durations, 50), 2) if durations else 0.0,
-        p95_duration_sec=round(percentile(durations, 95), 2) if durations else 0.0,
-        avg_ttft_ms=round(sum(ttfts) / len(ttfts), 1) if ttfts else None,
+        total_trials=len(trials),
+        evaluated_trials=n,
+        passed_trials=passed,
+        model_failed_trials=n - passed,
+        infra_error_trials=infra,
+        pass_rate=round(passed / n, 4) if n else None,
+        wilson_low=low,
+        wilson_high=high,
+        mean_at_k=average(means, 4),
+        pass_at_1=average([pass_at_k(len(vals), sum(vals)) for vals in tasks.values()], 4),
+        task_std=round(stdev(means), 4) if len(means) > 1 else None,
+        efficiency_trials=len(measured),
+        complete_trials=sum(complete_metering(t) for t in evaluated),
+        proxy_trials=sum(t.metrics.measured_requests > 0 for t in evaluated),
+        usage_trials=len(usage),
+        ttft_trials=len(ttfts),
+        throughput_trials=len(tps),
+        avg_duration_sec=average(durations),
+        p50_duration_sec=round(percentile(durations, 50), 2) if durations else None,
+        p95_duration_sec=round(percentile(durations, 95), 2) if durations else None,
+        avg_ttft_ms=average(ttfts, 1),
         p50_ttft_ms=round(percentile(ttfts, 50), 1) if ttfts else None,
         p95_ttft_ms=round(percentile(ttfts, 95), 1) if ttfts else None,
-        avg_tokens_per_sec=round(sum(tps) / len(tps), 2) if tps else None,
-        avg_total_tokens=round(total_tokens_sum / len(tokens), 1) if tokens else 0.0,
-        tokens_per_solved=tokens_per_solved,
-        avg_system_prompt_bytes=round(sum(sys_bytes) / len(sys_bytes), 1) if sys_bytes else 0.0,
-        avg_turns=round(sum(turns) / len(turns), 2) if turns else 0.0,
-        tool_error_rate=round(err_tools / tot_tools, 4) if tot_tools > 0 else 0.0,
-        edit_error_rate=round(err_edits / tot_edits, 4) if tot_edits > 0 else 0.0,
-        total_cost_usd=round(sum(t.metrics.cost_usd for t in evaluated), 6),
+        avg_tokens_per_sec=average(tps),
+        avg_total_tokens=average([m.total_tokens for m in usage], 1),
+        avg_input_tokens=average([m.input_tokens for m in usage], 1),
+        avg_output_tokens=average([m.output_tokens for m in usage], 1),
+        avg_cached_tokens=average([m.cached_tokens for m in usage], 1),
+        avg_cache_write_tokens=average([m.cache_write_tokens for m in usage], 1),
+        avg_reasoning_tokens=average([m.reasoning_tokens for m in usage], 1),
+        tokens_per_solved=round(total / solved, 1) if solved and len(usage) == len(measured) else None,
+        avg_system_prompt_bytes=average(tax, 1),
+        avg_turns=average([m.turns for m in measured if m.turns > 0]),
+        tool_calls=tools,
+        edit_calls=edits,
+        tool_error_rate=round(sum(m.tool_errors for m in measured) / tools, 4) if tools else None,
+        edit_error_rate=round(sum(m.edit_errors for m in measured) / edits, 4) if edits else None,
+        total_cost_usd=round(sum(m.cost_usd for m in measured), 6)
+        if any(m.cost_usd > 0 for m in measured)
+        else None,
         failure_breakdown=dict(sorted(breakdown.items())),
+        **{
+            key: sum(getattr(m, key) for m in network)
+            for key in (
+                "http_requests",
+                "measured_requests",
+                "ttft_samples",
+                "http_429_count",
+                "http_5xx_count",
+                "http_auth_error_count",
+                "http_retries",
+            )
+        },
     )
+
+
+type TaskKey = tuple[str, str, str]
+type Outcomes = dict[TaskKey, list[bool]]
+
+
+def task_key(t: TrialRecord) -> TaskKey:
+    return t.benchmark_id, t.task_id, t.task_checksum or ""
+
+
+def outcomes(trials: list[TrialRecord]) -> Outcomes:
+    result = defaultdict(list)
+    for t in trials:
+        if is_evaluated(t):
+            result[task_key(t)].append(t.status == TrialStatus.PASSED)
+    return dict(result)
+
+
+def paired_result(
+    a: Outcomes, b: Outcomes, *, label_a: str, label_b: str, scope: str, repeated: bool = False
+) -> PairwiseComparison | None:
+    keys = sorted(k for k in a.keys() & b.keys() if scope == "ALL" or scope == k[0])
+    if not keys:
+        return None
+    repeated = repeated or any(len(a[k]) != 1 or len(b[k]) != 1 for k in keys)
+    left = [fmean(a[k]) for k in keys]
+    right = [fmean(b[k]) for k in keys]
+    delta = [x - y for x, y in zip(left, right, strict=True)]
+    low, high = paired_bootstrap_delta_ci(delta) if len(keys) > 1 else (None, None)
+    result = PairwiseComparison(
+        target_a=label_a,
+        target_b=label_b,
+        benchmark_id=scope,
+        shared_tasks=len(keys),
+        a_pass_rate=round(fmean(left), 4),
+        b_pass_rate=round(fmean(right), 4),
+        delta_pass_rate=round(fmean(delta), 4),
+        delta_ci_low=low,
+        delta_ci_high=high,
+        repeated=repeated,
+    )
+    if not repeated:
+        result.both_pass = sum(x == 1 and y == 1 for x, y in zip(left, right, strict=True))
+        result.a_only_pass = delta.count(1.0)
+        result.b_only_pass = delta.count(-1.0)
+        result.both_fail = sum(x == 0 and y == 0 for x, y in zip(left, right, strict=True))
+        result.mcnemar_p_value = mcnemar_exact_p(result.a_only_pass, result.b_only_pass)
+        result.significant_005 = result.mcnemar_p_value < 0.05
+    return result
 
 
 def build_comparison_matrix(run: RunRecord, trials: list[TrialRecord]) -> ComparisonMatrix:
@@ -206,22 +291,24 @@ def build_comparison_matrix(run: RunRecord, trials: list[TrialRecord]) -> Compar
     cells: list[CellStats] = []
     for (tid, bid), group in sorted(by_cell.items()):
         cells.append(
-            _aggregate_cell(
+            aggregate_cell(
                 target_id=tid,
                 target_name=target_names.get(tid, tid),
                 benchmark_id=bid,
                 trials=group,
+                strict_metering=run.guardrails.strict_metering,
             )
         )
 
     overall: list[CellStats] = []
     for tid, group in sorted(by_target.items()):
         overall.append(
-            _aggregate_cell(
+            aggregate_cell(
                 target_id=tid,
                 target_name=target_names.get(tid, tid),
                 benchmark_id="ALL",
                 trials=group,
+                strict_metering=run.guardrails.strict_metering,
             )
         )
 
@@ -231,65 +318,14 @@ def build_comparison_matrix(run: RunRecord, trials: list[TrialRecord]) -> Compar
     benchmarks = sorted({t.benchmark_id for t in trials})
     scopes = [*benchmarks, "ALL"] if len(benchmarks) > 1 else benchmarks
 
-    # Map (target_id, benchmark_id, task_id) -> majority/mean pass boolean on evaluated trials
-    task_outcome: dict[tuple[str, str, str], bool] = {}
-    grouped_outcome: dict[tuple[str, str, str], list[bool]] = defaultdict(list)
-    for tr in trials:
-        if tr.status in {TrialStatus.PASSED, TrialStatus.FAILED} and not tr.failure_category.is_infra:
-            grouped_outcome[(tr.target_id, tr.benchmark_id, tr.task_id)].append(tr.status == TrialStatus.PASSED)
-    for key, vals in grouped_outcome.items():
-        task_outcome[key] = (sum(vals) / len(vals)) >= 0.5
-
+    grouped = {tid: outcomes(group) for tid, group in by_target.items()}
     for scope in scopes:
         for ta, tb in combinations(target_ids, 2):
-            shared: list[tuple[str, str]] = []
-            for (tid, bid, task_id) in task_outcome:
-                if tid != ta:
-                    continue
-                if scope != "ALL" and bid != scope:
-                    continue
-                if (tb, bid, task_id) in task_outcome:
-                    shared.append((bid, task_id))
-            if not shared:
-                continue
-            both_pass = a_only = b_only = both_fail = 0
-            task_deltas: list[float] = []
-            for bid, task_id in shared:
-                pa = task_outcome[(ta, bid, task_id)]
-                pb = task_outcome[(tb, bid, task_id)]
-                task_deltas.append((1.0 if pa else 0.0) - (1.0 if pb else 0.0))
-                if pa and pb:
-                    both_pass += 1
-                elif pa and not pb:
-                    a_only += 1
-                elif not pa and pb:
-                    b_only += 1
-                else:
-                    both_fail += 1
-            n = len(shared)
-            ra = (both_pass + a_only) / n
-            rb = (both_pass + b_only) / n
-            pval = mcnemar_exact_p(a_only, b_only)
-            ci_lo, ci_hi = paired_bootstrap_delta_ci(task_deltas)
-            pairwise.append(
-                PairwiseComparison(
-                    target_a=ta,
-                    target_b=tb,
-                    benchmark_id=scope,
-                    shared_tasks=n,
-                    a_pass_rate=round(ra, 4),
-                    b_pass_rate=round(rb, 4),
-                    delta_pass_rate=round(ra - rb, 4),
-                    delta_ci_low=ci_lo,
-                    delta_ci_high=ci_hi,
-                    both_pass=both_pass,
-                    a_only_pass=a_only,
-                    b_only_pass=b_only,
-                    both_fail=both_fail,
-                    mcnemar_p_value=pval,
-                    significant_005=pval < 0.05,
-                )
+            pair = paired_result(
+                grouped[ta], grouped[tb], label_a=ta, label_b=tb, scope=scope, repeated=run.repeats > 1
             )
+            if pair:
+                pairwise.append(pair)
 
     # Task matrix (benchmark + task -> outcomes per target)
     task_rows_map: dict[tuple[str, str], dict[str, Any]] = {}

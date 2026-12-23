@@ -7,15 +7,17 @@ import json
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from ez_bench import __version__
+from ez_bench.analysis.charts import summary_charts, trend_charts
+from ez_bench.analysis.compare import compare_runs
 from ez_bench.analysis.replay import reanalyze
 from ez_bench.artifacts.bundle import preflight
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
@@ -28,7 +30,7 @@ from ez_bench.ez_code_loader import (
 from ez_bench.integrations.ez_code.client import EzCodeClient
 from ez_bench.models import RunCreateRequest, RunStatus, TargetSpec, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
-from ez_bench.report import render_static_html_report
+from ez_bench.report import render_comparison_report, render_static_html_report
 from ez_bench.runner import export_offline_bundle, import_offline_bundle, prefetch_benchmark
 from ez_bench.scheduler import RunScheduler
 from ez_bench.stats import build_comparison_matrix
@@ -59,9 +61,14 @@ class BundleImportRequest(BaseModel):
 
 
 def _resolve_web_dist_dir() -> Path | None:
-    # <repo>/src/ez_bench/server.py -> <repo>/web/dist
-    cand = Path(__file__).resolve().parents[2] / "web" / "dist"
-    return cand if (cand / "index.html").is_file() else None
+    package = Path(__file__).resolve().parent
+    if (package / "_web" / "index.html").is_file():
+        return package / "_web"
+    if package.parent.name == "src":
+        output = package.parents[1] / "web" / "dist"
+        if (output / "index.html").is_file():
+            return output
+    return None
 
 
 def create_app(
@@ -329,7 +336,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=redact_text(str(exc))) from exc
 
     @app.get("/api/runs/{run_id}/trials")
-    async def list_trials_route(
+    def list_trials_route(
         run_id: str,
         status: TrialStatus | None = None,
         target_id: str | None = None,
@@ -343,7 +350,7 @@ def create_app(
         return {"trials": [t.model_dump(mode="json", exclude=exclude) for t in trials]}
 
     @app.get("/api/runs/{run_id}/trials/{trial_id}/trace")
-    async def get_trial_trace_route(
+    def get_trial_trace_route(
         run_id: str,
         trial_id: str,
         limit: int = Query(default=500, ge=1, le=5000),
@@ -367,16 +374,56 @@ def create_app(
         }
 
     @app.get("/api/runs/{run_id}/matrix")
-    async def get_matrix_route(run_id: str) -> dict[str, Any]:
+    def get_matrix_route(run_id: str, charts: bool = False, benchmark_id: str = "ALL") -> dict[str, Any]:
         run = store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         trials = store.list_trials(run_id)
         matrix = build_comparison_matrix(run, trials)
-        return matrix.model_dump(mode="json")
+        response = matrix.model_dump(mode="json")
+        if charts:
+            cells = (
+                matrix.overall_by_target
+                if benchmark_id == "ALL"
+                else [c for c in matrix.cells if c.benchmark_id == benchmark_id]
+            )
+            response["charts"] = [c.dump() for c in summary_charts(cells)]
+        return response
+
+    @app.get("/api/compare-runs")
+    @app.get("/api/compare-runs/report.html")
+    def cross_run(
+        request: Request,
+        run_id: Annotated[list[str] | None, Query()] = None,
+        run_ids: Annotated[list[str] | None, Query()] = None,
+        target_id: Annotated[list[str] | None, Query()] = None,
+        pick: Annotated[list[str] | None, Query()] = None,
+        benchmark_id: str | None = None,
+        charts: bool = False,
+        common: bool = True,
+    ):
+        ids = [
+            *(run_id or []),
+            *[rid.strip() for part in run_ids or [] for rid in part.split(",") if rid.strip()],
+        ]
+        try:
+            result = compare_runs(store, ids, target_id, benchmark_id, pick)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        if request.url.path.endswith("/report.html"):
+            return HTMLResponse(
+                render_comparison_report(result),
+                headers={"Content-Disposition": 'inline; filename="ez-bench-compare.html"'},
+            )
+        response = result.model_dump(mode="json")
+        if charts:
+            response["charts"] = [
+                c.dump() for c in trend_charts(result, common and bool(result.common_tasks))
+            ]
+        return response
 
     @app.get("/api/runs/{run_id}/compare-task")
-    async def compare_task_route(
+    def compare_task_route(
         run_id: str,
         benchmark_id: str = Query(...),
         task_id: str = Query(...),
@@ -425,7 +472,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
 
     @app.get("/api/runs/{run_id}/report.html")
-    async def get_html_report_route(run_id: str) -> HTMLResponse:
+    def get_html_report_route(run_id: str) -> HTMLResponse:
         run = store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")

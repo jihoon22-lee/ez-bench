@@ -108,15 +108,18 @@ async def seed(app):
     )
     targets = (await discover_all_targets(paths))["targets"]
     ids = ["example-" + p["id"] for p in PROVIDERS]
-    for idx, title in enumerate(["어댑터 연결 점검", "코드 편집 성능 비교", "Terminal-Bench · 하네스 비교"]):
+    for idx, title in enumerate(
+        ["어댑터 연결 점검", "편집 성능 이전 버전", "코드 편집 성능 비교", "Terminal-Bench · 하네스 비교"]
+    ):
         req = RunCreateRequest(
             name=title,
             target_ids=ids,
             preset="sanity" if not idx else "custom",
-            benchmarks=[["ez-sanity", "aider-polyglot", "terminal-bench"][idx]],
+            benchmarks=[["ez-sanity", "aider-polyglot", "aider-polyglot", "terminal-bench"][idx]],
             max_tasks_per_benchmark=10,
             execution_mode=ExecutionMode.MOCK,
             repeats=1,
+            profile_mode="user" if idx == 1 else "stock",
         )
         run = scheduler.create_run(req, targets)
         await scheduler.execute_run(run.id)
@@ -127,7 +130,7 @@ async def seed(app):
             if t.diff_excerpt:
                 t.diff_excerpt = "--- a/solution.py\n+++ b/solution.py\n@@ -1,2 +1,2 @@\n def solve(items):\n-    return len(items)\n+    return sum(items)\n"
             store.upsert_trial(t)
-        if idx == 2:
+        if idx == 3:
             # Restore three in-flight samples for timer and stage checks.
             now = datetime.now(UTC)
             run = store.get_run(run.id)

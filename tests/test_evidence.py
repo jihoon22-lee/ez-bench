@@ -212,3 +212,32 @@ def test_diagnostics_are_not_failures_and_names_do_not_disclose_tokens(tmp_path)
     assert "private" not in json.dumps(
         redact_obj({"tokens": {"input": "private", "cache": {"read": "private"}}})
     )
+
+
+def test_interactive_tool_and_verifier_setup_are_both_preserved(tmp_path):
+    write_log(tmp_path)
+    with (tmp_path / "agent/ez-bench-stream.jsonl").open("a") as fh:
+        fh.write(
+            '\n{"type":"error","message":"Cancelled a request for input this run cannot answer: Web Search"}\n'
+        )
+    verifier = tmp_path / "verifier"
+    verifier.mkdir(exist_ok=True)
+    out = verifier / "test-stdout.txt"
+    out.write_text("Preparing environment\nE: dpkg was interrupted\n")
+    t = trial()
+    finalize_trial(
+        t,
+        tmp_path,
+        {
+            "exception_info": {"exception_type": "NonZeroAgentExitCodeError"},
+            "verifier_result": {"rewards": {"reward": 0}},
+        },
+        duration=10,
+        max_turns=60,
+    )
+    assert t.termination_reason == "nonzero_exit" and t.failure_category.value == "infra_verifier"
+    assert "dpkg was interrupted" in t.failure_reason and any("비대화형" in w for w in t.warnings)
+    out.write_text("test session starts\ncollected 4 items\nE     AssertionError: output type mismatch\n")
+    t = trial()
+    finalize_trial(t, tmp_path, {"verifier_result": {"rewards": {"reward": 0}}}, duration=10, max_turns=60)
+    assert t.failure_reason == "AssertionError: output type mismatch"

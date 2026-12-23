@@ -215,26 +215,46 @@ export interface CellStats {
   passed_trials: number;
   model_failed_trials: number;
   infra_error_trials: number;
-  pass_rate: number;
-  wilson_low: number;
-  wilson_high: number;
-  mean_at_k: number;
-  pass_at_1: number;
-  task_std: number;
-  avg_duration_sec: number;
-  p50_duration_sec: number;
-  p95_duration_sec: number;
+  pass_rate: number | null;
+  wilson_low: number | null;
+  wilson_high: number | null;
+  mean_at_k: number | null;
+  pass_at_1: number | null;
+  task_std: number | null;
+  avg_duration_sec: number | null;
+  p50_duration_sec: number | null;
+  p95_duration_sec: number | null;
   avg_ttft_ms: number | null;
   p50_ttft_ms: number | null;
   p95_ttft_ms: number | null;
   avg_tokens_per_sec: number | null;
-  avg_total_tokens: number;
+  avg_total_tokens: number | null;
   tokens_per_solved: number | null;
-  avg_system_prompt_bytes: number;
-  avg_turns: number;
-  tool_error_rate: number;
-  edit_error_rate: number;
-  total_cost_usd: number;
+  avg_system_prompt_bytes: number | null;
+  avg_turns: number | null;
+  tool_error_rate: number | null;
+  edit_error_rate: number | null;
+  total_cost_usd: number | null;
+  efficiency_trials: number;
+  proxy_trials: number;
+  usage_trials: number;
+  ttft_trials: number;
+  throughput_trials: number;
+  complete_trials: number;
+  http_requests: number;
+  measured_requests: number;
+  ttft_samples: number;
+  http_429_count: number;
+  http_5xx_count: number;
+  http_auth_error_count: number;
+  http_retries: number;
+  tool_calls: number;
+  edit_calls: number;
+  avg_input_tokens: number | null;
+  avg_output_tokens: number | null;
+  avg_cached_tokens: number | null;
+  avg_cache_write_tokens: number | null;
+  avg_reasoning_tokens: number | null;
   failure_breakdown: Record<string, number>;
 }
 
@@ -246,14 +266,15 @@ export interface PairwiseComparison {
   a_pass_rate: number;
   b_pass_rate: number;
   delta_pass_rate: number;
-  delta_ci_low: number;
-  delta_ci_high: number;
-  both_pass: number;
-  a_only_pass: number;
-  b_only_pass: number;
-  both_fail: number;
-  mcnemar_p_value: number;
-  significant_005: boolean;
+  delta_ci_low: number | null;
+  delta_ci_high: number | null;
+  both_pass: number | null;
+  a_only_pass: number | null;
+  b_only_pass: number | null;
+  both_fail: number | null;
+  mcnemar_p_value: number | null;
+  significant_005: boolean | null;
+  repeated: boolean;
 }
 
 export interface TaskCompareEntry {
@@ -293,6 +314,7 @@ export interface ComparisonMatrix {
   pairwise: PairwiseComparison[];
   task_matrix: TaskMatrixRow[];
   generated_at: string;
+  charts?: Chart[];
 }
 
 export interface RunEventItem {
@@ -418,4 +440,63 @@ export interface RunQuery {
   status?: RunStatus | "";
   limit?: number;
   offset?: number;
+}
+export interface Shape {
+  kind: "rect" | "line" | "circle" | "text";
+  coords: number[];
+  size: number;
+  color: string;
+  content: string;
+  title: string;
+  anchor: "start" | "middle" | "end";
+}
+export interface Chart {
+  id: string;
+  title: string;
+  note: string;
+  width: number;
+  height: number;
+  legend: [string, string][];
+  items: Shape[];
+}
+export interface Observation {
+  run_id: string;
+  run_name: string;
+  captured_at: string;
+  position: number;
+  target_id: string;
+  target_name: string;
+  series: string;
+  profile: string;
+  pin_single_model: boolean;
+  thinking: string | null;
+  source: string;
+  metrics_version: number;
+  reanalysis_of: string | null;
+  harness_versions: string[];
+  provider_version: string | null;
+  binary_digest: string | null;
+  config_digest: string | null;
+  timeout_policy: string;
+  min_timeout_sec: number | null;
+  max_timeout_sec: number | null;
+  networks: string[];
+  datasets: string[];
+  repeats: number;
+  strict_metering: boolean;
+  overall: CellStats;
+  common: CellStats | null;
+  delta: PairwiseComparison | null;
+  reference: string | null;
+}
+export interface CrossRun {
+  run_ids: string[];
+  benchmark_id: string;
+  common_tasks: number;
+  union_tasks: number;
+  exclusions: Record<string, number>;
+  warnings: string[];
+  changes: string[];
+  points: Observation[];
+  charts: Chart[];
 }

@@ -1,12 +1,12 @@
 [project]
 name = "ez-bench"
-version = "0.1.0"
+version = "0.2.0"
 description = "Model x Harness coding & agent benchmark suite built on Harbor with ez-code integration"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",
-    "harbor>=0.31.0",
+    "harbor==0.31.0",
     "httpx>=0.28.0",
     "json5>=0.9.25",
     "pydantic>=2.10.0",
@@ -32,6 +32,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ez_bench"]
+
+[tool.hatch.build.hooks.custom]
+path = "scripts/hatch_build.py"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -234,3 +234,76 @@ test("독립 모드와 빈 실행 목록", async ({ page }) => {
   await expect(page.getByText(/실사용 통계는 ez-code/)).toBeVisible();
   await capture(page, "standalone");
 });
+
+test("SVG, 분할 Diff, 턴 타임라인과 실패 필터", async ({ page }) => {
+  await page.goto("/#/runs?q=" + encodeURIComponent("코드 편집"));
+  await page.locator(".run-link").first().click();
+  await expect(page.locator("svg.plot")).toHaveCount(6);
+  const forest = page.getByRole("img", { name: "통과율과 95% 신뢰구간" });
+  await forest.evaluate((s) => s.scrollIntoView({ block: "center" }));
+  await capture(page, "forest");
+  await page.getByRole("button", { name: "해결당 토큰" }).click();
+  await expect(
+    page
+      .locator(".plot-card small")
+      .filter({ hasText: "가로축은 해결당 토큰" }),
+  ).toBeVisible();
+  await page
+    .getByRole("heading", { name: "하네스 세금" })
+    .scrollIntoViewIfNeeded();
+  await capture(page, "bars");
+  await page.getByLabel("실패 포함").check();
+  expect(
+    await page.locator(".heatmap .failed, .heatmap .infra_error").count(),
+  ).toBeGreaterThan(0);
+  await page.locator(".heatmap .link").first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "변경 Diff" }).click();
+  await expect(dialog.locator(".diff-line.add").first()).toBeVisible();
+  await dialog.getByRole("button", { name: "분할" }).click();
+  await expect(dialog.locator(".diff-pair").first()).toBeVisible();
+  await capture(page, "split");
+  await dialog.getByRole("button", { name: "턴 타임라인" }).click();
+  await dialog.locator(".turn summary").first().click();
+  await expect(dialog.locator(".trace-event").first()).toBeVisible();
+  await capture(page, "timeline");
+  await dialog.getByRole("button", { name: "채점 로그" }).click();
+  await expect(dialog.locator("pre").first()).toBeVisible();
+});
+
+test("실행 간 공통 과제, 조건별 추이와 오프라인 리포트", async ({ page }) => {
+  await page.goto("/#/compare");
+  await expect(
+    page.getByRole("heading", { name: /공통 과제 10 \/ 10/ }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "직접 매칭" }).click();
+  await page.getByLabel("코드 편집 성능 비교 타깃").selectOption("example-pi");
+  await page.getByLabel("비교 지표").selectOption("avg_duration_sec");
+  await expect(page.getByRole("img", { name: "평균 시간 추이" })).toBeVisible();
+  await capture(page, "compare");
+  await page.getByRole("button", { name: "전체 과제", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "전체 과제 지표" }),
+  ).toBeVisible();
+  const report = await page
+    .getByRole("link", { name: "비교 리포트" })
+    .getAttribute("href");
+  const run = await page
+    .locator(".timeline-list a")
+    .first()
+    .getAttribute("href");
+  await page.goto(report!);
+  await expect(page.locator("svg.plot")).toHaveCount(6);
+  await capture(page, "comparison-report");
+  const path = "/api/runs/" + run!.split("/")[2] + "/report.html";
+  const response = await page.request.get(path);
+  expect(response.ok()).toBeTruthy();
+  const document = await response.text();
+  expect(document).not.toMatch(/(?:src|href)\s*=\s*['"]https?:/i);
+  await page.goto("about:blank");
+  await page.context().setOffline(true);
+  await page.setContent(document);
+  await expect(page.locator("svg.plot")).toHaveCount(7);
+  await expect(page.getByText("실패 분류", { exact: true })).toBeVisible();
+  await capture(page, "offline-report");
+});

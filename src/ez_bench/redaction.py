@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -26,6 +27,7 @@ SENSITIVE_KEY_PATTERN = re.compile(
 
 # Common credential shapes (OpenAI, Anthropic, GitHub, Slack, Google, Bearer, JWT, URL creds)
 SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(/t/[\w-]+/)[A-Za-z0-9_-]{32}(?=/|$|\s)"), r"\1[REDACTED]"),
     (re.compile(r"(?i)\b((?:set-cookie|cookie):\s*)[^\r\n]+"), r"\1[REDACTED]"),
     (
         re.compile(
@@ -58,6 +60,47 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     return out
 
 
+class MaskedFormatter(logging.Formatter):
+    """Apply the same masking after log interpolation and traceback formatting."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_text(super().format(record))
+
+
+def server_log_config() -> dict:
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {"masked": {"()": MaskedFormatter, "fmt": "%(levelname)s %(message)s"}},
+        "handlers": {"masked": {"class": "logging.StreamHandler", "formatter": "masked"}},
+        "loggers": {
+            "uvicorn": {"handlers": ["masked"], "level": "INFO", "propagate": False},
+            "uvicorn.error": {"handlers": [], "level": "INFO", "propagate": True},
+            "uvicorn.access": {"handlers": [], "propagate": False},
+        },
+    }
+
+
+def credential_values(value: Any, *, sensitive: bool = False) -> tuple[str, ...]:
+    """Collect opaque credential literals only in memory while an agent is running."""
+    if isinstance(value, str):
+        return (value,) if sensitive and len(value) >= 6 else ()
+    if isinstance(value, list):
+        return tuple(s for item in value for s in credential_values(item, sensitive=sensitive))
+    if not isinstance(value, dict):
+        return ()
+    result = []
+    for key, item in value.items():
+        name = str(key).lower()
+        private = (
+            sensitive
+            or bool(SENSITIVE_KEY_PATTERN.search(name))
+            or name in {"access", "refresh", "key", "headers"}
+        )
+        result.extend(credential_values(item, sensitive=private))
+    return tuple(result)
+
+
 def redact_headers(headers: dict[str, str], extra_secrets: tuple[str, ...] = ()) -> dict[str, str]:
     clean: dict[str, str] = {}
     for k, v in headers.items():
@@ -79,6 +122,11 @@ NUMERIC_METRICS = frozenset(
         "tokens_per_sec",
         "avg_tokens_per_sec",
         "avg_total_tokens",
+        "avg_input_tokens",
+        "avg_output_tokens",
+        "avg_cached_tokens",
+        "avg_cache_write_tokens",
+        "avg_reasoning_tokens",
         "tokens_per_solved",
         "prompt_tokens",
         "completion_tokens",
