@@ -63,8 +63,8 @@ def percentile(values: list[float], pct: float) -> float:
     if len(s) == 1:
         return s[0]
     pos = (len(s) - 1) * (pct / 100.0)
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
     if lo == hi:
         return s[lo]
     return s[lo] + (s[hi] - s[lo]) * (pos - lo)

@@ -25,6 +25,7 @@ from ez_bench.catalog import (
     benchmark_cache_dir,
     discover_cached_tasks,
     get_benchmark,
+    invalidate_catalog_cache,
 )
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.execution.offline import docker_context
@@ -103,6 +104,107 @@ async def execute_trial(
     return store.upsert_trial(trial)
 
 
+async def _prepare_harbor_inputs(
+    *,
+    trial: TrialRecord,
+    target: TargetSpec,
+    task_dir: Path,
+    guardrails: GuardrailConfig,
+    profile_mode: ProfileMode,
+    allow_env_vals: dict[str, str],
+    proxy: MeteringProxyServer | None,
+):
+    task_info = await asyncio.to_thread(
+        describe_task, trial.benchmark_id, trial.task_id, task_dir, guardrails
+    )
+    if trial.task_checksum and trial.task_checksum != task_info["task_checksum"]:
+        raise ValueError("과제 내용이 실행 계획과 다릅니다.")
+    trial.task_checksum = task_info["task_checksum"]
+    trial.dataset_version = task_info["dataset_version"]
+    trial.task_timeout_sec = task_info["task_timeout_sec"]
+    trial.network_policy = task_info["network_policy"]
+    if guardrails.block_container_internet:
+        from ez_bench.artifacts.bundle import check_task
+
+        check = await asyncio.to_thread(check_task, task_dir)
+        if not check["ready"] or (trial.image_digest and trial.image_digest != check["image_digest"]):
+            raise ValueError("폐쇄망 이미지 또는 의존성 변경 · 사전 진단이 필요합니다.")
+        trial.image_digest = check["image_digest"]
+    trial.effective_timeout_sec = trial.effective_timeout_sec or task_info["effective_timeout_sec"]
+    native = await asyncio.to_thread(prepare_native, target, profile_mode, allow_env_vals)
+    if target.binary_digest and target.binary_digest != await asyncio.to_thread(binary_digest, target):
+        raise ValueError("하네스 바이너리가 변경됐습니다. 새 실행을 구성하세요.")
+    if target.config_digest and target.config_digest != native.digest:
+        raise ValueError("하네스 설정이 변경됐습니다. 새 실행을 구성하세요.")
+    if (guardrails.strict_metering or guardrails.block_container_internet) and (
+        not native.upstream or not proxy or not guardrails.use_metering_proxy
+    ):
+        raise ValueError("엄격 계측에 사용할 수 있는 프록시 경로가 없습니다.")
+    return native
+
+
+def _setup_trial_proxy(
+    *,
+    trial: TrialRecord,
+    target: TargetSpec,
+    native: Any,
+    guardrails: GuardrailConfig,
+    pin_single_model: bool,
+    proxy: MeteringProxyServer | None,
+    allow_env_vals: dict[str, str],
+    extra_secrets: tuple[str, ...],
+) -> tuple[str | None, bool, dict[str, str], tuple[str, ...]]:
+    if native.api_key:
+        extra_secrets = (*extra_secrets, native.api_key)
+    opaque = credential_values(native.config)
+    if native.auth:
+        opaque += credential_values(native.auth[1])
+    extra_secrets = tuple(dict.fromkeys((*extra_secrets, *opaque)))
+    if not (proxy is not None and guardrails.use_metering_proxy and native.upstream):
+        return None, False, allow_env_vals, extra_secrets
+    inject_headers: dict[str, str] = {}
+    if native.api_key:
+        prefix = "Bearer " if native.auth_header == "Authorization" else ""
+        inject_headers[native.auth_header] = prefix + native.api_key
+        allow_env_vals = {k: v for k, v in allow_env_vals.items() if v != native.api_key}
+    proxy.register_trial(
+        TrialProxyRoute(
+            trial_id=trial.id,
+            upstream_base_url=native.upstream,
+            inject_headers=inject_headers,
+            extra_secrets=extra_secrets,
+            model=target.model,
+            pin_single_model=pin_single_model,
+        )
+    )
+    proxy_url = proxy.trial_base_url(trial.id, for_docker=True)
+    return proxy_url, True, allow_env_vals, (*extra_secrets, proxy_url)
+
+
+def _apply_post_trial_warnings(
+    trial: TrialRecord, summary: dict[str, Any] | None, guardrails: GuardrailConfig
+) -> None:
+    if summary and summary.get("successful_requests", 0) < trial.metrics.usage_samples:
+        trial.telemetry_status = "partial"
+        trial.warnings.append("확인된 모델 응답 수보다 프록시 성공 요청 수가 적습니다.")
+    if summary and summary.get("model_mismatch"):
+        trial.warnings.append("모델 고정 위반 · 다른 모델 요청이 감지됐습니다.")
+        trial.telemetry_status = "partial"
+    if trial.metrics.measured_requests and not complete_metering(trial):
+        if trial.telemetry_status == "complete":
+            trial.telemetry_status = "partial"
+        if trial.diagnostics and not trial.diagnostics.proxy_complete:
+            trial.warnings.append(
+                "프록시 계측 일부 누락 · 생성 요청과 TTFT·사용량 표본 또는 속도를 확인하세요."
+            )
+    if guardrails.strict_metering and not complete_metering(trial):
+        trial.warnings.append("엄격 계측 · 효율성 비교에서 제외")
+    if trial.metrics.turns >= guardrails.max_turns:
+        trial.warnings.append("관측 턴 수가 경고 기준에 도달했습니다.")
+    if trial.metrics.total_tokens >= guardrails.max_tokens:
+        trial.warnings.append("관측 토큰이 경고 기준에 도달했습니다.")
+
+
 async def execute_trial_harbor(
     *,
     trial: TrialRecord,
@@ -124,9 +226,9 @@ async def execute_trial_harbor(
     trial.stage_started_at = trial.started_at
     trial.attempt += 1
     trial.status = TrialStatus.RUNNING
-    store.upsert_trial(trial)
+    await asyncio.to_thread(store.upsert_trial, trial)
 
-    if task_dir is None or not task_dir.is_dir():
+    if task_dir is None or not await asyncio.to_thread(task_dir.is_dir):
         trial.status = TrialStatus.INFRA_ERROR
         trial.failure_category = FailureCategory.INFRA_CONTAINER
         trial.failure_reason = (
@@ -135,40 +237,21 @@ async def execute_trial_harbor(
         )
         trial.finished_at = utc_now_iso()
         trial.diagnostics = diagnose(trial, target.provider_version)
-        return store.upsert_trial(trial)
+        return await asyncio.to_thread(store.upsert_trial, trial)
 
     net = corp_net or CorporateNetworkConfig.discover()
     allow_env_vals, extra_secrets = _collect_allow_env_values(target)
 
-    proxy_url_for_container: str | None = None
-    proxy_active = False
     try:
-        task_info = await asyncio.to_thread(
-            describe_task, trial.benchmark_id, trial.task_id, task_dir, guardrails
+        native = await _prepare_harbor_inputs(
+            trial=trial,
+            target=target,
+            task_dir=task_dir,
+            guardrails=guardrails,
+            profile_mode=profile_mode,
+            allow_env_vals=allow_env_vals,
+            proxy=proxy,
         )
-        if trial.task_checksum and trial.task_checksum != task_info["task_checksum"]:
-            raise ValueError("과제 내용이 실행 계획과 다릅니다.")
-        trial.task_checksum = task_info["task_checksum"]
-        trial.dataset_version = task_info["dataset_version"]
-        trial.task_timeout_sec = task_info["task_timeout_sec"]
-        trial.network_policy = task_info["network_policy"]
-        if guardrails.block_container_internet:
-            from ez_bench.artifacts.bundle import check_task
-
-            check = await asyncio.to_thread(check_task, task_dir)
-            if not check["ready"] or (trial.image_digest and trial.image_digest != check["image_digest"]):
-                raise ValueError("폐쇄망 이미지 또는 의존성 변경 · 사전 진단이 필요합니다.")
-            trial.image_digest = check["image_digest"]
-        trial.effective_timeout_sec = trial.effective_timeout_sec or task_info["effective_timeout_sec"]
-        native = await asyncio.to_thread(prepare_native, target, profile_mode, allow_env_vals)
-        if target.binary_digest and target.binary_digest != await asyncio.to_thread(binary_digest, target):
-            raise ValueError("하네스 바이너리가 변경됐습니다. 새 실행을 구성하세요.")
-        if target.config_digest and target.config_digest != native.digest:
-            raise ValueError("하네스 설정이 변경됐습니다. 새 실행을 구성하세요.")
-        if (guardrails.strict_metering or guardrails.block_container_internet) and (
-            not native.upstream or not proxy or not guardrails.use_metering_proxy
-        ):
-            raise ValueError("엄격 계측에 사용할 수 있는 프록시 경로가 없습니다.")
     except (OSError, ValueError, TypeError) as exc:
         trial.status = TrialStatus.INFRA_ERROR
         trial.failure_category = FailureCategory.INFRA_CONTAINER
@@ -176,32 +259,18 @@ async def execute_trial_harbor(
         trial.failure_reason = redact_text(str(exc), extra_secrets)
         trial.finished_at = utc_now_iso()
         trial.diagnostics = diagnose(trial, target.provider_version)
-        return store.upsert_trial(trial)
-    if native.api_key:
-        extra_secrets = (*extra_secrets, native.api_key)
-    opaque = credential_values(native.config)
-    if native.auth:
-        opaque += credential_values(native.auth[1])
-    extra_secrets = tuple(dict.fromkeys((*extra_secrets, *opaque)))
-    if proxy is not None and guardrails.use_metering_proxy and native.upstream:
-        inject_headers: dict[str, str] = {}
-        if native.api_key:
-            prefix = "Bearer " if native.auth_header == "Authorization" else ""
-            inject_headers[native.auth_header] = prefix + native.api_key
-            allow_env_vals = {k: v for k, v in allow_env_vals.items() if v != native.api_key}
-        proxy.register_trial(
-            TrialProxyRoute(
-                trial_id=trial.id,
-                upstream_base_url=native.upstream,
-                inject_headers=inject_headers,
-                extra_secrets=extra_secrets,
-                model=target.model,
-                pin_single_model=pin_single_model,
-            )
-        )
-        proxy_url_for_container = proxy.trial_base_url(trial.id, for_docker=True)
-        proxy_active = True
-        extra_secrets = (*extra_secrets, proxy_url_for_container)
+        return await asyncio.to_thread(store.upsert_trial, trial)
+
+    proxy_url_for_container, proxy_active, allow_env_vals, extra_secrets = _setup_trial_proxy(
+        trial=trial,
+        target=target,
+        native=native,
+        guardrails=guardrails,
+        pin_single_model=pin_single_model,
+        proxy=proxy,
+        allow_env_vals=allow_env_vals,
+        extra_secrets=extra_secrets,
+    )
 
     trial.adapter_snapshot = adapter_snapshot(
         target,
@@ -271,8 +340,11 @@ async def execute_trial_harbor(
                     # Persist only phase and time. The hook config contains private environment data.
                     trial.stage = hook.event.value
                     trial.stage_started_at = hook.timestamp.isoformat()
-                    store.upsert_trial(trial)
-                    store.append_event(
+                    await asyncio.to_thread(
+                        store.update_trial_stage, trial.id, trial.stage, trial.stage_started_at
+                    )
+                    await asyncio.to_thread(
+                        store.append_event,
                         trial.run_id,
                         "trial_stage",
                         f"[{target.name}] {trial.task_id} · {trial.stage}",
@@ -313,29 +385,13 @@ async def execute_trial_harbor(
             cancelled=cancelled,
             provider_version=target.provider_version,
         )
-        if summary and summary.get("successful_requests", 0) < trial.metrics.usage_samples:
-            trial.telemetry_status = "partial"
-            trial.warnings.append("확인된 모델 응답 수보다 프록시 성공 요청 수가 적습니다.")
-        if summary and summary.get("model_mismatch"):
-            trial.warnings.append("모델 고정 위반 · 다른 모델 요청이 감지됐습니다.")
-            trial.telemetry_status = "partial"
-        if trial.metrics.measured_requests and not complete_metering(trial):
-            if trial.telemetry_status == "complete":
-                trial.telemetry_status = "partial"
-            if not trial.diagnostics.proxy_complete:
-                trial.warnings.append(
-                    "프록시 계측 일부 누락 · 생성 요청과 TTFT·사용량 표본 또는 속도를 확인하세요."
-                )
-        if guardrails.strict_metering and not complete_metering(trial):
-            trial.warnings.append("엄격 계측 · 효율성 비교에서 제외")
-        if trial.metrics.turns >= guardrails.max_turns:
-            trial.warnings.append("관측 턴 수가 경고 기준에 도달했습니다.")
-        if trial.metrics.total_tokens >= guardrails.max_tokens:
-            trial.warnings.append("관측 토큰이 경고 기준에 도달했습니다.")
-        publish_evidence(destination, trial, result_data, extra_secrets)
-        trial.trace_path = store.write_trace_events(trial.run_id, trial.id, events, attempt=trial.attempt)
+        _apply_post_trial_warnings(trial, summary, guardrails)
+        await asyncio.to_thread(publish_evidence, destination, trial, result_data, extra_secrets)
+        trial.trace_path = await asyncio.to_thread(
+            store.write_trace_events, trial.run_id, trial.id, events, attempt=trial.attempt
+        )
         trial.finished_at = utc_now_iso()
-        store.upsert_trial(trial)
+        await asyncio.to_thread(store.upsert_trial, trial)
         if cancelled:
             raise asyncio.CancelledError
         return trial
@@ -496,11 +552,9 @@ def prefetch_benchmark(
         harbor_bin = shutil.which("harbor") or str(Path(os.sys.executable).parent / "harbor")
         cmd = [harbor_bin, "datasets", "download", spec.harbor_dataset, "--output-dir", str(dest)]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+        invalidate_catalog_cache()
         tasks = discover_cached_tasks(paths, benchmark_id)
-    built = []
-    if pull_images:
-        for task in tasks[:max_tasks]:
-            built.append(prepare_image(task))
+    built = [prepare_image(task) for task in tasks[:max_tasks]] if pull_images else []
     return {
         "benchmark_id": benchmark_id,
         "dataset": spec.harbor_dataset,

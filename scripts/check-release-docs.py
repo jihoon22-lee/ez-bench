@@ -82,11 +82,11 @@ def check_required_files() -> list[str]:
         "docs/adapter-evidence.md",
         "examples/targets.example.yaml",
     ]
-    errors: list[str] = []
-    for rel in required:
-        if not (ROOT / rel).is_file():
-            errors.append(f"Missing required repository file: {rel}")
-    return errors
+    return [
+        f"Missing required repository file: {rel}"
+        for rel in required
+        if not (ROOT / rel).is_file()
+    ]
 
 
 def check_markdown_links() -> list[str]:
@@ -129,8 +129,10 @@ def check_zero_cdn() -> list[str]:
         if not f.is_file():
             continue
         content = f.read_text(encoding="utf-8", errors="replace")
-        for hit in EXTERNAL_CDN_RE.findall(content):
-            errors.append(f"External CDN asset reference forbidden in {f.relative_to(ROOT)}: {hit}")
+        errors.extend(
+            f"External CDN asset reference forbidden in {f.relative_to(ROOT)}: {hit}"
+            for hit in EXTERNAL_CDN_RE.findall(content)
+        )
     return errors
 
 

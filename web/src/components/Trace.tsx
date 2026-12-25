@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { AlertCircle, ChevronRight, Wrench } from "lucide-react";
 import {
   eventDetail,
@@ -41,6 +41,18 @@ export function Patch({
   status: string;
   split: boolean;
 }) {
+  const lines = useMemo(() => (raw ? parsePatch(raw) : []), [raw]);
+  const counts = useMemo(
+    () => ({
+      add: lines.filter((l) => l.kind === "add").length,
+      del: lines.filter((l) => l.kind === "del").length,
+    }),
+    [lines],
+  );
+  const splitRows = useMemo(
+    () => (split ? sideRows(lines) : []),
+    [split, lines],
+  );
   if (!raw)
     return (
       <Empty>
@@ -49,16 +61,11 @@ export function Patch({
           : "저장된 Diff가 없습니다."}
       </Empty>
     );
-  const lines = parsePatch(raw);
   return (
     <>
       <div className="row diff-total">
-        <span className="good">
-          +{lines.filter((l) => l.kind === "add").length}
-        </span>
-        <span className="bad">
-          −{lines.filter((l) => l.kind === "del").length}
-        </span>
+        <span className="good">+{counts.add}</span>
+        <span className="bad">−{counts.del}</span>
         <small>{status}</small>
       </div>
       <div
@@ -75,7 +82,7 @@ export function Patch({
               <b>변경 전</b>
               <b>변경 후</b>
             </div>
-            {sideRows(lines).map((row, i) =>
+            {splitRows.map((row, i) =>
               row.full ? (
                 <Line key={i} line={row.full} mode="unified" />
               ) : (
@@ -115,8 +122,11 @@ export function Timeline({
 }) {
   const [errors, setErrors] = useState(false);
   const [raw, setRaw] = useState(false);
-  const groups = groupTurns(events);
-  const visible = groups.filter((g) => !errors || g.errors);
+  const groups = useMemo(() => groupTurns(events), [events]);
+  const visible = useMemo(
+    () => groups.filter((g) => !errors || g.errors),
+    [groups, errors],
+  );
   return (
     <>
       <div className="spread">

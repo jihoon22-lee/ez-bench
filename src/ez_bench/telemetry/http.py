@@ -51,9 +51,8 @@ def generated(payload: dict) -> bool:
         if not isinstance(choice, dict):
             continue
         delta = choice.get("delta") or {}
-        if (
-            choice.get("text")
-            or isinstance(delta, dict)
+        if choice.get("text") or (
+            isinstance(delta, dict)
             and any(
                 delta.get(k)
                 for k in (
@@ -89,8 +88,13 @@ class StreamMeter:
         for line in lines:
             if not line.startswith(b"data:"):
                 continue
+            body = line[5:].strip()
+            if not body or body == b"[DONE]":
+                continue
+            if self.first_token_at is not None and b"usage" not in body and b"\\u" not in body:
+                continue
             try:
-                payload = json.loads(line[5:])
+                payload = json.loads(body)
             except (ValueError, RecursionError):
                 continue
             if isinstance(payload, dict):

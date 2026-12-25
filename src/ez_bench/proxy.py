@@ -16,6 +16,7 @@ import socket
 import ssl
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -30,6 +31,10 @@ from ez_bench.redaction import redact_text, server_log_config
 from ez_bench.telemetry.http import StreamMeter, Usage
 
 logger = logging.getLogger("ez_bench.proxy")
+
+MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
+MAX_RESPONSE_BODY_BYTES = 32 * 1024 * 1024
+MAX_REQUEST_LOGS = 1000
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -89,7 +94,12 @@ class ProxyTrialStats:
     def record(self, http: dict, meter: StreamMeter, start: float, end: float, fingerprint: bytes) -> None:
         code = http["status"]
         http["duration_ms"] = round((end - start) * 1000, 1)
-        self.request_logs.append(http)
+        if len(self.request_logs) < MAX_REQUEST_LOGS:
+            self.request_logs.append(http)
+        else:
+            # Preserve the earliest turns and most recent activity under long loops.
+            del self.request_logs[100]
+            self.request_logs.append(http)
         # Native CLIs also discover models and service capabilities via GET.
         # Those probes are not generation attempts and cannot invalidate a grade.
         if not http["inference"]:
@@ -158,14 +168,8 @@ class ProxyTrialStats:
         }
 
 
-def extract_system_prompt_bytes(body: bytes) -> int:
-    """Measure system/developer prompt + tool schema size ('harness tax') from LLM request JSON."""
-    if not body:
-        return 0
-    try:
-        payload = json.loads(body)
-    except Exception:
-        return 0
+def extract_system_prompt_bytes_from_payload(payload: dict[str, Any]) -> int:
+    """Measure system/developer prompt + tool schema size ('harness tax') from parsed JSON."""
     if not isinstance(payload, dict):
         return 0
 
@@ -193,6 +197,17 @@ def extract_system_prompt_bytes(body: bytes) -> int:
     if isinstance(tools, list) and tools:
         total += len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
     return total
+
+
+def extract_system_prompt_bytes(body: bytes) -> int:
+    """Measure system/developer prompt + tool schema size ('harness tax') from LLM request JSON."""
+    if not body:
+        return 0
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        return 0
+    return extract_system_prompt_bytes_from_payload(payload)
 
 
 def extract_usage_from_payload(payload: dict[str, Any]) -> tuple[int, int, int]:
@@ -270,13 +285,67 @@ class MeteringProxyServer:
             verify = ssl.create_default_context(cafile=self.corp_net.ca_bundle_path)
         return httpx.AsyncClient(
             timeout=httpx.Timeout(connect=30.0, read=600.0, write=120.0, pool=30.0),
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=32, keepalive_expiry=60.0),
             verify=verify,
             trust_env=True,
             follow_redirects=False,
         )
 
+    def _ensure_client(self) -> httpx.AsyncClient:
+        with self._lock:
+            if self._client is None:
+                self._client = self._make_upstream_client()
+            return self._client
+
+    @staticmethod
+    async def _read_bounded_request(request: Request) -> bytes | None:
+        raw_len = request.headers.get("content-length")
+        if raw_len:
+            try:
+                if int(raw_len) > MAX_REQUEST_BODY_BYTES:
+                    return None
+            except ValueError:
+                pass
+        chunks = bytearray()
+        async for chunk in request.stream():
+            chunks.extend(chunk)
+            if len(chunks) > MAX_REQUEST_BODY_BYTES:
+                return None
+        return bytes(chunks)
+
+    @staticmethod
+    async def _read_bounded_response(upstream: httpx.Response) -> bytes | None:
+        chunks = bytearray()
+        async for chunk in upstream.aiter_bytes():
+            chunks.extend(chunk)
+            if len(chunks) > MAX_RESPONSE_BODY_BYTES:
+                return None
+        return bytes(chunks)
+
+    @staticmethod
+    def _request_fingerprint(method: str, rest: str, model: str, data: dict[str, Any]) -> bytes:
+        return hashlib.sha256(
+            json.dumps(
+                [
+                    method,
+                    rest,
+                    model,
+                    data.get("messages"),
+                    data.get("input"),
+                    data.get("instructions"),
+                ],
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).digest()
+
     def _build_app(self) -> FastAPI:
-        app = FastAPI(title="ez-bench-metering-proxy", docs_url=None, redoc_url=None)
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI):
+            self._ensure_client()
+            yield
+
+        app = FastAPI(title="ez-bench-metering-proxy", lifespan=lifespan, docs_url=None, redoc_url=None)
 
         @app.get("/health")
         async def health() -> dict[str, Any]:
@@ -289,10 +358,16 @@ class MeteringProxyServer:
                 stats = self._stats.get(trial_id)
             if not route or not stats or not secrets.compare_digest(key.encode(), route.route_key.encode()):
                 return Response(status_code=404)
-            body = await request.body()
+            body = await self._read_bounded_request(request)
+            if body is None:
+                return Response(
+                    content='{"error":"request_body_too_large"}',
+                    status_code=413,
+                    media_type="application/json",
+                )
             try:
-                data = json.loads(body)
-                data = data if isinstance(data, dict) else {}
+                parsed = json.loads(body) if body else {}
+                data = parsed if isinstance(parsed, dict) else {}
             except ValueError:
                 data = {}
             model = str(data.get("model") or "")
@@ -313,22 +388,10 @@ class MeteringProxyServer:
                 "path": redact_text("/" + rest, route.extra_secrets),
                 "model": redact_text(model, route.extra_secrets),
                 "prompt_bytes": len(body),
-                "system_prompt_bytes": extract_system_prompt_bytes(body),
+                "system_prompt_bytes": extract_system_prompt_bytes_from_payload(data) if data else 0,
             }
             # Attribute a retry only to the same model, endpoint and conversation.
-            fingerprint = hashlib.sha256(
-                json.dumps(
-                    [
-                        request.method,
-                        rest,
-                        model,
-                        data.get("messages"),
-                        data.get("input"),
-                        data.get("instructions"),
-                    ],
-                    sort_keys=True,
-                ).encode()
-            ).digest()
+            fingerprint = self._request_fingerprint(request.method, rest, model, data) if inference else b""
             with self._lock:
                 stats.http_requests += 1
                 if inference and fingerprint in stats.failed_requests:
@@ -345,8 +408,7 @@ class MeteringProxyServer:
                 ):
                     stats.model_mismatch = True
 
-            if self._client is None:
-                self._client = self._make_upstream_client()
+            client = self._ensure_client()
             meter = StreamMeter()
             start = time.perf_counter()
 
@@ -355,10 +417,8 @@ class MeteringProxyServer:
                     stats.record(info, meter, start, time.perf_counter(), fingerprint)
 
             try:
-                req = self._client.build_request(
-                    method=request.method, url=url, headers=headers, content=body
-                )
-                upstream = await self._client.send(req, stream=True)
+                req = client.build_request(method=request.method, url=url, headers=headers, content=body)
+                upstream = await client.send(req, stream=True)
             except httpx.HTTPError as exc:
                 info.update(error=type(exc).__name__, status=502)
                 finish()
@@ -392,7 +452,14 @@ class MeteringProxyServer:
 
                 return StreamingResponse(sse(), status_code=status, headers=response_headers)
             try:
-                raw = await upstream.aread()
+                raw = await self._read_bounded_response(upstream)
+                if raw is None:
+                    info.update(error="ResponseTooLarge", status=502)
+                    return Response(
+                        content='{"error":"upstream_response_too_large"}',
+                        status_code=502,
+                        media_type="application/json",
+                    )
                 try:
                     payload = json.loads(raw)
                     if isinstance(payload, dict):
@@ -413,6 +480,7 @@ class MeteringProxyServer:
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.bind((self.host, self.requested_port))
         self.bound_port = int(sock.getsockname()[1])
         sock.listen(128)
@@ -432,9 +500,11 @@ class MeteringProxyServer:
                 try:
                     await self._server.serve(sockets=[sock])
                 finally:
-                    if self._client:
-                        await self._client.aclose()
+                    with self._lock:
+                        client = self._client
                         self._client = None
+                    if client:
+                        await client.aclose()
 
             asyncio.run(serve())
 
@@ -444,7 +514,12 @@ class MeteringProxyServer:
         # Wait briefly until uvicorn marks started
         deadline = time.monotonic() + 5.0
         while not self._server.started and time.monotonic() < deadline:
-            time.sleep(0.02)
+            if not self._thread.is_alive():
+                break
+            time.sleep(0.01)
+        if not self._server.started:
+            self.stop()
+            raise RuntimeError("Metering proxy server failed to start within 5s")
         return self.bound_port
 
     def stop(self) -> None:

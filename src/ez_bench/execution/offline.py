@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import shlex
 import shutil
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,7 +19,7 @@ from ez_bench.artifacts.bundle import check_task
 # Transport code runs inside an image that already provides Python 3.
 # It can reach just one host-side Unix socket, not a bridge network.
 RELAY = """
-import asyncio
+import asyncio, socket
 async def pipe(reader, writer):
     try:
         while True:
@@ -31,6 +32,10 @@ async def pipe(reader, writer):
     finally:
         writer.close()
 async def accept(reader, writer):
+    sock = writer.get_extra_info('socket')
+    if sock is not None:
+        try: sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError: pass
     incoming, outgoing = await asyncio.open_unix_connection('/opt/ez-model/bridge.sock')
     await asyncio.gather(pipe(reader, outgoing), pipe(incoming, writer))
 async def main():
@@ -99,6 +104,10 @@ async def docker_context(
             async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
                 try:
                     incoming, outgoing = await asyncio.open_connection("127.0.0.1", port)
+                    sock_out = outgoing.get_extra_info("socket")
+                    if sock_out is not None:
+                        with contextlib.suppress(OSError):
+                            sock_out.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     await asyncio.gather(_pipe(reader, outgoing), _pipe(incoming, writer))
                 finally:
                     writer.close()

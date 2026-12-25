@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import uuid
 from pathlib import Path
@@ -274,4 +275,4 @@ print('{"type":"turn_end"}')
         proxy.stop()
         store.close()
         if prepared and image_id(prepared[0]) == prepared[1]:
-            subprocess.run(["docker", "image", "rm", prepared[0]], check=True)
+            await asyncio.to_thread(subprocess.run, ["docker", "image", "rm", prepared[0]], check=True)

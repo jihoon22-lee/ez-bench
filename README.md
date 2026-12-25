@@ -2,13 +2,16 @@
 
 **ez-bench**는 실제 서빙되는 사내·로컬·무료/상용 모델과 코딩 에이전트 하네스(`opencode`, `pi`, `omp`)의 **결합 성능(실전 코딩·에이전트 수행력 + 하네스 효율성)**을 격리된 Harbor Docker 샌드박스에서 공정하고 재현 가능하게 비교·측정하는 독립 벤치마크 플랫폼입니다.
 
-[v0.3.0 릴리스 노트](release-notes/v0.3.0.md) · [로드맵 및 검증 기록](ROADMAP.md) · [아키텍처](docs/architecture.md) · [벤치마크 카탈로그](docs/benchmarks.md) · [개발 지침](AGENTS.md)
+[v0.3.1 릴리스 노트](release-notes/v0.3.1.md) · [로드맵 및 검증 기록](ROADMAP.md) · [아키텍처](docs/architecture.md) · [벤치마크 카탈로그](docs/benchmarks.md) · [개발 지침](AGENTS.md)
 
 ## 왜 ez-bench인가?
 
 같은 LLM이라도 **서빙 환경(양자화·컨텍스트·툴콜 파서) + 에이전트 하네스(시스템 프롬프트·편집 도구·서브에이전트 루프)** 조합에 따라 실전 통과율·턴 수·토큰 소모·도구 오류율이 크게 달라집니다. `ez-bench`는 외부 벤치마크 점수에 의존하지 않고, **내가 실제로 쓰는 하네스 바이너리와 서빙 모델 조합**을 표준 벤치마크 위에서 직접 측정합니다.
 
-## v0.3.0 핵심 기능
+## v0.3.1 핵심 기능 및 최적화
+
+- **스토리지 v2 · 프록시·API·프런트엔드 전면 최적화** · SQLite 스키마 v2(`trial_blobs` 분리 + 정규화 컬럼 + 복합 인덱스 + 읽기/쓰기 WAL 커넥션 분리 + `latest_results` 캐시), 계측 프록시 `TCP_NODELAY` 및 단일 JSON 파싱, 리댁션 C-속도 프리필터, `GZip`·보안 헤더(`CSP`/`nosniff`/`X-Frame-Options`), React 코드 분할·동적 폰트 서브셋·선택적 SSE 무효화를 적용해 조회·쓰기·전송 성능을 대폭 개선했습니다.
+- **스케줄러·프록시·UI 안정성 강화** · 스케줄러 상태 락·워커 풀 장애 격리·도메인 예외 HTTP 매핑(400/404/409), 프록시 본문 상한(32 MiB)·연결 풀 수명 관리, ez-code Daemon 연결 장애 서킷 브레이커, React ErrorBoundary와 API 타임아웃을 갖췄습니다.
 
 - **독립 실행과 최신 결과** · ez-code 없이 설치·실행할 수 있습니다. `EZ_BENCH_EZ_CODE=off`로 연동 탐색을 끌 수 있습니다. [결과 API v1](docs/results-v1.md)과 CLI는 로컬 이력에서 조건별 최신 실측을 조회합니다.
 - **실사용과 벤치 비교** · 지원되는 Daemon에서는 Provider와 모델 조합별로 두 지표의 표본·단위·경고를 나란히 볼 수 있습니다. [과거 ID 매핑과 실행 링크](docs/usage-launch.md)는 설정 화면으로 이동하며 실행을 시작하지 않습니다.
@@ -57,11 +60,11 @@ flowchart TB
 
 ## 설치 및 빠른 시작
 
-지원 환경은 Linux(x86_64, Ubuntu 24.04 / WSL2 검증)입니다. Python 3.12+와 `uv`를 준비하세요. 실제 평가는 Docker와 대상 하네스가 필요합니다. 설치와 기록 조회에는 ez-code나 모델 접속이 필요하지 않습니다. [릴리스](https://github.com/jihoon22-lee/ez-bench/releases/tag/v0.3.0)에서 받은 wheel에는 웹 번들이 포함되어 있습니다. 다운로드한 파일을 별도 환경에 설치할 수 있습니다.
+지원 환경은 Linux(x86_64, Ubuntu 24.04 / WSL2 검증)입니다. Python 3.12+와 `uv`를 준비하세요. 실제 평가는 Docker와 대상 하네스가 필요합니다. 설치와 기록 조회에는 ez-code나 모델 접속이 필요하지 않습니다. [릴리스](https://github.com/jihoon22-lee/ez-bench/releases/tag/v0.3.1)에서 받은 wheel에는 웹 번들이 포함되어 있습니다. 다운로드한 파일을 별도 환경에 설치할 수 있습니다.
 
 ```bash
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python ./ez_bench-0.3.0-py3-none-any.whl
+uv pip install --python .venv/bin/python ./ez_bench-0.3.1-py3-none-any.whl
 EZ_BENCH_EZ_CODE=off .venv/bin/ez-bench results latest
 EZ_BENCH_EZ_CODE=off .venv/bin/ez-bench serve
 ```

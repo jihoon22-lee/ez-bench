@@ -52,7 +52,7 @@ def peer(monkeypatch):
         if req.url.path == CATALOG:
             return httpx.Response(
                 200,
-                json={"providers": providers, "features": features + ["hidden"], "workspaces": ["hidden"]},
+                json={"providers": providers, "features": [*features, "hidden"], "workspaces": ["hidden"]},
             )
         assert req.url.path == "/api/usage/summary"
         q = req.url.params

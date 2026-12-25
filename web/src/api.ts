@@ -18,22 +18,63 @@ import type {
   UsageResponse,
 } from "./types";
 
-export async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch("/api" + url, {
-    ...init,
-    headers: { "Content-Type": "application/json", ...init?.headers },
-  });
-  if (!res.ok) {
-    const detail = (await res.json().catch(() => ({}))).detail;
-    const message = Array.isArray(detail)
-      ? detail.map((d) => d.field + " · " + d.message).join("\n")
-      : detail;
-    throw new Error(message || "요청에 실패했습니다 (HTTP " + res.status + ")");
+export const DEFAULT_TIMEOUT_MS = 20_000;
+export const LONG_TIMEOUT_MS = 600_000;
+
+export async function request<T>(
+  url: string,
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<T> {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: outerSignal, ...rest } =
+    init ?? {};
+  const controller = new AbortController();
+  let timedOut = false;
+  const onAbort = () => controller.abort(outerSignal?.reason);
+  if (outerSignal) {
+    if (outerSignal.aborted) controller.abort(outerSignal.reason);
+    else outerSignal.addEventListener("abort", onAbort, { once: true });
   }
-  return res.json();
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+  try {
+    const res = await fetch("/api" + url, {
+      ...rest,
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", ...rest.headers },
+    });
+    if (!res.ok) {
+      const detail = (await res.json().catch(() => ({}))).detail;
+      const message = Array.isArray(detail)
+        ? detail.map((d) => d.field + " · " + d.message).join("\n")
+        : detail;
+      throw new Error(
+        message || "요청에 실패했습니다 (HTTP " + res.status + ")",
+      );
+    }
+    return res.json();
+  } catch (err) {
+    if (timedOut) {
+      throw new Error("요청 시간이 초과되었습니다. 서버 상태를 확인하세요.");
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    outerSignal?.removeEventListener("abort", onAbort);
+  }
 }
-const post = <T>(url: string, data?: unknown) =>
-  request<T>(url, { method: "POST", body: JSON.stringify(data) });
+
+const post = <T>(url: string, data?: unknown, timeoutMs = DEFAULT_TIMEOUT_MS) =>
+  request<T>(url, {
+    method: "POST",
+    body: JSON.stringify(data),
+    timeoutMs,
+  });
+
 export function qs(data: object) {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(data)) {
@@ -46,7 +87,7 @@ export function qs(data: object) {
 }
 export const runPath = (id: string) => "/runs/" + encodeURIComponent(id);
 export const api = {
-  health: () => request<HealthInfo>("/health"),
+  health: () => request<HealthInfo>("/health", { timeoutMs: 10_000 }),
   latest: (filters: object) =>
     request<{ api_version: 1; results: LatestResult[] }>(
       "/v1/results/latest?" + qs(filters),
@@ -54,6 +95,7 @@ export const api = {
   targets: (probe = false, independent = false) =>
     request<TargetsResponse>(
       "/targets?" + qs({ probe_models: probe, independent }),
+      { timeoutMs: probe ? 60_000 : DEFAULT_TIMEOUT_MS },
     ),
   mappings: () => request<{ mappings: Mapping[] }>("/ez-code/mappings"),
   addMapping: (item: Mapping) =>
@@ -83,15 +125,17 @@ export const api = {
       built_images: number;
     }>(
       "/benchmarks/" + encodeURIComponent(id) + "/prefetch?pull_images=" + pull,
+      undefined,
+      LONG_TIMEOUT_MS,
     ),
   preflight: (payload: object) =>
-    post<Preflight>("/benchmarks/preflight", payload),
+    post<Preflight>("/benchmarks/preflight", payload, LONG_TIMEOUT_MS),
   bundle: (action: "export" | "import", payload: object) =>
     post<{
       sha256?: string;
       loaded_images?: string[];
       manifest: { files: Record<string, string> };
-    }>("/bundles/" + action, payload),
+    }>("/bundles/" + action, payload, LONG_TIMEOUT_MS),
   runs: (query: RunQuery = {}) =>
     request<{ runs: RunRecord[]; total: number }>("/runs?" + qs(query)),
   run: (id: string) => request<{ run: RunRecord }>(runPath(id)),
@@ -100,15 +144,27 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
       signal,
+      timeoutMs: 30_000,
     }),
-  create: (data: object) => post<{ run: RunRecord }>("/runs", data),
+  create: (data: object) => post<{ run: RunRecord }>("/runs", data, 30_000),
   remove: (id: string) => request(runPath(id), { method: "DELETE" }),
   rename: (id: string, name: string) =>
     request(runPath(id), { method: "PATCH", body: JSON.stringify({ name }) }),
   control: (id: string, action: string) =>
-    post<{ run?: RunRecord; reset_count?: number }>(runPath(id) + "/" + action),
+    post<{ run?: RunRecord; reset_count?: number }>(
+      runPath(id) + "/" + action,
+      undefined,
+      action === "reanalyze" ? 120_000 : DEFAULT_TIMEOUT_MS,
+    ),
   trials: (id: string) =>
     request<{ trials: TrialRecord[] }>(runPath(id) + "/trials?compact=true"),
+  compareTask: (id: string, benchmark_id: string, task_id: string) =>
+    request<{
+      run_id: string;
+      benchmark_id: string;
+      task_id: string;
+      entries: { trial: TrialRecord; events: Record<string, unknown>[] }[];
+    }>(runPath(id) + "/compare-task?" + qs({ benchmark_id, task_id })),
   trace: (id: string, trialId: string, offset = 0, attempt?: number) =>
     request<TrialTrace>(
       runPath(id) +

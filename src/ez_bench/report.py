@@ -400,26 +400,25 @@ def render_comparison_report(result: RunComparison) -> str:
     for msg in result.warnings:
         intro += f'<p class="warn">{esc(msg)}</p>'
     parts = []
-    rows = []
-    for point in result.points:
-        rows.append(
-            [
-                f"R{point.position} · {esc(point.run_name)}<small>{esc(point.run_id)} · {esc(point.captured_at[:16])} UTC</small>",
-                esc(point.target_name),
-                esc(point.overall.model),
-                esc(point.profile),
-                esc(point.thinking or "기본"),
-                adapter_html(point.adapter_snapshot),
-                esc(point.provider_version),
-                esc(", ".join(point.harness_versions) or None),
-                esc(point.binary_digest[:12] if point.binary_digest else None),
-                esc(point.config_digest[:12] if point.config_digest else None),
-                esc(point.timeout_policy),
-                esc(", ".join(point.networks)),
-                pct(point.overall.pass_rate),
-                pct(point.common.pass_rate if point.common else None),
-            ]
-        )
+    rows = [
+        [
+            f"R{point.position} · {esc(point.run_name)}<small>{esc(point.run_id)} · {esc(point.captured_at[:16])} UTC</small>",
+            esc(point.target_name),
+            esc(point.overall.model),
+            esc(point.profile),
+            esc(point.thinking or "기본"),
+            adapter_html(point.adapter_snapshot),
+            esc(point.provider_version),
+            esc(", ".join(point.harness_versions) or None),
+            esc(point.binary_digest[:12] if point.binary_digest else None),
+            esc(point.config_digest[:12] if point.config_digest else None),
+            esc(point.timeout_policy),
+            esc(", ".join(point.networks)),
+            pct(point.overall.pass_rate),
+            pct(point.common.pass_rate if point.common else None),
+        ]
+        for point in result.points
+    ]
     parts.append(
         table(
             "실행 순서와 조건",

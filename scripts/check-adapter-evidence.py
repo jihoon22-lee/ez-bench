@@ -165,7 +165,7 @@ fi
     if not ident:
         raise ValueError("A preloaded, isolated image is required")
     if owned:
-        subprocess.run(["docker", "image", "tag", image, ref], check=True)
+        await asyncio.to_thread(subprocess.run, ["docker", "image", "tag", image, ref], check=True)
     try:
         if image_id(ref) != ident:
             raise ValueError("Unexpected image")
@@ -258,7 +258,9 @@ fi
         proxy.stop()
         store.close()
         if owned and image_id(ref) == ident:
-            subprocess.run(["docker", "image", "rm", ref], check=True, stdout=subprocess.DEVNULL)
+            await asyncio.to_thread(
+                subprocess.run, ["docker", "image", "rm", ref], check=True, stdout=subprocess.DEVNULL
+            )
 
 
 async def main():

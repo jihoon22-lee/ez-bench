@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import tomllib
+from collections import OrderedDict
 from pathlib import Path
 
 from harbor.publisher.packager import Packager
@@ -17,10 +19,37 @@ NETWORK_MARKERS = re.compile(
     r"\b(?:cargo add|go mod download|gradlew test|uv run|git clone)\b"
 )
 
+_DIGEST_LOCK = threading.Lock()
+_DIGEST_CACHE: OrderedDict[tuple[str, tuple[tuple[str, int, int], ...]], str] = OrderedDict()
+_DIGEST_CACHE_MAX = 512
+
+
+def _dir_signature(path: Path) -> tuple[tuple[str, int, int], ...]:
+    entries: list[tuple[str, int, int]] = []
+    for item in sorted(path.rglob("*")):
+        if item.is_file():
+            st = item.stat()
+            entries.append((item.relative_to(path).as_posix(), st.st_size, st.st_mtime_ns))
+    return tuple(entries)
+
 
 def task_digest(path: Path) -> str:
-    value, _ = Packager.compute_content_hash(path)
-    return f"sha256:{value}"
+    resolved = path.resolve()
+    sig = _dir_signature(resolved)
+    key = (str(resolved), sig)
+    with _DIGEST_LOCK:
+        cached = _DIGEST_CACHE.get(key)
+        if cached is not None:
+            _DIGEST_CACHE.move_to_end(key)
+            return cached
+    value, _ = Packager.compute_content_hash(resolved)
+    digest = f"sha256:{value}"
+    with _DIGEST_LOCK:
+        _DIGEST_CACHE[key] = digest
+        _DIGEST_CACHE.move_to_end(key)
+        while len(_DIGEST_CACHE) > _DIGEST_CACHE_MAX:
+            _DIGEST_CACHE.popitem(last=False)
+    return digest
 
 
 def effective_timeout(seconds: float, guard: GuardrailConfig) -> float:

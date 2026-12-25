@@ -1,5 +1,7 @@
 """Interpret Harbor evidence identically for fresh trials and offline reanalysis."""
 
+from __future__ import annotations
+
 import json
 import re
 from datetime import datetime
@@ -101,6 +103,95 @@ def merge_metrics(
     )
 
 
+def _resolve_exception_state(
+    result: dict, tel: ParsedHarnessTelemetry, error: str, secrets: tuple[str, ...], cancelled: bool
+) -> tuple[str, str, str, bool, str]:
+    exc = result.get("exception_info") or {}
+    kind = redact_text(exc.get("exception_type") or "", secrets)
+    if not kind and error.startswith(MISSING_REWARD):
+        kind = MISSING_REWARD
+    message = redact_text(exc.get("exception_message") or "", secrets)
+    timed_out = kind == "AgentTimeoutError" or error.startswith("TimeoutError:")
+    resolved_error = error
+    if tel.error_messages:
+        resolved_error = tel.error_messages[-1]
+    elif kind == "NonZeroAgentExitCodeError" and tel.diagnostic:
+        resolved_error = tel.diagnostic
+    elif kind:
+        resolved_error = f"{kind}: {message[:400]}"
+    termination = (
+        "cancelled"
+        if cancelled
+        else "agent_timeout"
+        if timed_out
+        else "nonzero_exit"
+        if kind == "NonZeroAgentExitCodeError"
+        else kind or ("runtime_error" if resolved_error else "completed")
+    )
+    return kind, message, resolved_error, timed_out, termination
+
+
+def _evaluate_verifier(
+    result: dict, verifier: Path, kind: str, secrets: tuple[str, ...]
+) -> tuple[float, str, str, bool, bool, bool]:
+    rewards = (result.get("verifier_result") or {}).get("rewards") or {}
+    reward = float(rewards.get("reward") or 0)
+    first, output = verifier_log(verifier, secrets)
+    ran = bool(result.get("verifier") or rewards or kind == MISSING_REWARD)
+    invalid = ran and (
+        kind == MISSING_REWARD
+        or not result.get("reward_valid", True)
+        or "reward" not in rewards
+        or (reward < 1 and not (verifier / "ctrf.json").is_file() and bool(VERIFIER_SETUP.search(output)))
+    )
+    passed = reward >= 1 and not invalid
+    rendered = redact_text(output.strip() or (json.dumps(rewards) if rewards else ""), secrets)
+    return reward, first, rendered, ran, invalid, passed
+
+
+def _collect_trial_warnings(
+    trial: TrialRecord,
+    tel: ParsedHarnessTelemetry,
+    *,
+    message: str,
+    error: str,
+    secrets: tuple[str, ...],
+) -> bool:
+    if not trial.metrics.measured_requests:
+        trial.warnings.append("프록시 요청 미관측 · 네트워크 지표 없음")
+    input_required = bool(tel.input_request) or any(
+        "request for input this run cannot answer" in text.lower()
+        for text in (message, error, tel.diagnostic, *tel.error_messages)
+    )
+    if input_required:
+        tool = "Web Search " if tel.input_request == "Web Search" or "web search" in message.lower() else ""
+        trial.warnings.append(f"비대화형 실행에서 {tool}도구가 사용자 입력을 요청했습니다.")
+    if error:
+        trial.warnings.append(redact_text(error, secrets)[:400])
+    if tel.incomplete_lines:
+        trial.warnings.append(f"미완성 JSON 이벤트 {tel.incomplete_lines}건")
+    if trial.diff_status in ("unavailable", "partial"):
+        trial.warnings.append("Diff 일부 또는 전체 미수집")
+    return input_required
+
+
+def _compute_telemetry_status(
+    tel: ParsedHarnessTelemetry, m: TrialMetrics, *, error: str, cancelled: bool
+) -> str:
+    if not tel.events and not m.http_requests:
+        return "missing"
+    if (
+        error
+        or cancelled
+        or tel.incomplete_lines
+        or not m.usage_samples
+        or not m.measured_requests
+        or m.completed_turns < m.turns
+    ):
+        return "partial"
+    return "complete"
+
+
 def finalize_trial(
     trial: TrialRecord,
     directory: Path,
@@ -133,69 +224,15 @@ def finalize_trial(
         if diff:
             trial.diff_status = "git"
     trial.diff_excerpt = redact_text(diff, secrets)
-    exc = result.get("exception_info") or {}
-    kind = redact_text(exc.get("exception_type") or "", secrets)
-    if not kind and error.startswith(MISSING_REWARD):
-        kind = MISSING_REWARD
-    message = redact_text(exc.get("exception_message") or "", secrets)
-    timed_out = kind == "AgentTimeoutError" or error.startswith("TimeoutError:")
-    if tel.error_messages:
-        error = tel.error_messages[-1]
-    elif kind == "NonZeroAgentExitCodeError" and tel.diagnostic:
-        error = tel.diagnostic
-    elif kind:
-        error = f"{kind}: {message[:400]}"
-    trial.termination_reason = (
-        "cancelled"
-        if cancelled
-        else "agent_timeout"
-        if timed_out
-        else "nonzero_exit"
-        if kind == "NonZeroAgentExitCodeError"
-        else kind or ("runtime_error" if error else "completed")
+    kind, message, error, timed_out, trial.termination_reason = _resolve_exception_state(
+        result, tel, error, secrets, cancelled
     )
-    rewards = (result.get("verifier_result") or {}).get("rewards") or {}
-    m.reward = float(rewards.get("reward") or 0)
-    first, output = verifier_log(verifier, secrets)
-    ran = bool(result.get("verifier") or rewards or kind == MISSING_REWARD)
-    invalid = ran and (
-        kind == MISSING_REWARD
-        or not result.get("reward_valid", True)
-        or "reward" not in rewards
-        or (m.reward < 1 and not (verifier / "ctrf.json").is_file() and bool(VERIFIER_SETUP.search(output)))
+    m.reward, first, trial.verifier_output, ran, invalid, m.passed = _evaluate_verifier(
+        result, verifier, kind, secrets
     )
     trial.verifier_status = "invalid" if invalid else "valid" if ran else "not_run"
-    m.passed = m.reward >= 1 and not invalid
-    trial.verifier_output = redact_text(output.strip() or (json.dumps(rewards) if rewards else ""), secrets)
-    if not m.measured_requests:
-        trial.warnings.append("프록시 요청 미관측 · 네트워크 지표 없음")
-    input_required = bool(tel.input_request) or any(
-        "request for input this run cannot answer" in text.lower()
-        for text in (message, error, tel.diagnostic, *tel.error_messages)
-    )
-    if input_required:
-        tool = "Web Search " if tel.input_request == "Web Search" or "web search" in message.lower() else ""
-        trial.warnings.append(f"비대화형 실행에서 {tool}도구가 사용자 입력을 요청했습니다.")
-    if error:
-        trial.warnings.append(redact_text(error, secrets)[:400])
-    if tel.incomplete_lines:
-        trial.warnings.append(f"미완성 JSON 이벤트 {tel.incomplete_lines}건")
-    if trial.diff_status in ("unavailable", "partial"):
-        trial.warnings.append("Diff 일부 또는 전체 미수집")
-    trial.telemetry_status = (
-        "missing"
-        if not tel.events and not m.http_requests
-        else (
-            "partial"
-            if error
-            or cancelled
-            or tel.incomplete_lines
-            or not m.usage_samples
-            or not m.measured_requests
-            or m.completed_turns < m.turns
-            else "complete"
-        )
-    )
+    input_required = _collect_trial_warnings(trial, tel, message=message, error=error, secrets=secrets)
+    trial.telemetry_status = _compute_telemetry_status(tel, m, error=error, cancelled=cancelled)
     cat, reason = classify_trial_failure(
         passed=m.passed,
         metrics=m,
@@ -235,8 +272,7 @@ def finalize_trial(
         trial.failure_category = FailureCategory.NONE
         trial.failure_reason = "Cancelled"
     events = tel.events
-    for row in (proxy or {}).get("request_logs", []):
-        events.append({"type": "http", **row})
+    events.extend({"type": "http", **row} for row in (proxy or {}).get("request_logs", []))
     events.append(
         {
             "type": "termination",

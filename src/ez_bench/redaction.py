@@ -47,6 +47,33 @@ SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_KV_TRIGGERS = (
+    "api_key",
+    "api-key",
+    "apikey",
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "authorization",
+)
+_GH_TRIGGERS = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
+_ANY_LOWER_TRIGGERS = (
+    "/t/",
+    "cookie:",
+    *_KV_TRIGGERS,
+    "bearer",
+    "basic",
+    "sk-",
+    *_GH_TRIGGERS,
+    "github_pat_",
+    "xox",
+    "aiza",
+    "eyj",
+    "://",
+)
+
+
 def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     """Mask known token formats and any explicitly supplied secret literals."""
     if not text:
@@ -55,8 +82,33 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     for secret in extra_secrets:
         if secret and len(secret) >= 6:
             out = out.replace(secret, "[REDACTED]")
-    for pattern, repl in SECRET_VALUE_PATTERNS:
-        out = pattern.sub(repl, out)
+    low = out.lower()
+    if not any(tok in low for tok in _ANY_LOWER_TRIGGERS):
+        return out
+    if "/t/" in out:
+        out = SECRET_VALUE_PATTERNS[0][0].sub(SECRET_VALUE_PATTERNS[0][1], out)
+    if "cookie:" in low:
+        out = SECRET_VALUE_PATTERNS[1][0].sub(SECRET_VALUE_PATTERNS[1][1], out)
+    if any(tok in low for tok in _KV_TRIGGERS):
+        out = SECRET_VALUE_PATTERNS[2][0].sub(SECRET_VALUE_PATTERNS[2][1], out)
+    if "bearer" in low:
+        out = SECRET_VALUE_PATTERNS[3][0].sub(SECRET_VALUE_PATTERNS[3][1], out)
+    if "basic" in low:
+        out = SECRET_VALUE_PATTERNS[4][0].sub(SECRET_VALUE_PATTERNS[4][1], out)
+    if "sk-" in out:
+        out = SECRET_VALUE_PATTERNS[5][0].sub(SECRET_VALUE_PATTERNS[5][1], out)
+    if any(tok in out for tok in _GH_TRIGGERS):
+        out = SECRET_VALUE_PATTERNS[6][0].sub(SECRET_VALUE_PATTERNS[6][1], out)
+    if "github_pat_" in out:
+        out = SECRET_VALUE_PATTERNS[7][0].sub(SECRET_VALUE_PATTERNS[7][1], out)
+    if "xox" in out:
+        out = SECRET_VALUE_PATTERNS[8][0].sub(SECRET_VALUE_PATTERNS[8][1], out)
+    if "AIza" in out:
+        out = SECRET_VALUE_PATTERNS[9][0].sub(SECRET_VALUE_PATTERNS[9][1], out)
+    if "eyJ" in out:
+        out = SECRET_VALUE_PATTERNS[10][0].sub(SECRET_VALUE_PATTERNS[10][1], out)
+    if "://" in out and "@" in out:
+        out = SECRET_VALUE_PATTERNS[11][0].sub(SECRET_VALUE_PATTERNS[11][1], out)
     return out
 
 
@@ -140,6 +192,8 @@ NUMERIC_METRICS = frozenset(
 
 def redact_obj(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
     """Recursively redact nested JSON-like structures."""
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
     if isinstance(value, str):
         return redact_text(value, extra_secrets)
     if isinstance(value, dict):
@@ -164,7 +218,7 @@ def redact_obj(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
                         if isinstance(v["cache"].get(k), (int, float))
                     }
             elif ks == "api_key_env" and (
-                v is None or isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v)
+                v is None or (isinstance(v, str) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v)))
             ):
                 out[ks] = v
             elif ks.lower() in SENSITIVE_HEADER_NAMES or SENSITIVE_KEY_PATTERN.search(ks):
@@ -172,8 +226,6 @@ def redact_obj(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
             else:
                 out[ks] = redact_obj(v, extra_secrets)
         return out
-    if isinstance(value, list):
-        return [redact_obj(item, extra_secrets) for item in value]
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [redact_obj(item, extra_secrets) for item in value]
     return value

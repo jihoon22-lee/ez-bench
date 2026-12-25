@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, runPath } from "./api";
-import type { RunQuery, RunEventItem } from "./types";
+import type { RunQuery, RunEventItem, RunRecord } from "./types";
 
 export function useDebounce<T>(value: T, delay = 300) {
   const [out, set] = useState(value);
@@ -52,6 +52,24 @@ const kinds = [
   "trial_backoff",
   "trial_stage",
 ];
+
+export function parseSseEvent(raw: string): RunEventItem | null {
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.seq === "number" &&
+      typeof parsed.kind === "string"
+    ) {
+      return parsed as RunEventItem;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function useFeed(id: string, live: boolean) {
   const cache = useQueryClient();
   const history = useQuery({
@@ -72,27 +90,78 @@ export function useFeed(id: string, live: boolean) {
       "/api" + runPath(id) + "/events?after_seq=" + cursor,
     );
     let timer: number | undefined;
-    function refresh() {
+    const pending = {
+      summary: false,
+      trials: false,
+      matrix: false,
+      runs: false,
+    };
+
+    function flush() {
       timer = undefined;
-      void cache.invalidateQueries({ queryKey: ["run", id] });
-      void cache.invalidateQueries({ queryKey: ["runs"] });
+      if (pending.summary)
+        void cache.invalidateQueries({ queryKey: ["run", id, "summary"] });
+      if (pending.trials)
+        void cache.invalidateQueries({ queryKey: ["run", id, "trials"] });
+      if (pending.matrix)
+        void cache.invalidateQueries({ queryKey: ["run", id, "matrix"] });
+      if (pending.runs) void cache.invalidateQueries({ queryKey: ["runs"] });
+      pending.summary = pending.trials = pending.matrix = pending.runs = false;
     }
+
+    function schedule(delayMs: number) {
+      timer ??= window.setTimeout(flush, delayMs);
+    }
+
     function update(event: MessageEvent<string>) {
-      const item: RunEventItem = JSON.parse(event.data);
+      const item = parseSseEvent(event.data);
+      if (!item) return;
       cache.setQueryData(key, (old?: { events: RunEventItem[] }) => ({
         events: [
           ...(old?.events ?? []).filter((e) => e.seq < item.seq),
           item,
         ].slice(-50),
       }));
-      timer ??= window.setTimeout(refresh, 420);
+      if (item.kind === "trial_stage" || item.kind === "trial_started") {
+        pending.trials = true;
+        schedule(1000);
+        return;
+      }
+      if (item.kind === "trial_finished") {
+        const completed = item.payload?.completed_trials;
+        const total = item.payload?.total_trials;
+        if (typeof completed === "number" && typeof total === "number") {
+          cache.setQueryData<{ run: RunRecord }>(["run", id, "summary"], (old) =>
+            old
+              ? {
+                  run: {
+                    ...old.run,
+                    completed_trials: completed,
+                    total_trials: total,
+                  },
+                }
+              : old,
+          );
+        }
+        pending.summary = true;
+        pending.trials = true;
+        pending.matrix = true;
+        schedule(1200);
+        return;
+      }
+      pending.summary = pending.trials = pending.matrix = pending.runs = true;
+      schedule(450);
     }
+
     for (const kind of kinds)
       source.addEventListener(kind, update as EventListener);
     source.onopen = () => set(true);
     source.onerror = () => set(false);
     const fallback = window.setInterval(() => {
-      if (source.readyState !== EventSource.OPEN) refresh();
+      if (source.readyState !== EventSource.OPEN) {
+        pending.summary = pending.trials = pending.runs = true;
+        flush();
+      }
     }, 5000);
     return () => {
       window.clearInterval(fallback);

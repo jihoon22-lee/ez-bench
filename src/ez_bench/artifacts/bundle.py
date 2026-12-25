@@ -13,7 +13,12 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from ez_bench.catalog import benchmark_cache_dir, discover_cached_tasks, get_benchmark
+from ez_bench.catalog import (
+    benchmark_cache_dir,
+    discover_cached_tasks,
+    get_benchmark,
+    invalidate_catalog_cache,
+)
 from ez_bench.config import BenchPaths
 from ez_bench.execution.policy import offline_constraints, task_digest
 from ez_bench.models import utc_now_iso
@@ -111,11 +116,15 @@ def preflight(
             rows.append(
                 {"benchmark_id": bid, "task_id": None, "ready": False, "reasons": ["데이터셋 미캐시"]}
             )
-        for task in tasks:
-            if not requested or task.name in requested:
-                rows.append({"benchmark_id": bid, **check_task(task, verify_runtime=verify_runtime)})
-    for missing in sorted(requested - {row["task_id"] for row in rows}):
-        rows.append({"benchmark_id": None, "task_id": missing, "ready": False, "reasons": ["태스크 미캐시"]})
+        rows.extend(
+            {"benchmark_id": bid, **check_task(task, verify_runtime=verify_runtime)}
+            for task in tasks
+            if not requested or task.name in requested
+        )
+    rows.extend(
+        {"benchmark_id": None, "task_id": missing, "ready": False, "reasons": ["태스크 미캐시"]}
+        for missing in sorted(requested - {row["task_id"] for row in rows})
+    )
     return {
         "ready": bool(rows) and all(r["ready"] for r in rows),
         "tasks": rows,
@@ -213,6 +222,85 @@ def export_offline_bundle(
     }
 
 
+def _extract_verified_archive(bundle_tar_gz: Path, stage: Path) -> dict[str, Any]:
+    with tarfile.open(bundle_tar_gz, "r:gz") as archive:
+        names: set[str] = set()
+        for m in archive:
+            path = Path(m.name)
+            if (
+                not m.isfile()
+                or m.name in names
+                or path.is_absolute()
+                or ".." in path.parts
+                or path.as_posix() != m.name
+                or (
+                    m.name not in ("manifest.json", "images/docker-images.tar")
+                    and not m.name.startswith("datasets/")
+                )
+            ):
+                raise ValueError("Invalid bundle file")
+            names.add(m.name)
+            archive.extract(m, stage, filter="data")
+    if "manifest.json" not in names:
+        raise ValueError("Bundle manifest missing")
+    manifest = json.loads((stage / "manifest.json").read_text("utf-8"))
+    if manifest.get("version") != 2:
+        raise ValueError("검증 가능한 v2 번들을 다시 내보내세요.")
+    if set(manifest["files"]) != names - {"manifest.json"}:
+        raise ValueError("Bundle manifest file set mismatch")
+    for filename, digest in manifest["files"].items():
+        if checksum(stage / filename) != digest:
+            raise ValueError("Bundle file checksum mismatch")
+    for bid, dataset in manifest["versions"].items():
+        spec = get_benchmark(bid)
+        if not spec or spec.harbor_dataset != dataset:
+            raise ValueError("Dataset version mismatch")
+    return manifest
+
+
+def _validate_bundle_tasks(stage: Path, paths: BenchPaths, manifest: dict[str, Any]) -> list[tuple[Path, Path]]:
+    replacements: list[tuple[Path, Path]] = []
+    for root, digest in manifest["tasks"].items():
+        path = Path(root)
+        if (
+            path.is_absolute()
+            or ".." in path.parts
+            or len(path.parts) not in (3, 4)
+            or path.parts[0] != "datasets"
+            or path.parts[1] not in manifest["versions"]
+            or path.name not in manifest["benchmarks"][path.parts[1]]
+        ):
+            raise ValueError("Invalid task root")
+        if task_digest(stage / path) != digest:
+            raise ValueError("Task integrity mismatch")
+        dest = paths.cache_dir / path
+        if not dest.resolve().is_relative_to(paths.cache_dir):
+            raise ValueError("Invalid destination")
+        if dest.exists():
+            if task_digest(dest) != digest:
+                raise ValueError(f"기존 태스크와 내용이 다릅니다. {path.name}")
+            continue
+        replacements.append((stage / path, dest))
+    return replacements
+
+
+def _load_bundle_images(stage: Path, manifest: dict[str, Any]) -> bool:
+    images = stage / "images/docker-images.tar"
+    if not images.is_file():
+        return False
+    expected = manifest.get("image_digests") or {}
+    if not expected or set(expected) != set(manifest["docker_images"]):
+        raise ValueError("Invalid image manifest")
+    for name, ident in expected.items():
+        current = image_id(name)
+        if current and current != ident:
+            raise ValueError("기존 이미지 태그와 내용이 다릅니다.")
+    _docker("load", "-i", str(images))
+    if any(image_id(k) != v for k, v in expected.items()):
+        raise ValueError("Image digest mismatch")
+    return True
+
+
 def import_offline_bundle(
     bundle_tar_gz: Path, paths: BenchPaths, expected_sha256: str | None = None
 ) -> dict[str, Any]:
@@ -221,76 +309,13 @@ def import_offline_bundle(
     if expected_sha256 and checksum(bundle_tar_gz) != expected_sha256.strip().lower():
         raise ValueError("Bundle SHA-256 mismatch")
     paths.ensure_dirs()
-    loaded = False
     with tempfile.TemporaryDirectory(dir=paths.cache_dir) as tmp:
         stage = Path(tmp)
-        with tarfile.open(bundle_tar_gz, "r:gz") as archive:
-            names = set()
-            for m in archive:
-                path = Path(m.name)
-                if (
-                    not m.isfile()
-                    or m.name in names
-                    or path.is_absolute()
-                    or ".." in path.parts
-                    or path.as_posix() != m.name
-                    or (
-                        m.name not in ("manifest.json", "images/docker-images.tar")
-                        and not m.name.startswith("datasets/")
-                    )
-                ):
-                    raise ValueError("Invalid bundle file")
-                names.add(m.name)
-                archive.extract(m, stage, filter="data")
-        if "manifest.json" not in names:
-            raise ValueError("Bundle manifest missing")
-        manifest = json.loads((stage / "manifest.json").read_text("utf-8"))
-        if manifest.get("version") != 2:
-            raise ValueError("검증 가능한 v2 번들을 다시 내보내세요.")
-        if set(manifest["files"]) != names - {"manifest.json"}:
-            raise ValueError("Bundle manifest file set mismatch")
-        for filename, digest in manifest["files"].items():
-            if checksum(stage / filename) != digest:
-                raise ValueError("Bundle file checksum mismatch")
-        for bid, dataset in manifest["versions"].items():
-            if not get_benchmark(bid) or get_benchmark(bid).harbor_dataset != dataset:
-                raise ValueError("Dataset version mismatch")
-        replacements = []
-        for root, digest in manifest["tasks"].items():
-            path = Path(root)
-            if (
-                path.is_absolute()
-                or ".." in path.parts
-                or len(path.parts) not in (3, 4)
-                or path.parts[0] != "datasets"
-                or path.parts[1] not in manifest["versions"]
-                or path.name not in manifest["benchmarks"][path.parts[1]]
-            ):
-                raise ValueError("Invalid task root")
-            if task_digest(stage / path) != digest:
-                raise ValueError("Task integrity mismatch")
-            dest = paths.cache_dir / path
-            if not dest.resolve().is_relative_to(paths.cache_dir):
-                raise ValueError("Invalid destination")
-            if dest.exists():
-                if task_digest(dest) != digest:
-                    raise ValueError(f"기존 태스크와 내용이 다릅니다. {path.name}")
-                continue
-            replacements.append((stage / path, dest))
-        images = stage / "images/docker-images.tar"
-        if images.is_file():
-            expected = manifest.get("image_digests") or {}
-            if not expected or set(expected) != set(manifest["docker_images"]):
-                raise ValueError("Invalid image manifest")
-            for name, ident in expected.items():
-                current = image_id(name)
-                if current and current != ident:
-                    raise ValueError("기존 이미지 태그와 내용이 다릅니다.")
-            _docker("load", "-i", str(images))
-            if any(image_id(k) != v for k, v in expected.items()):
-                raise ValueError("Image digest mismatch")
-            loaded = True
+        manifest = _extract_verified_archive(bundle_tar_gz, stage)
+        replacements = _validate_bundle_tasks(stage, paths, manifest)
+        loaded = _load_bundle_images(stage, manifest)
         for source, dest in replacements:
             dest.parent.mkdir(parents=True, exist_ok=True)
             os.replace(source, dest)
+    invalidate_catalog_cache()
     return {"imported_to": str(paths.cache_dir), "manifest": manifest, "loaded_images": loaded}

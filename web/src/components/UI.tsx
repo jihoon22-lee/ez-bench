@@ -1,4 +1,10 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -163,6 +169,32 @@ export function Metric({
     </div>
   );
 }
+const clockListeners = new Set<() => void>();
+let clockNow = Date.now();
+let clockTimer: number | undefined;
+
+function subscribeClock(listener: () => void) {
+  clockListeners.add(listener);
+  if (clockTimer === undefined) {
+    clockNow = Date.now();
+    clockTimer = window.setInterval(() => {
+      clockNow = Date.now();
+      for (const fn of clockListeners) fn();
+    }, 1000);
+  }
+  return () => {
+    clockListeners.delete(listener);
+    if (clockListeners.size === 0 && clockTimer !== undefined) {
+      window.clearInterval(clockTimer);
+      clockTimer = undefined;
+    }
+  };
+}
+
+function getClockSnapshot() {
+  return clockNow;
+}
+
 export function Elapsed({
   start,
   end,
@@ -170,12 +202,12 @@ export function Elapsed({
   start?: string | null;
   end?: string | null;
 }) {
-  const [now, set] = useState(Date.now);
-  useEffect(() => {
-    if (end || !start) return;
-    const i = window.setInterval(() => set(Date.now()), 1000);
-    return () => window.clearInterval(i);
-  }, [start, end]);
+  const active = Boolean(start && !end);
+  const now = useSyncExternalStore(
+    active ? subscribeClock : () => () => {},
+    getClockSnapshot,
+    getClockSnapshot,
+  );
   return (
     <time className="mono">
       {start ? timer((end ? Date.parse(end) : now) - Date.parse(start)) : "—"}
@@ -238,9 +270,12 @@ export function Modal({
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   useEffect(() => {
-    const d = ref.current!;
-    d.showModal();
-    return () => d.close();
+    const d = ref.current;
+    if (!d) return;
+    if (!d.open) d.showModal();
+    return () => {
+      if (d.open) d.close();
+    };
   }, []);
   return (
     <dialog

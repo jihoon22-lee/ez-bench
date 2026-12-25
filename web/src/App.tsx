@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
@@ -22,14 +22,30 @@ import {
 import { api } from "./api";
 import { pages, route, type Page } from "./lib";
 import { useCatalog } from "./data";
-import { Alert } from "./components/UI";
+import { Alert, Loading } from "./components/UI";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Overview, Runs } from "./components/Runs";
-import { RunDetail } from "./components/RunDetail";
-import { RunLauncher } from "./components/RunLauncher";
-import { TargetsCatalogView } from "./components/TargetsCatalogView";
-import { Datasets } from "./components/Datasets";
-import { CompareRuns } from "./components/CompareRuns";
-import { Usage } from "./components/Usage";
+
+const RunDetail = lazy(() =>
+  import("./components/RunDetail").then((m) => ({ default: m.RunDetail })),
+);
+const RunLauncher = lazy(() =>
+  import("./components/RunLauncher").then((m) => ({ default: m.RunLauncher })),
+);
+const TargetsCatalogView = lazy(() =>
+  import("./components/TargetsCatalogView").then((m) => ({
+    default: m.TargetsCatalogView,
+  })),
+);
+const Datasets = lazy(() =>
+  import("./components/Datasets").then((m) => ({ default: m.Datasets })),
+);
+const CompareRuns = lazy(() =>
+  import("./components/CompareRuns").then((m) => ({ default: m.CompareRuns })),
+);
+const Usage = lazy(() =>
+  import("./components/Usage").then((m) => ({ default: m.Usage })),
+);
 
 const icons = {
   overview: LayoutDashboard,
@@ -42,9 +58,19 @@ const icons = {
 };
 
 function usePreference(key: string, initial: string) {
-  const [value, set] = useState(() => localStorage.getItem(key) ?? initial);
+  const [value, set] = useState(() => {
+    try {
+      return localStorage.getItem(key) ?? initial;
+    } catch {
+      return initial;
+    }
+  });
   useEffect(() => {
-    localStorage.setItem(key, value);
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // Ignore restricted storage environments.
+    }
   }, [key, value]);
   return [value, set] as const;
 }
@@ -91,16 +117,18 @@ export function App() {
       }
       if (e.key === "Tab") {
         const options = Array.from(
-          nav.current!.querySelectorAll<HTMLElement>("a,button"),
-        ).filter((e) => e.offsetWidth);
-        const [first, last] = [options[0], options.at(-1)];
+          nav.current?.querySelectorAll<HTMLElement>("a,button") ?? [],
+        ).filter((el) => el.offsetWidth);
+        if (!options.length) return;
+        const first = options[0];
+        const last = options.at(-1) ?? first;
         if (document.activeElement === last && !e.shiftKey) {
           e.preventDefault();
           first.focus();
         }
         if (document.activeElement === first && e.shiftKey) {
           e.preventDefault();
-          last?.focus();
+          last.focus();
         }
       }
     };
@@ -276,20 +304,24 @@ export function App() {
               "서버에 연결할 수 없습니다. 서버 상태를 확인하세요."}
           </Alert>
           <Alert>{catalog.error?.message}</Alert>
-          {page === "overview" && <Overview />}
-          {page === "runs" &&
-            (!id ? (
-              <Runs params={params} />
-            ) : (
-              <RunDetail key={id} id={id} tab={tab} />
-            ))}
-          {page === "compare" && <CompareRuns key={url} params={params} />}
-          {page === "new" && <RunLauncher key={url} params={params} />}
-          {page === "targets" && (
-            <TargetsCatalogView key={url} params={params} />
-          )}
-          {page === "datasets" && <Datasets />}
-          {page === "usage" && <Usage />}
+          <ErrorBoundary key={page + ":" + (id ?? "")} scope="page">
+            <Suspense fallback={<Loading />}>
+              {page === "overview" && <Overview />}
+              {page === "runs" &&
+                (!id ? (
+                  <Runs params={params} />
+                ) : (
+                  <RunDetail key={id} id={id} tab={tab} />
+                ))}
+              {page === "compare" && <CompareRuns key={url} params={params} />}
+              {page === "new" && <RunLauncher key={url} params={params} />}
+              {page === "targets" && (
+                <TargetsCatalogView key={url} params={params} />
+              )}
+              {page === "datasets" && <Datasets />}
+              {page === "usage" && <Usage />}
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
       <nav className="bottom-nav mobile" aria-label="빠른 메뉴">

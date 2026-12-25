@@ -1,0 +1,347 @@
+"""Run execution, lifecycle controls, analysis, traces, reports, and SSE routes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Annotated, Any
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel
+
+from ez_bench.analysis.charts import summary_charts, trend_charts
+from ez_bench.analysis.compare import compare_runs
+from ez_bench.analysis.latest import Harness, latest_results
+from ez_bench.analysis.replay import reanalyze
+from ez_bench.errors import BenchError
+from ez_bench.models import ProfileMode, RunCreateRequest, RunStatus, TrialStatus
+from ez_bench.redaction import redact_obj, redact_text
+from ez_bench.report import render_comparison_report, render_static_html_report
+from ez_bench.routes.deps import AppContext
+from ez_bench.stats import build_comparison_matrix
+
+_TERMINAL_RUN_STATUSES = frozenset({RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED})
+
+
+class RenameRequest(BaseModel):
+    name: str
+
+
+def _http_from_exc(exc: ValueError, default_status: int = 404) -> HTTPException:
+    code = exc.status_code if isinstance(exc, BenchError) else default_status
+    return HTTPException(status_code=code, detail=redact_text(str(exc)))
+
+
+def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
+    router = app
+    store = ctx.store
+    scheduler = ctx.scheduler
+
+    @router.get("/api/v1/results/latest")
+    def results_latest(
+        provider_id: str | None = None,
+        harness: Harness | None = None,
+        model: str | None = None,
+        thinking: str | None = None,
+        profile: ProfileMode = ProfileMode.STOCK,
+        benchmark_id: str | None = None,
+    ) -> dict[str, Any]:
+        return latest_results(
+            ctx.paths.db_path,
+            provider_id=provider_id,
+            harness=harness,
+            model=model,
+            thinking=thinking,
+            profile=profile,
+            benchmark_id=benchmark_id,
+        )
+
+    @router.get("/api/runs")
+    def list_runs_route(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        q: str = Query("", max_length=160),
+        status: RunStatus | None = None,
+    ) -> dict[str, Any]:
+        runs, total = store.search_runs(limit, offset, q, status)
+        return {"runs": [r.public_record() for r in runs], "total": total}
+
+    @router.post("/api/runs/preview")
+    async def preview_run(req: RunCreateRequest) -> dict[str, Any]:
+        info = await ctx.catalog(target_ids=req.target_ids)
+        try:
+            _, preview = await asyncio.to_thread(scheduler.plan_run, req, info["targets"])
+            return redact_obj(preview)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @router.post("/api/runs")
+    async def create_and_start_run(
+        req: RunCreateRequest, autostart: bool = Query(default=True)
+    ) -> dict[str, Any]:
+        discovered = await ctx.catalog(target_ids=req.target_ids)
+        try:
+            run = await asyncio.to_thread(scheduler.create_run, req, discovered["targets"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        if autostart:
+            scheduler.start_run_background(run.id)
+        latest = await asyncio.to_thread(store.get_run, run.id)
+        return {"run": (latest or run).public_record()}
+
+    @router.get("/api/runs/{run_id}")
+    def get_run_route(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"run": run.public_record()}
+
+    @router.patch("/api/runs/{run_id}")
+    def rename_run_route(run_id: str, req: RenameRequest) -> dict[str, Any]:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        try:
+            return {"run": store.rename_run(run_id, req.name).public_record()}
+        except ValueError as exc:
+            raise _http_from_exc(exc, default_status=400) from exc
+
+    @router.delete("/api/runs/{run_id}")
+    def delete_run_route(run_id: str) -> dict[str, Any]:
+        if scheduler.is_active(run_id):
+            raise HTTPException(status_code=409, detail="Finish or cancel this Run before deleting it")
+        try:
+            if not store.delete_finished_run(run_id):
+                raise HTTPException(status_code=404, detail="Run not found")
+        except ValueError as exc:
+            raise _http_from_exc(exc, default_status=409) from exc
+        return {"ok": True, "deleted": run_id}
+
+    @router.post("/api/runs/{run_id}/pause")
+    async def pause_run_route(run_id: str) -> dict[str, Any]:
+        try:
+            return {"run": (await asyncio.to_thread(scheduler.pause_run, run_id)).public_record()}
+        except ValueError as exc:
+            raise _http_from_exc(exc) from exc
+
+    @router.post("/api/runs/{run_id}/resume")
+    async def resume_run_route(run_id: str) -> dict[str, Any]:
+        try:
+            return {"run": scheduler.resume_run(run_id).public_record()}
+        except ValueError as exc:
+            raise _http_from_exc(exc) from exc
+
+    @router.post("/api/runs/{run_id}/cancel")
+    async def cancel_run_route(run_id: str) -> dict[str, Any]:
+        try:
+            return {"run": scheduler.cancel_run(run_id).public_record()}
+        except ValueError as exc:
+            raise _http_from_exc(exc) from exc
+
+    @router.post("/api/runs/{run_id}/retry")
+    async def retry_run_route(run_id: str, infra_only: bool = Query(default=True)) -> dict[str, Any]:
+        try:
+            result = await asyncio.to_thread(scheduler.retry_run, run_id, infra_only=infra_only, auto_start=False)
+            if result["reset_count"] > 0:
+                scheduler.start_run_background(run_id)
+            return result
+        except ValueError as exc:
+            raise _http_from_exc(exc) from exc
+
+    @router.post("/api/runs/{run_id}/reanalyze")
+    async def reanalyze_run_route(run_id: str) -> dict[str, Any]:
+        try:
+            result = await asyncio.to_thread(reanalyze, store, run_id)
+            return {"run": result.public_record()}
+        except ValueError as exc:
+            raise _http_from_exc(exc, default_status=409) from exc
+
+    @router.get("/api/runs/{run_id}/trials")
+    def list_trials_route(
+        run_id: str,
+        status: TrialStatus | None = None,
+        target_id: str | None = None,
+        benchmark_id: str | None = None,
+        compact: bool = False,
+    ) -> dict[str, Any]:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if compact:
+            return {
+                "trials": store.list_trials_compact_dicts(
+                    run_id, status=status, target_id=target_id, benchmark_id=benchmark_id
+                )
+            }
+        trials = store.list_trials(
+            run_id, status=status, target_id=target_id, benchmark_id=benchmark_id, include_blobs=True
+        )
+        return {"trials": [t.model_dump(mode="json") for t in trials]}
+
+    @router.get("/api/runs/{run_id}/trials/{trial_id}/trace")
+    def get_trial_trace_route(
+        run_id: str,
+        trial_id: str,
+        limit: int = Query(default=500, ge=1, le=5000),
+        offset: int = Query(0, ge=0),
+        attempt: int | None = Query(None, ge=1),
+    ) -> dict[str, Any]:
+        trial = store.get_trial(trial_id, include_blobs=True)
+        if trial is None or trial.run_id != run_id:
+            raise HTTPException(status_code=404, detail="Trial not found")
+        attempts = store.attempts(trial_id)
+        if attempt is not None and attempt != trial.attempt:
+            trial = next((a for a in attempts if a.attempt == attempt), None)
+            if trial is None:
+                raise HTTPException(status_code=404, detail="Attempt not found")
+        events = store.read_trace_events(run_id, trial_id, limit=limit + 1, offset=offset, attempt=attempt)
+        return {
+            "trial": trial.model_dump(mode="json"),
+            "events": events[:limit],
+            "next_offset": offset + limit if len(events) > limit else None,
+            "attempts": [a.attempt for a in attempts],
+        }
+
+    @router.get("/api/runs/{run_id}/matrix")
+    def get_matrix_route(run_id: str, charts: bool = False, benchmark_id: str = "ALL") -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        trials = store.list_trials(run_id, include_blobs=False)
+        matrix = build_comparison_matrix(run, trials)
+        response = matrix.model_dump(mode="json")
+        if charts:
+            cells = (
+                matrix.overall_by_target
+                if benchmark_id == "ALL"
+                else [c for c in matrix.cells if c.benchmark_id == benchmark_id]
+            )
+            response["charts"] = [c.dump() for c in summary_charts(cells)]
+        return response
+
+    @router.get("/api/compare-runs")
+    @router.get("/api/compare-runs/report.html")
+    def cross_run(
+        request: Request,
+        run_id: Annotated[list[str] | None, Query()] = None,
+        run_ids: Annotated[list[str] | None, Query()] = None,
+        target_id: Annotated[list[str] | None, Query()] = None,
+        pick: Annotated[list[str] | None, Query()] = None,
+        benchmark_id: str | None = None,
+        charts: bool = False,
+        common: bool = True,
+    ):
+        ids = [
+            *(run_id or []),
+            *[rid.strip() for part in run_ids or [] for rid in part.split(",") if rid.strip()],
+        ]
+        try:
+            result = compare_runs(store, ids, target_id, benchmark_id, pick)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        if request.url.path.endswith("/report.html"):
+            return HTMLResponse(
+                render_comparison_report(result),
+                headers={"Content-Disposition": 'inline; filename="ez-bench-compare.html"'},
+            )
+        response = result.model_dump(mode="json")
+        if charts:
+            response["charts"] = [
+                c.dump() for c in trend_charts(result, common and bool(result.common_tasks))
+            ]
+        return response
+
+    @router.get("/api/runs/{run_id}/compare-task")
+    def compare_task_route(
+        run_id: str,
+        benchmark_id: str = Query(...),
+        task_id: str = Query(...),
+    ) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        matching = store.list_trials(run_id, benchmark_id=benchmark_id, task_id=task_id, include_blobs=True)
+        entries = [
+            {
+                "trial": tr.model_dump(mode="json"),
+                "events": store.read_trace_events(run_id, tr.id, limit=250),
+            }
+            for tr in matching
+        ]
+        return {
+            "run_id": run_id,
+            "benchmark_id": benchmark_id,
+            "task_id": task_id,
+            "entries": entries,
+        }
+
+    @router.get("/api/runs/{run_id}/report.html")
+    def get_html_report_route(run_id: str) -> HTMLResponse:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        trials = store.list_trials(run_id, include_blobs=False)
+        matrix = build_comparison_matrix(run, trials)
+        html_doc = render_static_html_report(run, matrix, trials)
+        return HTMLResponse(
+            content=html_doc,
+            headers={"Content-Disposition": f'inline; filename="ez-bench-{run.id}.html"'},
+        )
+
+    @router.get("/api/runs/{run_id}/history")
+    def run_history(run_id: str, limit: int = Query(50, ge=1, le=500)) -> dict[str, Any]:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return {"events": store.list_events(run_id, tail=True, limit=limit)}
+
+    @router.get("/api/runs/{run_id}/events")
+    async def stream_run_events(
+        run_id: str, after_seq: int = Query(default=0, ge=0), last_event_id: int = Header(0, ge=0)
+    ) -> StreamingResponse:
+        initial = await asyncio.to_thread(store.get_run, run_id)
+        if initial is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        async def _sse():
+            # Subscribe first. The queue wakes the reader; SQLite is authoritative
+            # across reconnects, queue overflow and CLI-owned runs in another process.
+            q = scheduler.subscribe(run_id)
+            last_seq = max(after_seq, last_event_id)
+            idle_ticks = 0
+            try:
+                should_poll = True
+                while True:
+                    if should_poll:
+                        while not q.empty():
+                            q.get_nowait()
+                        page = await asyncio.to_thread(store.list_events, run_id, after_seq=last_seq, limit=300)
+                        for ev in page:
+                            last_seq = int(ev["seq"])
+                            yield (
+                                f"id: {ev['seq']}\nevent: {ev['kind']}\n"
+                                f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                            )
+                        if len(page) == 300:
+                            continue
+                        current = await asyncio.to_thread(store.get_run, run_id)
+                        if current is None or current.status in _TERMINAL_RUN_STATUSES:
+                            return
+                        should_poll = False
+                    try:
+                        await asyncio.wait_for(q.get(), timeout=3.0)
+                        idle_ticks = 0
+                        should_poll = True
+                    except TimeoutError:
+                        idle_ticks += 1
+                        yield ": keepalive\n\n"
+                        # Re-check external CLI process writes every 15s instead of every 3s.
+                        if idle_ticks >= 5:
+                            idle_ticks = 0
+                            should_poll = True
+            finally:
+                scheduler.unsubscribe(run_id, q)
+
+        return StreamingResponse(
+            _sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )

@@ -1,5 +1,5 @@
 import { AdapterOptions } from "./AdapterOptions";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -12,7 +12,7 @@ import {
   Square,
 } from "lucide-react";
 import { api, runPath } from "../api";
-import { useFeed, useTrials } from "../data";
+import { useDebounce, useFeed, useTrials } from "../data";
 import {
   decimal,
   duration,
@@ -170,6 +170,7 @@ function RunActions({ run }: { run: RunRecord }) {
 
 function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
   const [q, setQ] = useState("");
+  const debouncedQ = useDebounce(q, 150);
   const [filter, setFilter] = useState("");
   const [target, setTarget] = useState("");
   const [category, setCategory] = useState("");
@@ -180,29 +181,41 @@ function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
     compare: boolean;
   } | null>(null);
   const current = rows.find((t) => t.id === selected?.id);
-  const group = current
-    ? [
-        current,
-        ...rows.filter(
-          (t) =>
-            selected?.compare &&
-            t.id !== current.id &&
-            t.task_id === current.task_id &&
-            t.benchmark_id === current.benchmark_id,
-        ),
-      ]
-    : [];
-  const categories = [
-    ...new Set(rows.map((t) => t.failure_category).filter((s) => s !== "none")),
-  ];
-  const matches = rows.filter(
-    (t) =>
-      (!filter || filter === t.status) &&
-      (!target || target === t.target_id) &&
-      (!category || category === t.failure_category) &&
-      (!bid || bid === t.benchmark_id) &&
-      t.task_id.toLowerCase().includes(q.toLowerCase()),
+  const group = useMemo(
+    () =>
+      current
+        ? [
+            current,
+            ...rows.filter(
+              (t) =>
+                selected?.compare &&
+                t.id !== current.id &&
+                t.task_id === current.task_id &&
+                t.benchmark_id === current.benchmark_id,
+            ),
+          ]
+        : [],
+    [current, rows, selected?.compare],
   );
+  const categories = useMemo(
+    () => [
+      ...new Set(
+        rows.map((t) => t.failure_category).filter((s) => s !== "none"),
+      ),
+    ],
+    [rows],
+  );
+  const matches = useMemo(() => {
+    const term = debouncedQ.toLowerCase();
+    return rows.filter(
+      (t) =>
+        (!filter || filter === t.status) &&
+        (!target || target === t.target_id) &&
+        (!category || category === t.failure_category) &&
+        (!bid || bid === t.benchmark_id) &&
+        (!term || t.task_id.toLowerCase().includes(term)),
+    );
+  }, [rows, filter, target, category, bid, debouncedQ]);
   return (
     <Panel
       title={

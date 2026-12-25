@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+import threading
+import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,6 +16,15 @@ import httpx
 from ez_bench.config import ez_code_disabled, resolve_ez_code_daemon_url, resolve_ez_code_instance_root
 from ez_bench.models import utc_now_iso
 from ez_bench.redaction import redact_obj
+
+_BREAKER_LOCK = threading.Lock()
+_BREAKER_UNTIL: dict[tuple[str, str], tuple[float, str]] = {}
+_BREAKER_COOLDOWN_SEC = 10.0
+
+
+def clear_circuit_breaker() -> None:
+    with _BREAKER_LOCK:
+        _BREAKER_UNTIL.clear()
 
 PAIR_FEATURE = "usage-provider-model-v1"
 FEATURES = {
@@ -197,7 +208,10 @@ class EzCodeClient:
             follow_redirects=False,
         )
 
-    async def state(self) -> dict[str, Any]:
+    def _breaker_key(self) -> tuple[str, str]:
+        return (str(self.root or ""), str(self.url or ""))
+
+    async def state(self, *, client: httpx.AsyncClient | None = None) -> dict[str, Any]:
         out = {
             "connected": False,
             "transport": self.transport,
@@ -208,12 +222,26 @@ class EzCodeClient:
         }
         if self.transport in ("standalone", "static", "disabled"):
             return out
+        bkey = self._breaker_key()
+        with _BREAKER_LOCK:
+            tripped = _BREAKER_UNTIL.get(bkey)
+            if tripped and time.monotonic() < tripped[0]:
+                out["error"] = tripped[1]
+                return out
         try:
-            async with self._client() as client:
+            if client is not None:
                 response = await client.get("/api/providers/catalog")
                 if response.status_code in (404, 405):
                     response = await client.get("/api/state")
                 state = response.raise_for_status().json()
+            else:
+                async with self._client() as owned:
+                    response = await owned.get("/api/providers/catalog")
+                    if response.status_code in (404, 405):
+                        response = await owned.get("/api/state")
+                    state = response.raise_for_status().json()
+            with _BREAKER_LOCK:
+                _BREAKER_UNTIL.pop(bkey, None)
             out.update(
                 connected=True,
                 healthy=response.status_code == 200,
@@ -224,6 +252,11 @@ class EzCodeClient:
                     if isinstance(pr, dict) and isinstance(pr.get("id"), str) and pr["id"]
                 ],
             )
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            err = f"ez-code 카탈로그 조회 실패 ({type(exc).__name__})"
+            out["error"] = err
+            with _BREAKER_LOCK:
+                _BREAKER_UNTIL[bkey] = (time.monotonic() + _BREAKER_COOLDOWN_SEC, err)
         except (httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
             out["error"] = f"ez-code 카탈로그 조회 실패 ({type(exc).__name__})"
         return out
@@ -247,22 +280,22 @@ class EzCodeClient:
             raise ValueError("조회 범위 또는 집계 기준을 확인하세요.")
         try:
             today = datetime.now(ZoneInfo(tz)).date()
-            last = datetime.strptime(end, "%Y-%m-%d").date() if end else today
-            first = datetime.strptime(start, "%Y-%m-%d").date() if start else last - timedelta(days=days - 1)
+            last = date.fromisoformat(end) if end else today
+            first = date.fromisoformat(start) if start else last - timedelta(days=days - 1)
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError("올바른 날짜와 시간대가 필요합니다.") from exc
         if not 0 <= (last - first).days < 730:
             raise ValueError("조회 기간은 1~730일입니다.")
         params = {"from": str(first), "to": str(last), "tz": tz, "bucket": "day", "by": by}
-        if by == "provider_model":
-            if features is None:
-                features = (await self.state())["features"]
-            if PAIR_FEATURE not in features:
-                raise ValueError("연결한 Daemon이 조합별 사용량을 지원하지 않습니다.")
         if provider_id and model_id:
             params.update(providerId=provider_id, modelId=model_id)
         try:
             async with self._client() as client:
+                if by == "provider_model":
+                    if features is None:
+                        features = (await self.state(client=client))["features"]
+                    if PAIR_FEATURE not in features:
+                        raise ValueError("연결한 Daemon이 조합별 사용량을 지원하지 않습니다.")
                 raw = (await client.get("/api/usage/summary", params=params)).raise_for_status().json()
             # Explicitly discard project/workspace names, ids and unrelated dimensions.
             rows = (raw.get("breakdowns") or {}).get(by) or []
@@ -288,5 +321,7 @@ class EzCodeClient:
                     },
                 }
             )
-        except (httpx.HTTPError, ValueError, AttributeError, KeyError, TypeError) as exc:
+        except ValueError:
+            raise
+        except (httpx.HTTPError, AttributeError, KeyError, TypeError) as exc:
             raise ValueError("ez-code 실사용 통계를 현재 조회할 수 없습니다.") from exc

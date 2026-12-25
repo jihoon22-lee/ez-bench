@@ -91,8 +91,10 @@ def classify_trial_failure(
             f"Reached max turn limit ({metrics.turns}/{max_turns}) without solving task",
         )
 
-    if metrics.edit_errors > 0 and (
-        metrics.edit_calls > 0 and (metrics.edit_errors / metrics.edit_calls) >= 0.4
+    if (
+        metrics.edit_errors > 0
+        and metrics.edit_calls > 0
+        and (metrics.edit_errors / metrics.edit_calls) >= 0.4
     ) or EDIT_ERROR_PATTERNS.search(error_text):
         return (
             FailureCategory.MODEL_EDIT_ERROR,

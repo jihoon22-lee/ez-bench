@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { useTrials } from "../data";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../api";
 import type { CellStats, TaskMatrixRow } from "../types";
 import { Alert, Loading, Panel } from "./UI";
 import { SideBySideCompare } from "./SideBySideCompare";
@@ -17,20 +18,27 @@ export function Heatmap({
   const [q, setQ] = useState("");
   const [onlyFailures, setOnlyFailures] = useState(false);
   const [limit, setLimit] = useState(50);
-  const query = useTrials(id, !!selected);
-  const match = (query.data?.trials ?? []).filter(
-    (t) =>
-      t.task_id === selected?.task_id &&
-      t.benchmark_id === selected.benchmark_id,
+  const query = useQuery({
+    queryKey: ["run", id, "compare-task", selected?.benchmark_id, selected?.task_id],
+    queryFn: () =>
+      api.compareTask(id, selected!.benchmark_id, selected!.task_id),
+    enabled: !!id && !!selected,
+  });
+  const match = useMemo(
+    () => (query.data?.entries ?? []).map((entry) => entry.trial),
+    [query.data],
   );
-  const filtered = rows.filter(
-    (r) =>
-      r.task_id.toLowerCase().includes(q.toLowerCase()) &&
-      (!onlyFailures ||
-        Object.values(r.targets).some((c) =>
-          c.statuses.some((s) => s === "failed" || s === "infra_error"),
-        )),
-  );
+  const filtered = useMemo(() => {
+    const term = q.toLowerCase();
+    return rows.filter(
+      (r) =>
+        (!term || r.task_id.toLowerCase().includes(term)) &&
+        (!onlyFailures ||
+          Object.values(r.targets).some((c) =>
+            c.statuses.some((s) => s === "failed" || s === "infra_error"),
+          )),
+    );
+  }, [rows, q, onlyFailures]);
   return (
     <Panel
       title={

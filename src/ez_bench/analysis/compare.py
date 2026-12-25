@@ -105,7 +105,9 @@ def _groups(
     ):
         snapshots = {t.id: t for t in run.targets_snapshot}
         groups: dict[str, list[TrialRecord]] = defaultdict(list)
-        for t in store.list_trials(run.id, benchmark_id=None if scope == "ALL" else scope):
+        for t in store.list_trials(
+            run.id, benchmark_id=None if scope == "ALL" else scope, include_blobs=False
+        ):
             if selected and t.target_id != selected[run.id]:
                 continue
             if target_ids and t.target_id not in target_ids:

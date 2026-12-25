@@ -2,6 +2,43 @@
 
 진행 중인 릴리스의 계획, Phase별 검증 결과, 결정과 한계를 이 문서에 기록합니다. 남은 작업은 [이슈](https://github.com/jihoon22-lee/ez-bench/issues)로 관리하며, 일부러 남긴 한계는 각 릴리스 절의 '한계'에 그대로 기록합니다.
 
+## v0.3.1 · 성능·품질·안정성 최적화
+
+기능 추가 없이 백엔드·SQLite·계측 프록시·스케줄러·프런트엔드 전반을 최적화하고 정적 분석과 테스트 범위를 강화했다. [릴리스 노트](release-notes/v0.3.1.md)와 [설치·전환·원복 절차](docs/deployment.md)를 함께 갱신했다.
+
+### 주요 최적화 항목
+
+- **SQLite 스키마 v2 및 데이터 계층 (`storage.py`, `analysis/latest.py`)**: 대용량 텍스트(`diff_excerpt`, `verifier_output`, `last_output`)를 `trial_blobs`로 분리하고 정규화 컬럼·복합 인덱스(`idx_runs_latest`, `idx_runs_status_created`, `idx_trials_timings`, `idx_trials_latest`), 스레드별 읽기 전용 WAL 커넥션, 원자적 쓰기 트랜잭션(`_write_tx`), 단일 SQL 재시도 초기화(`reset_trials_for_retry`), DB 변경 세대 기반 `latest_results` LRU 캐시를 도입했다. 기존 v1 DB를 읽기 전용으로 열 때는 레거시 쿼리로 자동 폴백한다.
+- **프록시·오프라인 실행·리댁션 (`proxy.py`, `execution/offline.py`, `telemetry/http.py`, `redaction.py`, `adapters/harbor_agent.py`)**: 프록시 리슨 소켓과 폐쇄망 TCP 릴레이에 `TCP_NODELAY=1`을 적용하고, 요청 본문 단일 JSON 파싱·32 MiB 상한·로그 1,000건 상한·명시적 HTTP 연결 풀 수명 관리를 추가했다. SSE 파서는 TTFT 이후 `usage` 미포함 프레임의 JSON 파싱을 건너뛰고, `redact_text`는 C-속도 키워드 프리필터로 클린 텍스트 스캔을 생략한다. `EzBenchOfflineAgent`에 `skip_model_parsing=True`를 기본 적용해 오프라인 환경의 불필요한 `litellm` 원격 조회를 차단했다.
+- **서버·스케줄러·연동 안정성 (`server.py`, `routes/*`, `errors.py`, `scheduler.py`, `integrations/ez_code/client.py`)**: 539줄 `create_app()`을 도메인 라우트 모듈(`routes/targets.py`, `routes/benchmarks.py`, `routes/runs.py`)로 분리하고, 도메인 예외(`BadRequestError` 400 / `NotFoundError` 404 / `ConflictError` 409) 매핑, `GZipMiddleware`, SPA 보안 헤더(`CSP`·`nosniff`·`X-Frame-Options: DENY`·`Referrer-Policy`), `/assets/*` 장기 캐시, 스레드풀 오프로드, 종료 실행 SSE 자동 정리를 적용했다. 스케줄러에 상태 락(`RLock`)·제한된 워커 풀(`asyncio.Queue`)·개별 트라이얼 예외 격리·`run_events` 자동 정리를 추가했고, `ez-code` Daemon 연결 장애에 10초 서킷 브레이커와 공유 HTTP 클라이언트를 도입했다.
+- **프런트엔드 최적화 및 복구력 (`web/`)**: `React.lazy` 라우트 코드 분할과 벤더 청크(`react-vendor`, `query-vendor`, `icons-vendor`) 분리, Pretendard 동적 서브셋 전환(CDN 0 유지), 앱·페이지 `ErrorBoundary`, API 타임아웃(`AbortController`), 안전한 SSE 파싱과 이벤트별 선택적 쿼리 무효화, 공유 1초 `Elapsed` 클럭, `Heatmap`의 전용 `compare-task` API 연동을 적용했다.
+- **코드 구조·정적 분석 강화**: `pyproject.toml` Ruff 규칙을 `ASYNC`, `PERF`, `RUF`, `DTZ`까지 확장해 0건으로 정리했고, `parse_harness_lines`, `finalize_trial`, `execute_trial_harbor`, `import_offline_bundle` 등 고복잡도 함수를 분해했다.
+
+### 전후 실측 검증 (동일 100실행 · 6,240트라이얼 · 20,000이벤트 격리 DB 기준)
+
+- **DB 초기화 적재(100실행/6,240트라이얼)**: 81.64 s → 3.90 s (20.9배)
+- **`latest_results()` 전체 조회**: 3,257.8 ms → 콜드 527.8 ms (6.2배) / 캐시 적중 0.18 ms (18,099배)
+- **`recent_timings()` 타깃별 조회**: 115.76 ms → 2.50 ms (46.3배, 인덱스 탐색 전환)
+- **기동 시 중단 실행 복구(`mark_interrupted_runs_paused`)**: 14.88 ms → 0.10 ms (149배)
+- **재시도 초기화(`reset_trials_for_retry`, 100건)**: 3,128.7 ms → 84.9 ms (36.8배)
+- **트라이얼 저장(`upsert_trial`, 64 KiB diff)**: 46.63 ms → 2.06 ms (22.6배)
+- **리댁션(`redact_text` / `redact_obj`, 64 KiB)**: 23.16 ms → 0.87 ms (26.6배) / 34.20 ms → 1.10 ms (31.1배)
+- **카탈로그 목록(517 캐시 과제)**: 38.02 ms → 0.23 ms (165배)
+- **API 응답 속도 및 GZip 전송량(300트라이얼 실행)**:
+  - `GET /matrix?charts=true`: 153.67 ms → 48.43 ms (3.2배), 전송 71.4 KB → 4.6 KB (-93.5%)
+  - `GET /trials?compact=true`: 97.01 ms → 32.04 ms (3.0배), 전송 436.2 KB → 5.4 KB (-98.8%)
+  - `GET /report.html`: 141.47 ms → 92.23 ms (1.5배), 전송 190.2 KB → 9.9 KB (-94.8%)
+- **계측 프록시 지연**: `/health` p50 47.58 ms → 1.13 ms (42.1배), JSON 포워딩 오버헤드 p50 46.43 ms → 7.00 ms (6.6배 감소)
+- **이벤트 루프 최대 지연(150 ms DB 쓰기 잠금 하)**: 149.2 ms → 6.14 ms (24.3배 감소)
+- **프런트엔드 초기 로드**: 앱 진입 JS 413.16 kB(gz 125.31 kB) → 38.29 kB(gz 13.62 kB, -90.7%), 초기 폰트 2,058 kB → 약 385 kB 동적 서브셋(-81%)
+
+### 릴리스 검증 및 한계
+
+- 확장 Ruff 규칙 0건, TypeScript·Vite 프로덕션 빌드, Python 99건(실제 Harbor Docker E2E 7건 포함), Vitest 20건(5개 파일), `scripts/check-release-docs.py`, wheel·sdist 자산 대조 및 격리 설치(`scripts/check-distributions.py`)를 모두 통과했다.
+- Python 단위 테스트 라인 커버리지(Docker E2E 제외)가 80.0% → 84.4%로 상승했다(`harbor_agent.py` 0% → 98.5%, `offline.py` 25.4% → 95.6%, `bundle.py` 53.3% → 65.3%).
+- Chromium 1440×900·390×844에서 Playwright 30건·캡처 77장을 확인했다(콘솔 오류 0건, 외부 요청 0건, 가로 넘침 0px).
+- 한계로 Harbor 0.31.0 내부 `Task.checksum` 사용 중단 예고 7건은 외부 의존성 내부 경고로 유지된다. v0.3.1로 마이그레이션된 SQLite DB를 v0.3.0 이하로 되돌릴 때는 전환 전 DB 백업 복사본을 사용해야 한다. 이번 검증에 유료·사내 실모델 호출은 포함하지 않았다.
+
 ## v0.3.0 · 독립 실행과 연동
 
 [릴리스 노트](release-notes/v0.3.0.md)와 [설치·전환·원복 절차](docs/deployment.md)에 단독 설치, 연동 끄기, 구버전 호환과 결과 해석을 정리했다.

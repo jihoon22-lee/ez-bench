@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import shlex
@@ -58,6 +59,7 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         task_timeout_sec: int = 600,
         **kwargs: Any,
     ) -> None:
+        kwargs.setdefault("skip_model_parsing", True)
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         self.harness = HarnessKind(harness)
         self.host_binary_path = host_binary_path
@@ -91,7 +93,8 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
 
     async def install(self, environment: BaseEnvironment) -> None:
         """Upload the host's standalone ELF binary + CA bundle offline (no internet needed)."""
-        if not self.host_binary_path or not Path(self.host_binary_path).is_file():
+        host_bin = Path(self.host_binary_path) if self.host_binary_path else None
+        if not host_bin or not await asyncio.to_thread(host_bin.is_file):
             raise RuntimeError(
                 f"Host binary for harness '{self.harness.value}' not found: {self.host_binary_path}"
             )
@@ -119,17 +122,40 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
             user="root",
         )
         if exists_check.return_code != 0:
-            await environment.upload_file(Path(self.host_binary_path).resolve(), self._container_binary)
+            resolved_bin = await asyncio.to_thread(host_bin.resolve)
+            await environment.upload_file(resolved_bin, self._container_binary)
             await environment.exec(command=f"chmod 0755 {shlex.quote(self._container_binary)}", user="root")
 
         # Inject corporate CA bundle if discovered on host
-        if self.corp_ca_path and Path(self.corp_ca_path).is_file():
-            await environment.upload_file(Path(self.corp_ca_path), CONTAINER_CERT_PATH)
+        ca_path = Path(self.corp_ca_path) if self.corp_ca_path else None
+        if ca_path and await asyncio.to_thread(ca_path.is_file):
+            await environment.upload_file(ca_path, CONTAINER_CERT_PATH)
             self._container_ca = CONTAINER_CERT_PATH
 
         # Inject minimal config (stock) or profile snapshot (user) into ephemeral sandbox dir
         await self._stage_profile(environment)
         await snapshot(environment, "before")
+
+    def _materialize_staged_profile(self, root: Path, native: NativeProfile, config_rel: str) -> list[tuple[Path, str]]:
+        for source, relative in native.files:
+            dest = root / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(source.read_bytes())
+        if native.config:
+            dest = root / config_rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(native.render(self.proxy_base_url), encoding="utf-8")
+        auth = native.auth
+        if auth:
+            dest = root / auth[0]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(auth[1]), encoding="utf-8")
+        staged: list[tuple[Path, str]] = []
+        for file in sorted(root.rglob("*")):
+            if file.is_file():
+                file.chmod(0o600)
+                staged.append((file, f"{CONTAINER_PROFILE_ROOT}/{file.relative_to(root)}"))
+        return staged
 
     async def _stage_profile(self, environment: BaseEnvironment) -> None:
         """Stage read-only config/profile copies inside /tmp/ez-bench-profile (never touches host)."""
@@ -141,7 +167,9 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
             profile_dir=self.user_profile_dir,
             native_config=self.native_config_path,
         )
-        native = self.native or prepare_native(target, self.profile_mode, self.allow_env_values)
+        native = self.native or await asyncio.to_thread(
+            prepare_native, target, self.profile_mode, self.allow_env_values
+        )
         destinations = {
             HarnessKind.OPENCODE: "config/opencode/opencode.json",
             HarnessKind.PI: "agent/models.json",
@@ -153,33 +181,25 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
             return
         # Only the staged copy is mutable. No session database is uploaded.
         with tempfile.TemporaryDirectory(prefix="ez-profile-") as tmp:
-            root = Path(tmp)
-            for source, relative in native.files:
-                dest = root / relative
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(source.read_bytes())
-            if native.config:
-                dest = root / destinations[self.harness]
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(native.render(self.proxy_base_url), encoding="utf-8")
-            auth = native.auth
-            if auth:
-                dest = root / auth[0]
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(json.dumps(auth[1]), encoding="utf-8")
-            for file in root.rglob("*"):
-                if file.is_file():
-                    remote = f"{CONTAINER_PROFILE_ROOT}/{file.relative_to(root)}"
-                    await environment.exec(
-                        command=f"mkdir -p {shlex.quote(str(Path(remote).parent))}", user="root"
-                    )
-                    file.chmod(0o600)
-                    await environment.upload_file(file, remote)
+            staged = await asyncio.to_thread(
+                self._materialize_staged_profile, Path(tmp), native, destinations[self.harness]
+            )
+            for file, remote in staged:
+                await environment.exec(
+                    command=f"mkdir -p {shlex.quote(str(Path(remote).parent))}", user="root"
+                )
+                await environment.upload_file(file, remote)
         if environment.default_user is not None:
             await environment.exec(
                 command=f"chown -R {shlex.quote(str(environment.default_user))} {CONTAINER_PROFILE_ROOT}",
                 user="root",
             )
+
+    @staticmethod
+    def _write_temp_prompt(instruction: str) -> Path:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as tmp:
+            tmp.write(instruction)
+            return Path(tmp.name)
 
     async def run(
         self,
@@ -188,13 +208,11 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         """Execute harness non-interactively, collect JSONL stream + git diff, and populate context."""
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as tmp:
-            tmp.write(instruction)
-            local_prompt = Path(tmp.name)
+        local_prompt = await asyncio.to_thread(self._write_temp_prompt, instruction)
         try:
             await environment.upload_file(local_prompt, CONTAINER_PROMPT_FILE)
         finally:
-            local_prompt.unlink(missing_ok=True)
+            await asyncio.to_thread(local_prompt.unlink, True)
 
         merged_env: dict[str, str] = {}
         merged_env.update(self.corp_proxy_env)

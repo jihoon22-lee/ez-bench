@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 
 from ez_bench.config import BenchPaths
@@ -201,6 +203,21 @@ PRESET_DEFINITIONS: tuple[PresetSpec, ...] = (
 )
 
 
+BENCHMARKS_BY_ID: dict[str, BenchmarkSpec] = {b.id: b for b in BENCHMARK_DEFINITIONS}
+PRESETS_BY_ID: dict[str, PresetSpec] = {p.id: p for p in PRESET_DEFINITIONS}
+
+_CATALOG_LOCK = threading.Lock()
+_SANITY_READY_DIRS: set[str] = set()
+_TASK_DISCOVERY_CACHE: dict[tuple[str, str], tuple[float, int, list[Path]]] = {}
+_TASK_CACHE_TTL_SEC = 5.0
+
+
+def invalidate_catalog_cache() -> None:
+    with _CATALOG_LOCK:
+        _TASK_DISCOVERY_CACHE.clear()
+        _SANITY_READY_DIRS.clear()
+
+
 def list_benchmarks(paths: BenchPaths | None = None) -> list[BenchmarkSpec]:
     items: list[BenchmarkSpec] = []
     for b in BENCHMARK_DEFINITIONS:
@@ -214,10 +231,15 @@ def list_benchmarks(paths: BenchPaths | None = None) -> list[BenchmarkSpec]:
 
 
 def get_benchmark(benchmark_id: str, paths: BenchPaths | None = None) -> BenchmarkSpec | None:
-    for b in list_benchmarks(paths):
-        if b.id == benchmark_id:
-            return b
-    return None
+    base = BENCHMARKS_BY_ID.get(benchmark_id)
+    if base is None:
+        return None
+    copy = base.model_copy(deep=True)
+    if paths is not None:
+        task_dirs = discover_cached_tasks(paths, copy.id)
+        copy.cached = len(task_dirs) > 0
+        copy.cached_task_count = len(task_dirs)
+    return copy
 
 
 def list_presets() -> list[PresetSpec]:
@@ -225,10 +247,8 @@ def list_presets() -> list[PresetSpec]:
 
 
 def get_preset(preset_id: str) -> PresetSpec | None:
-    for p in PRESET_DEFINITIONS:
-        if p.id == preset_id:
-            return p.model_copy(deep=True)
-    return None
+    preset = PRESETS_BY_ID.get(preset_id)
+    return preset.model_copy(deep=True) if preset is not None else None
 
 
 def benchmark_cache_dir(paths: BenchPaths, benchmark_id: str) -> Path:
@@ -246,6 +266,16 @@ def discover_cached_tasks(paths: BenchPaths, benchmark_id: str) -> list[Path]:
     root = benchmark_cache_dir(paths, benchmark_id)
     if not root.is_dir():
         return []
+    key = (str(root), benchmark_id)
+    now = time.monotonic()
+    try:
+        root_mtime = root.stat().st_mtime_ns
+    except OSError:
+        return []
+    with _CATALOG_LOCK:
+        cached = _TASK_DISCOVERY_CACHE.get(key)
+        if cached and cached[1] == root_mtime and (now - cached[0]) < _TASK_CACHE_TTL_SEC:
+            return list(cached[2])
     seen: dict[str, Path] = {}
     for toml_file in sorted(root.rglob("task.toml")):
         tdir = toml_file.parent
@@ -253,12 +283,24 @@ def discover_cached_tasks(paths: BenchPaths, benchmark_id: str) -> list[Path]:
         rel_depth = len(tdir.relative_to(root).parts)
         if rel_depth <= 3 and tdir.name not in seen:
             seen[tdir.name] = tdir
-    return [seen[k] for k in sorted(seen.keys())]
+    found = [seen[k] for k in sorted(seen.keys())]
+    with _CATALOG_LOCK:
+        _TASK_DISCOVERY_CACHE[key] = (now, root_mtime, found)
+    return list(found)
 
 
 def ensure_builtin_sanity_tasks(paths: BenchPaths) -> list[Path]:
     """Materialize 3 self-contained Harbor-format sanity tasks for offline verification."""
     base = benchmark_cache_dir(paths, "ez-sanity")
+    key = str(base)
+    expected = (
+        base / "sanity-01-fix-parser",
+        base / "sanity-02-cli-log-audit",
+        base / "sanity-03-multifile-refactor",
+    )
+    with _CATALOG_LOCK:
+        if key in _SANITY_READY_DIRS and all((d / "task.toml").is_file() for d in expected):
+            return list(expected)
     base.mkdir(parents=True, exist_ok=True)
 
     tasks: dict[str, dict[str, str]] = {
@@ -464,4 +506,6 @@ def ensure_builtin_sanity_tasks(paths: BenchPaths) -> list[Path]:
             if rel.endswith(".sh"):
                 dest.chmod(0o755)
         created.append(tdir)
+    with _CATALOG_LOCK:
+        _SANITY_READY_DIRS.add(key)
     return created

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import re
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ez_bench.config import BenchPaths
+from ez_bench.errors import BadRequestError, ConflictError, NotFoundError
 from ez_bench.models import (
     FailureCategory,
     RunRecord,
@@ -23,10 +25,35 @@ from ez_bench.models import (
 )
 from ez_bench.redaction import redact_obj, redact_text
 
+SCHEMA_VERSION = 2
+MAX_EVENTS_PER_RUN = 5000
+_BLOB_FIELDS = frozenset({"diff_excerpt", "verifier_output", "last_output"})
+
+_EPOCH_LOCK = threading.Lock()
+_DB_EPOCHS: dict[str, int] = {}
+
+
+def get_db_epoch(db_path: Path) -> int:
+    key = str(db_path.resolve())
+    with _EPOCH_LOCK:
+        return _DB_EPOCHS.get(key, 0)
+
+
+def bump_db_epoch(db_path: Path) -> int:
+    key = str(db_path.resolve())
+    with _EPOCH_LOCK:
+        nxt = _DB_EPOCHS.get(key, 0) + 1
+        _DB_EPOCHS[key] = nxt
+        return nxt
+
+
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=15000;
+PRAGMA temp_store=MEMORY;
+PRAGMA cache_size=-64000;
 
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
@@ -35,7 +62,12 @@ CREATE TABLE IF NOT EXISTS runs (
     preset TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    execution_mode TEXT NOT NULL DEFAULT '',
+    profile_mode TEXT NOT NULL DEFAULT '',
+    metrics_version INTEGER NOT NULL DEFAULT 1,
+    reanalysis_of TEXT,
+    finished_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS trials (
@@ -49,7 +81,20 @@ CREATE TABLE IF NOT EXISTS trials (
     failure_category TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT '',
+    metrics_version INTEGER NOT NULL DEFAULT 1,
+    dataset_version TEXT,
+    harness_version TEXT,
+    duration_sec REAL,
     FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS trial_blobs (
+    trial_id TEXT PRIMARY KEY REFERENCES trials(id) ON DELETE CASCADE,
+    diff_excerpt TEXT NOT NULL DEFAULT '',
+    verifier_output TEXT NOT NULL DEFAULT '',
+    last_output TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at DESC);
@@ -82,21 +127,184 @@ CREATE TABLE IF NOT EXISTS run_events (
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON run_events(run_id, seq);
 """
 
+_INDEXES_V2_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_runs_status_created ON runs(status, created_at DESC)",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_runs_latest "
+        "ON runs(status, execution_mode, metrics_version, profile_mode, finished_at DESC) "
+        "WHERE reanalysis_of IS NULL"
+    ),
+    "CREATE INDEX IF NOT EXISTS idx_trials_timings ON trials(target_id, model, status, updated_at DESC)",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_trials_latest "
+        "ON trials(run_id, target_id, benchmark_id, dataset_version, model, harness, metrics_version, status, harness_version)"
+    ),
+)
+
+_RUN_EXTRA_COLS = (
+    ("execution_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("profile_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("metrics_version", "INTEGER NOT NULL DEFAULT 1"),
+    ("reanalysis_of", "TEXT"),
+    ("finished_at", "TEXT"),
+)
+
+_TRIAL_EXTRA_COLS = (
+    ("model", "TEXT NOT NULL DEFAULT ''"),
+    ("harness", "TEXT NOT NULL DEFAULT ''"),
+    ("metrics_version", "INTEGER NOT NULL DEFAULT 1"),
+    ("dataset_version", "TEXT"),
+    ("harness_version", "TEXT"),
+    ("duration_sec", "REAL"),
+)
+
+
+def _trial_compact_and_blobs(trial: TrialRecord) -> tuple[dict[str, Any], str, str, str, str]:
+    """Redact blobs once and keep them out of trials.payload_json."""
+    trial.diff_excerpt = redact_text(trial.diff_excerpt)
+    trial.verifier_output = redact_text(trial.verifier_output)
+    trial.last_output = redact_text(trial.last_output)
+    trial.failure_reason = redact_text(trial.failure_reason)
+    compact = redact_obj(trial.model_dump(mode="json", exclude=set(_BLOB_FIELDS)))
+    compact_json = json.dumps(compact, ensure_ascii=False)
+    return compact, compact_json, trial.diff_excerpt, trial.verifier_output, trial.last_output
+
+
+def _hydrate_trial(row: sqlite3.Row, *, include_blobs: bool) -> TrialRecord:
+    trial = TrialRecord.model_validate_json(row["payload_json"])
+    if include_blobs:
+        if row["diff_excerpt"]:
+            trial.diff_excerpt = row["diff_excerpt"]
+        if row["verifier_output"]:
+            trial.verifier_output = row["verifier_output"]
+        if row["last_output"]:
+            trial.last_output = row["last_output"]
+    return trial
+
 
 class BenchStore:
-    """Thread-safe SQLite + JSONL store for runs, trials, checkpoints, and traces."""
+    """Thread-safe SQLite WAL + JSONL store with separated readers and blob storage."""
 
     def __init__(self, paths: BenchPaths) -> None:
         self.paths = paths
         self.paths.ensure_dirs()
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.paths.db_path), check_same_thread=False, timeout=10.0)
+        self._read_conns_lock = threading.Lock()
+        self._read_conns: list[sqlite3.Connection] = []
+        self._local = threading.local()
+        self._closed = False
+        self._conn = sqlite3.connect(str(self.paths.db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            self._migrate_if_needed()
             self._conn.commit()
+        bump_db_epoch(self.paths.db_path)
+
+    def _migrate_if_needed(self) -> None:
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if version >= SCHEMA_VERSION:
+            for ddl in _INDEXES_V2_SQL:
+                self._conn.execute(ddl)
+            return
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+            for col, spec in _RUN_EXTRA_COLS:
+                if col not in run_cols:
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {spec}")
+            trial_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(trials)").fetchall()}
+            for col, spec in _TRIAL_EXTRA_COLS:
+                if col not in trial_cols:
+                    self._conn.execute(f"ALTER TABLE trials ADD COLUMN {col} {spec}")
+            self._conn.execute(
+                """
+                UPDATE runs
+                   SET execution_mode = COALESCE(json_extract(payload_json, '$.execution_mode'), ''),
+                       profile_mode = COALESCE(json_extract(payload_json, '$.profile_mode'), ''),
+                       metrics_version = COALESCE(json_extract(payload_json, '$.metrics_version'), 1),
+                       reanalysis_of = json_extract(payload_json, '$.reanalysis_of'),
+                       finished_at = json_extract(payload_json, '$.finished_at')
+                 WHERE execution_mode = ''
+                """
+            )
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO trial_blobs (trial_id, diff_excerpt, verifier_output, last_output)
+                SELECT id,
+                       COALESCE(json_extract(payload_json, '$.diff_excerpt'), ''),
+                       COALESCE(json_extract(payload_json, '$.verifier_output'), ''),
+                       COALESCE(json_extract(payload_json, '$.last_output'), '')
+                  FROM trials
+                 WHERE COALESCE(json_extract(payload_json, '$.diff_excerpt'), '') != ''
+                    OR COALESCE(json_extract(payload_json, '$.verifier_output'), '') != ''
+                    OR COALESCE(json_extract(payload_json, '$.last_output'), '') != ''
+                """
+            )
+            self._conn.execute(
+                """
+                UPDATE trials
+                   SET model = COALESCE(json_extract(payload_json, '$.model'), ''),
+                       harness = COALESCE(json_extract(payload_json, '$.harness'), ''),
+                       metrics_version = COALESCE(json_extract(payload_json, '$.metrics_version'), 1),
+                       dataset_version = json_extract(payload_json, '$.dataset_version'),
+                       harness_version = json_extract(payload_json, '$.harness_version'),
+                       duration_sec = json_extract(payload_json, '$.metrics.duration_sec'),
+                       payload_json = json_remove(payload_json, '$.diff_excerpt', '$.verifier_output', '$.last_output')
+                 WHERE model = '' OR json_type(payload_json, '$.diff_excerpt') IS NOT NULL
+                """
+            )
+            for ddl in _INDEXES_V2_SQL:
+                self._conn.execute(ddl)
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self._conn.commit()
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            try:
+                yield self._conn
+                self._conn.commit()
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+        bump_db_epoch(self.paths.db_path)
+
+    def _read_conn(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            return conn
+        with self._read_conns_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed store.")
+            conn = sqlite3.connect(
+                self.paths.db_path.as_uri() + "?mode=ro",
+                uri=True,
+                timeout=15.0,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-32000")
+            self._read_conns.append(conn)
+            self._local.conn = conn
+            return conn
 
     def close(self) -> None:
+        with self._read_conns_lock:
+            self._closed = True
+            conns = list(self._read_conns)
+            self._read_conns.clear()
+        for conn in conns:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+        self._local = threading.local()
         with self._lock:
             self._conn.close()
 
@@ -104,27 +312,36 @@ class BenchStore:
         run.name = redact_text(run.name)
         run.notes = redact_text(run.notes)
         run.updated_at = utc_now_iso()
-        with self._lock:
-            self._conn.execute(
+        payload = json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False)
+        with self._write_tx() as conn:
+            conn.execute(
                 """
-                INSERT INTO runs (id, name, status, preset, payload_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO runs (
+                    id, name, status, preset, payload_json, created_at, updated_at,
+                    execution_mode, profile_mode, metrics_version, reanalysis_of, finished_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run.id,
                     run.name,
                     run.status.value,
                     run.preset,
-                    json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False),
+                    payload,
                     run.created_at,
                     run.updated_at,
+                    run.execution_mode.value,
+                    run.profile_mode.value,
+                    run.metrics_version,
+                    run.reanalysis_of,
+                    run.finished_at,
                 ),
             )
             if run.reanalysis_of:
-                self._conn.execute(
-                    "INSERT INTO reanalyses VALUES (?,?,?)", (run.id, run.reanalysis_of, run.metrics_version)
+                conn.execute(
+                    "INSERT INTO reanalyses VALUES (?,?,?)",
+                    (run.id, run.reanalysis_of, run.metrics_version),
                 )
-            self._conn.commit()
         return run
 
     def save_run(self, run: RunRecord) -> RunRecord:
@@ -132,43 +349,63 @@ class BenchStore:
         # Change the name only through rename_run, never on a progress update.
         run.notes = redact_text(run.notes)
         run.updated_at = utc_now_iso()
-        with self._lock:
-            self._conn.execute(
+        payload = json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False)
+        with self._write_tx() as conn:
+            row = conn.execute(
                 """
                 UPDATE runs
-                SET status = ?, preset = ?, payload_json = json_set(?, '$.name', name), updated_at = ?
-                WHERE id = ?
+                   SET status = ?,
+                       preset = ?,
+                       payload_json = json_set(?, '$.name', name),
+                       updated_at = ?,
+                       execution_mode = ?,
+                       profile_mode = ?,
+                       metrics_version = ?,
+                       reanalysis_of = ?,
+                       finished_at = ?
+                 WHERE id = ?
+             RETURNING name
                 """,
                 (
                     run.status.value,
                     run.preset,
-                    json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False),
+                    payload,
                     run.updated_at,
+                    run.execution_mode.value,
+                    run.profile_mode.value,
+                    run.metrics_version,
+                    run.reanalysis_of,
+                    run.finished_at,
                     run.id,
                 ),
-            )
-            self._conn.commit()
-        return self.get_run(run.id) or run
+            ).fetchone()
+        if row is not None:
+            run.name = row["name"]
+        return run
 
     def rename_run(self, run_id: str, name: str) -> RunRecord:
         name = redact_text(name.strip())
         if not 1 <= len(name) <= 160:
-            raise ValueError("실행 이름은 1~160자로 입력하세요.")
+            raise BadRequestError("실행 이름은 1~160자로 입력하세요.")
         now = utc_now_iso()
-        with self._lock, self._conn:
-            self._conn.execute(
-                """UPDATE runs SET name=?, updated_at=?,
-                   payload_json=json_set(payload_json, '$.name', ?, '$.updated_at', ?) WHERE id=?""",
+        with self._write_tx() as conn:
+            row = conn.execute(
+                """
+                UPDATE runs
+                   SET name = ?,
+                       updated_at = ?,
+                       payload_json = json_set(payload_json, '$.name', ?, '$.updated_at', ?)
+                 WHERE id = ?
+             RETURNING payload_json
+                """,
                 (name, now, name, now, run_id),
-            )
-            run = self.get_run(run_id)
-            if run is None:
-                raise ValueError("Run not found")
-            return run
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Run not found")
+        return RunRecord.model_validate_json(row["payload_json"])
 
     def get_run(self, run_id: str) -> RunRecord | None:
-        with self._lock:
-            row = self._conn.execute("SELECT payload_json FROM runs WHERE id = ?", (run_id,)).fetchone()
+        row = self._read_conn().execute("SELECT payload_json FROM runs WHERE id = ?", (run_id,)).fetchone()
         if row is None:
             return None
         return RunRecord.model_validate_json(row["payload_json"])
@@ -179,21 +416,62 @@ class BenchStore:
     def search_runs(
         self, limit: int = 50, offset: int = 0, q: str = "", status: RunStatus | None = None
     ) -> tuple[list[RunRecord], int]:
-        conditions, values = [], []
-        if status:
-            conditions.append("status = ?")
-            values.append(status.value)
-        if q.strip():
-            conditions.append("""instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
-                coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
-                coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0""")
-            values.append(q.strip())
-        where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        with self._lock:
-            count = self._conn.execute("SELECT count(*) FROM runs" + where, values).fetchone()[0]
-            rows = self._conn.execute(
-                "SELECT payload_json FROM runs" + where + " ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
-                (*values, limit, offset),
+        conn = self._read_conn()
+        q_clean = q.strip()
+        if status and q_clean:
+            params: tuple[Any, ...] = (status.value, q_clean)
+            count = conn.execute(
+                """
+                SELECT count(*) FROM runs
+                 WHERE status = ?
+                   AND instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
+                       coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
+                       coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0
+                """,
+                params,
+            ).fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT payload_json FROM runs
+                 WHERE status = ?
+                   AND instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
+                       coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
+                       coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0
+                 ORDER BY created_at DESC, id LIMIT ? OFFSET ?
+                """,
+                (*params, limit, offset),
+            ).fetchall()
+        elif status:
+            count = conn.execute("SELECT count(*) FROM runs WHERE status = ?", (status.value,)).fetchone()[0]
+            rows = conn.execute(
+                "SELECT payload_json FROM runs WHERE status = ? ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
+                (status.value, limit, offset),
+            ).fetchall()
+        elif q_clean:
+            count = conn.execute(
+                """
+                SELECT count(*) FROM runs
+                 WHERE instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
+                       coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
+                       coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0
+                """,
+                (q_clean,),
+            ).fetchone()[0]
+            rows = conn.execute(
+                """
+                SELECT payload_json FROM runs
+                 WHERE instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
+                       coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
+                       coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0
+                 ORDER BY created_at DESC, id LIMIT ? OFFSET ?
+                """,
+                (q_clean, limit, offset),
+            ).fetchall()
+        else:
+            count = conn.execute("SELECT count(*) FROM runs").fetchone()[0]
+            rows = conn.execute(
+                "SELECT payload_json FROM runs ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
+                (limit, offset),
             ).fetchall()
         return [RunRecord.model_validate_json(r["payload_json"]) for r in rows], count
 
@@ -201,35 +479,37 @@ class BenchStore:
         with self.run_lock(run_id):
             run = self.get_run(run_id)
             if run and run.status in (RunStatus.RUNNING, RunStatus.QUEUED, RunStatus.PAUSED):
-                raise ValueError("Finish or cancel this Run before deleting it")
+                raise ConflictError("Finish or cancel this Run before deleting it")
             return self.delete_run(run_id)
 
     def delete_run(self, run_id: str) -> bool:
-        with self._lock:
-            cur = self._conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
-            self._conn.commit()
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
         return cur.rowcount > 0
 
     def upsert_trial(self, trial: TrialRecord) -> TrialRecord:
         trial.updated_at = utc_now_iso()
-        trial.last_output = redact_text(trial.last_output)
-        trial.failure_reason = redact_text(trial.failure_reason)
-        trial.verifier_output = redact_text(trial.verifier_output)
-        trial.diff_excerpt = redact_text(trial.diff_excerpt)
-        payload = json.dumps(redact_obj(trial.model_dump(mode="json")), ensure_ascii=False)
-        with self._lock:
-            self._conn.execute(
+        compact, compact_json, diff_ex, ver_out, last_out = _trial_compact_and_blobs(trial)
+        with self._write_tx() as conn:
+            conn.execute(
                 """
                 INSERT INTO trials (
                     id, run_id, target_id, benchmark_id, task_id, repeat_index,
-                    status, failure_category, payload_json, updated_at
+                    status, failure_category, payload_json, updated_at,
+                    model, harness, metrics_version, dataset_version, harness_version, duration_sec
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     failure_category = excluded.failure_category,
                     payload_json = excluded.payload_json,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    model = excluded.model,
+                    harness = excluded.harness,
+                    metrics_version = excluded.metrics_version,
+                    dataset_version = excluded.dataset_version,
+                    harness_version = excluded.harness_version,
+                    duration_sec = excluded.duration_sec
                 """,
                 (
                     trial.id,
@@ -240,43 +520,86 @@ class BenchStore:
                     trial.repeat_index,
                     trial.status.value,
                     trial.failure_category.value,
-                    payload,
+                    compact_json,
                     trial.updated_at,
+                    trial.model,
+                    trial.harness.value,
+                    trial.metrics_version,
+                    trial.dataset_version,
+                    trial.harness_version,
+                    trial.metrics.duration_sec,
                 ),
             )
-            if trial.attempt and trial.status != TrialStatus.PENDING:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO trial_attempts VALUES (?, ?, ?)",
-                    (trial.id, trial.attempt, payload),
+            if diff_ex or ver_out or last_out:
+                conn.execute(
+                    "INSERT OR REPLACE INTO trial_blobs (trial_id, diff_excerpt, verifier_output, last_output) VALUES (?, ?, ?, ?)",
+                    (trial.id, diff_ex, ver_out, last_out),
                 )
-            self._conn.commit()
+            else:
+                conn.execute("DELETE FROM trial_blobs WHERE trial_id = ?", (trial.id,))
+            if trial.attempt and trial.status != TrialStatus.PENDING:
+                attempt_payload = json.dumps(
+                    {
+                        **compact,
+                        "diff_excerpt": diff_ex,
+                        "verifier_output": ver_out,
+                        "last_output": last_out,
+                    },
+                    ensure_ascii=False,
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO trial_attempts VALUES (?, ?, ?)",
+                    (trial.id, trial.attempt, attempt_payload),
+                )
         return trial
 
+    def update_trial_stage(self, trial_id: str, stage: str, stage_started_at: str) -> None:
+        """Lightweight stage progress update without re-serializing blobs or attempts."""
+        now = utc_now_iso()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE trials
+                   SET payload_json = json_set(payload_json, '$.stage', ?, '$.stage_started_at', ?, '$.updated_at', ?),
+                       updated_at = ?
+                 WHERE id = ?
+                """,
+                (stage, stage_started_at, now, now, trial_id),
+            )
+
     def attempts(self, trial_id: str) -> list[TrialRecord]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT payload_json FROM trial_attempts WHERE trial_id=? ORDER BY attempt", (trial_id,)
-            ).fetchall()
+        rows = (
+            self._read_conn()
+            .execute(
+                "SELECT payload_json FROM trial_attempts WHERE trial_id = ? ORDER BY attempt",
+                (trial_id,),
+            )
+            .fetchall()
+        )
         return [TrialRecord.model_validate_json(row[0]) for row in rows]
 
     @contextmanager
     def run_lock(self, run_id: str):
         """Release automatically on process death. Never recover an active owner."""
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", run_id):
-            raise ValueError("Invalid run identifier")
+            raise BadRequestError("Invalid run identifier")
         with (self.paths.db_path.parent / f"{run_id}.lock").open("a") as fh:
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise ValueError("Run is owned by another active executor") from exc
+                raise ConflictError("Run is owned by another active executor") from exc
             yield
 
     def bulk_create_trials(self, trials: list[TrialRecord]) -> None:
+        if not trials:
+            return
         now = utc_now_iso()
-        rows = []
+        trial_rows = []
+        blob_rows = []
         for t in trials:
             t.updated_at = now
-            rows.append(
+            _, compact_json, diff_ex, ver_out, last_out = _trial_compact_and_blobs(t)
+            trial_rows.append(
                 (
                     t.id,
                     t.run_id,
@@ -286,29 +609,91 @@ class BenchStore:
                     t.repeat_index,
                     t.status.value,
                     t.failure_category.value,
-                    json.dumps(redact_obj(t.model_dump(mode="json")), ensure_ascii=False),
+                    compact_json,
                     t.updated_at,
+                    t.model,
+                    t.harness.value,
+                    t.metrics_version,
+                    t.dataset_version,
+                    t.harness_version,
+                    t.metrics.duration_sec,
                 )
             )
-        with self._lock:
-            self._conn.executemany(
+            if diff_ex or ver_out or last_out:
+                blob_rows.append((t.id, diff_ex, ver_out, last_out))
+        with self._write_tx() as conn:
+            conn.executemany(
                 """
                 INSERT OR REPLACE INTO trials (
                     id, run_id, target_id, benchmark_id, task_id, repeat_index,
-                    status, failure_category, payload_json, updated_at
+                    status, failure_category, payload_json, updated_at,
+                    model, harness, metrics_version, dataset_version, harness_version, duration_sec
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                rows,
+                trial_rows,
             )
-            self._conn.commit()
+            if blob_rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO trial_blobs (trial_id, diff_excerpt, verifier_output, last_output) VALUES (?, ?, ?, ?)",
+                    blob_rows,
+                )
 
-    def get_trial(self, trial_id: str) -> TrialRecord | None:
-        with self._lock:
-            row = self._conn.execute("SELECT payload_json FROM trials WHERE id = ?", (trial_id,)).fetchone()
+    def get_trial(self, trial_id: str, *, include_blobs: bool = True) -> TrialRecord | None:
+        conn = self._read_conn()
+        if include_blobs:
+            row = conn.execute(
+                """
+                SELECT t.payload_json, b.diff_excerpt, b.verifier_output, b.last_output
+                  FROM trials t
+                  LEFT JOIN trial_blobs b ON b.trial_id = t.id
+                 WHERE t.id = ?
+                """,
+                (trial_id,),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT payload_json FROM trials WHERE id = ?", (trial_id,)).fetchone()
         if row is None:
             return None
-        return TrialRecord.model_validate_json(row["payload_json"])
+        return _hydrate_trial(row, include_blobs=include_blobs)
+
+    def _query_trial_rows(
+        self,
+        run_id: str,
+        *,
+        status: TrialStatus | None = None,
+        target_id: str | None = None,
+        benchmark_id: str | None = None,
+        task_id: str | None = None,
+        include_blobs: bool = True,
+    ) -> list[sqlite3.Row]:
+        params: list[Any] = [run_id]
+        clauses = ["t.run_id = ?"]
+        if status is not None:
+            clauses.append("t.status = ?")
+            params.append(status.value)
+        if target_id is not None:
+            clauses.append("t.target_id = ?")
+            params.append(target_id)
+        if benchmark_id is not None:
+            clauses.append("t.benchmark_id = ?")
+            params.append(benchmark_id)
+        if task_id is not None:
+            clauses.append("t.task_id = ?")
+            params.append(task_id)
+        where = " AND ".join(clauses)
+        if include_blobs:
+            sql = (
+                "SELECT t.payload_json, b.diff_excerpt, b.verifier_output, b.last_output "
+                "FROM trials t LEFT JOIN trial_blobs b ON b.trial_id = t.id "
+                "WHERE " + where + " ORDER BY t.benchmark_id, t.task_id, t.target_id, t.repeat_index"
+            )
+        else:
+            sql = (
+                "SELECT t.payload_json FROM trials t "
+                "WHERE " + where + " ORDER BY t.benchmark_id, t.task_id, t.target_id, t.repeat_index"
+            )
+        return self._read_conn().execute(sql, params).fetchall()
 
     def list_trials(
         self,
@@ -317,39 +702,67 @@ class BenchStore:
         status: TrialStatus | None = None,
         target_id: str | None = None,
         benchmark_id: str | None = None,
+        task_id: str | None = None,
+        include_blobs: bool = True,
     ) -> list[TrialRecord]:
-        clauses = ["run_id = ?"]
-        params: list[Any] = [run_id]
-        if status is not None:
-            clauses.append("status = ?")
-            params.append(status.value)
-        if target_id is not None:
-            clauses.append("target_id = ?")
-            params.append(target_id)
-        if benchmark_id is not None:
-            clauses.append("benchmark_id = ?")
-            params.append(benchmark_id)
-        sql = f"SELECT payload_json FROM trials WHERE {' AND '.join(clauses)} ORDER BY benchmark_id, task_id, target_id, repeat_index"
-        with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-        return [TrialRecord.model_validate_json(r["payload_json"]) for r in rows]
+        rows = self._query_trial_rows(
+            run_id,
+            status=status,
+            target_id=target_id,
+            benchmark_id=benchmark_id,
+            task_id=task_id,
+            include_blobs=include_blobs,
+        )
+        return [_hydrate_trial(r, include_blobs=include_blobs) for r in rows]
+
+    def list_trials_compact_dicts(
+        self,
+        run_id: str,
+        *,
+        status: TrialStatus | None = None,
+        target_id: str | None = None,
+        benchmark_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fast JSON projection for compact UI listings without blob I/O or Pydantic round-trip."""
+        rows = self._query_trial_rows(
+            run_id,
+            status=status,
+            target_id=target_id,
+            benchmark_id=benchmark_id,
+            include_blobs=False,
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = json.loads(r["payload_json"])
+            item.pop("trace_path", None)
+            item.pop("diff_excerpt", None)
+            item.pop("verifier_output", None)
+            item.pop("last_output", None)
+            out.append(item)
+        return out
 
     def recent_timings(self, target_id: str, model: str, profile: str, mode: str) -> dict[str, list[float]]:
         """Pool only comparable, original trials for the duration preview."""
-        with self._lock:
-            rows = self._conn.execute(
+        rows = (
+            self._read_conn()
+            .execute(
                 """
-                SELECT t.benchmark_id, json_extract(t.payload_json, '$.metrics.duration_sec')
-                  FROM trials t JOIN runs r ON r.id=t.run_id
-                 WHERE t.target_id=? AND json_extract(t.payload_json,'$.model')=?
-                   AND t.status IN ('passed','failed')
-                   AND json_extract(r.payload_json,'$.profile_mode')=?
-                   AND json_extract(r.payload_json,'$.execution_mode')=?
-                   AND json_extract(r.payload_json,'$.reanalysis_of') IS NULL
-                 ORDER BY t.updated_at DESC LIMIT 500
-            """,
+                SELECT t.benchmark_id, t.duration_sec
+                  FROM trials t
+                  JOIN runs r ON r.id = t.run_id
+                 WHERE t.target_id = ?
+                   AND t.model = ?
+                   AND t.status IN ('passed', 'failed')
+                   AND r.profile_mode = ?
+                   AND r.execution_mode = ?
+                   AND r.reanalysis_of IS NULL
+                 ORDER BY t.updated_at DESC
+                 LIMIT 500
+                """,
                 (target_id, model, profile, mode),
-            ).fetchall()
+            )
+            .fetchall()
+        )
         timings: dict[str, list[float]] = {}
         for bid, seconds in rows:
             if seconds and seconds > 0:
@@ -357,9 +770,14 @@ class BenchStore:
         return timings
 
     def reset_trials_for_retry(self, run_id: str, *, infra_only: bool = True) -> list[TrialRecord]:
-        """Reset failed trials back to PENDING so checkpointed runs can selectively retry."""
-        trials = self.list_trials(run_id)
+        """Reset failed trials back to PENDING in one atomic transaction."""
+        trials = self.list_trials(run_id, include_blobs=False)
         reset: list[TrialRecord] = []
+        preserve_ids: list[tuple[str, int]] = []
+        trial_updates: list[tuple[Any, ...]] = []
+        blob_deletes: list[tuple[str]] = []
+        now = utc_now_iso()
+
         for t in trials:
             if infra_only:
                 should_reset = t.status == TrialStatus.INFRA_ERROR or t.failure_category.is_infra
@@ -369,25 +787,72 @@ class BenchStore:
                     TrialStatus.INFRA_ERROR,
                     TrialStatus.CANCELLED,
                 }
-            if should_reset:
-                if t.attempt:
-                    self.upsert_trial(t)
-                t.trace_path = None
-                t.diff_excerpt = t.verifier_output = t.last_output = t.last_tool = ""
-                t.warnings.clear()
-                t.diagnostics = None
-                t.adapter_snapshot = None
-                t.adapter_status = None
-                t.harness_version = None
-                t.metrics = type(t.metrics)()
-                t.termination_reason = t.verifier_status = t.telemetry_status = "unknown"
-                t.status = TrialStatus.PENDING
-                t.failure_category = FailureCategory.NONE
-                t.failure_reason = ""
-                t.started_at = None
-                t.finished_at = None
-                self.upsert_trial(t)
-                reset.append(t)
+            if not should_reset:
+                continue
+            if t.attempt and t.status != TrialStatus.PENDING:
+                preserve_ids.append((t.id, t.attempt))
+            t.trace_path = None
+            t.diff_excerpt = t.verifier_output = t.last_output = t.last_tool = ""
+            t.warnings.clear()
+            t.diagnostics = None
+            t.adapter_snapshot = None
+            t.adapter_status = None
+            t.harness_version = None
+            t.metrics = type(t.metrics)()
+            t.termination_reason = t.verifier_status = t.telemetry_status = "unknown"
+            t.status = TrialStatus.PENDING
+            t.failure_category = FailureCategory.NONE
+            t.failure_reason = ""
+            t.started_at = None
+            t.finished_at = None
+            t.updated_at = now
+            _, compact_json, _, _, _ = _trial_compact_and_blobs(t)
+            trial_updates.append(
+                (
+                    t.status.value,
+                    t.failure_category.value,
+                    compact_json,
+                    now,
+                    t.harness_version,
+                    t.metrics.duration_sec,
+                    t.id,
+                )
+            )
+            blob_deletes.append((t.id,))
+            reset.append(t)
+
+        if trial_updates:
+            with self._write_tx() as conn:
+                if preserve_ids:
+                    conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO trial_attempts (trial_id, attempt, payload_json)
+                        SELECT t.id, ?, json_set(
+                            t.payload_json,
+                            '$.diff_excerpt', COALESCE(b.diff_excerpt, ''),
+                            '$.verifier_output', COALESCE(b.verifier_output, ''),
+                            '$.last_output', COALESCE(b.last_output, '')
+                        )
+                          FROM trials t
+                          LEFT JOIN trial_blobs b ON b.trial_id = t.id
+                         WHERE t.id = ?
+                        """,
+                        [(att, tid) for tid, att in preserve_ids],
+                    )
+                conn.executemany(
+                    """
+                    UPDATE trials
+                       SET status = ?,
+                           failure_category = ?,
+                           payload_json = ?,
+                           updated_at = ?,
+                           harness_version = ?,
+                           duration_sec = ?
+                     WHERE id = ?
+                    """,
+                    trial_updates,
+                )
+                conn.executemany("DELETE FROM trial_blobs WHERE trial_id = ?", blob_deletes)
         self.recompute_run_counts(run_id)
         return reset
 
@@ -395,12 +860,11 @@ class BenchStore:
         run = self.get_run(run_id)
         if run is None:
             return None
-        with self._lock:
-            counts = dict(
-                self._conn.execute(
-                    "SELECT status,COUNT(*) FROM trials WHERE run_id=? GROUP BY status", (run_id,)
-                ).fetchall()
-            )
+        counts = dict(
+            self._read_conn()
+            .execute("SELECT status, COUNT(*) FROM trials WHERE run_id = ? GROUP BY status", (run_id,))
+            .fetchall()
+        )
         run.total_trials = sum(counts.values())
         run.passed_trials = counts.get("passed", 0)
         run.failed_trials = counts.get("failed", 0)
@@ -414,49 +878,73 @@ class BenchStore:
         now = utc_now_iso()
         clean_msg = redact_text(message)
         clean_payload = redact_obj(payload or {})
-        with self._lock:
-            cur = self._conn.execute(
+        with self._write_tx() as conn:
+            cur = conn.execute(
                 """
                 INSERT INTO run_events (run_id, kind, message, payload_json, created_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (run_id, kind, clean_msg, json.dumps(clean_payload, ensure_ascii=False), now),
             )
-            self._conn.commit()
             return int(cur.lastrowid or 0)
+
+    def prune_run_events(self, run_id: str, keep: int = MAX_EVENTS_PER_RUN) -> int:
+        """Retain the most recent `keep` events for a finished run to bound DB size."""
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM run_events
+                 WHERE run_id = ?
+                   AND seq NOT IN (
+                       SELECT seq FROM run_events WHERE run_id = ? ORDER BY seq DESC LIMIT ?
+                   )
+                """,
+                (run_id, run_id, keep),
+            )
+            return cur.rowcount
 
     def list_events(
         self, run_id: str, *, after_seq: int = 0, limit: int = 200, tail: bool = False
     ) -> list[dict[str, Any]]:
-        order = "DESC" if tail else "ASC"
-        with self._lock:
-            rows = self._conn.execute(
-                f"""
+        conn = self._read_conn()
+        if tail:
+            rows = conn.execute(
+                """
                 SELECT seq, run_id, kind, message, payload_json, created_at
-                FROM run_events
-                WHERE run_id = ? AND seq > ?
-                ORDER BY seq {order}
-                LIMIT ?
+                  FROM run_events
+                 WHERE run_id = ? AND seq > ?
+                 ORDER BY seq DESC
+                 LIMIT ?
                 """,
                 (run_id, after_seq, limit),
             ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            out.append(
-                {
-                    "seq": r["seq"],
-                    "run_id": r["run_id"],
-                    "kind": r["kind"],
-                    "message": r["message"],
-                    "payload": json.loads(r["payload_json"]),
-                    "created_at": r["created_at"],
-                }
-            )
+        else:
+            rows = conn.execute(
+                """
+                SELECT seq, run_id, kind, message, payload_json, created_at
+                  FROM run_events
+                 WHERE run_id = ? AND seq > ?
+                 ORDER BY seq ASC
+                 LIMIT ?
+                """,
+                (run_id, after_seq, limit),
+            ).fetchall()
+        out = [
+            {
+                "seq": r["seq"],
+                "run_id": r["run_id"],
+                "kind": r["kind"],
+                "message": r["message"],
+                "payload": json.loads(r["payload_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
         return out[::-1] if tail else out
 
     def trace_file_path(self, run_id: str, trial_id: str, attempt: int | None = None) -> Path:
         if not all(re.fullmatch(r"[a-zA-Z0-9_-]+", key) for key in (run_id, trial_id)):
-            raise ValueError("Invalid trace identifier")
+            raise BadRequestError("Invalid trace identifier")
         folder = self.paths.traces_dir / run_id
         suffix = f".a{attempt}" if attempt else ""
         return folder / f"{trial_id}{suffix}.jsonl"
@@ -481,11 +969,13 @@ class BenchStore:
     def read_trace_events(
         self, run_id: str, trial_id: str, limit: int = 500, *, offset: int = 0, attempt: int | None = None
     ) -> list[dict[str, Any]]:
-        trial = self.get_trial(trial_id)
+        trial = self.get_trial(trial_id, include_blobs=False)
         if not trial or trial.run_id != run_id:
             return []
         path = self.trace_file_path(run_id, trial_id, attempt or trial.attempt)
-        if not path.is_file() and (not attempt or attempt == trial.attempt and trial.metrics_version == 1):
+        if not path.is_file() and (
+            not attempt or (attempt == trial.attempt and trial.metrics_version == 1)
+        ):
             path = self.trace_file_path(run_id, trial_id)
         return list(self.trace_events(path, offset=offset, limit=limit))
 
@@ -507,25 +997,46 @@ class BenchStore:
                 except json.JSONDecodeError:
                     yield {"type": "raw", "text": redact_text(line)}
 
+    def prune_stale_locks(self) -> int:
+        """Remove orphan .lock files for deleted runs without disturbing active locks."""
+        existing = {r[0] for r in self._read_conn().execute("SELECT id FROM runs").fetchall()}
+        removed = 0
+        for lock_file in self.paths.db_path.parent.glob("*.lock"):
+            if lock_file.stem in existing:
+                continue
+            try:
+                with lock_file.open("r+") as fh:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_file.unlink(missing_ok=True)
+                    removed += 1
+            except (OSError, BlockingIOError):
+                continue
+        return removed
+
     def mark_interrupted_runs_paused(self) -> int:
         """On server restart, convert stranded RUNNING runs/trials cleanly to PAUSED/PENDING."""
         count = 0
-        for run in self.list_runs(limit=-1):
-            if run.status not in (RunStatus.RUNNING, RunStatus.PAUSED):
-                continue
+        rows = (
+            self._read_conn()
+            .execute("SELECT id FROM runs WHERE status IN ('running', 'paused') ORDER BY created_at DESC")
+            .fetchall()
+        )
+        for row in rows:
+            run_id = row["id"]
             try:
-                with self.run_lock(run.id):
-                    if self._recover_run(run.id):
+                with self.run_lock(run_id):
+                    if self._recover_run(run_id):
                         count += 1
             except ValueError:
                 continue
+        self.prune_stale_locks()
         return count
 
     def _recover_run(self, run_id: str) -> bool:
         run = self.get_run(run_id)
         if not run or run.status not in (RunStatus.RUNNING, RunStatus.PAUSED):
             return False
-        running = self.list_trials(run.id, status=TrialStatus.RUNNING)
+        running = self.list_trials(run.id, status=TrialStatus.RUNNING, include_blobs=True)
         if run.status == RunStatus.PAUSED and not running:
             return False
         for trial in running:
