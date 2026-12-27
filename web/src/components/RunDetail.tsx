@@ -1,5 +1,5 @@
 import { AdapterOptions } from "./AdapterOptions";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -188,63 +188,73 @@ function RunActions({ run }: { run: RunRecord }) {
   );
 }
 
-function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
+function TrialTable({ run }: { run: RunRecord }) {
   const [q, setQ] = useState("");
   const debouncedQ = useDebounce(q, 150);
   const [filter, setFilter] = useState("");
   const [target, setTarget] = useState("");
   const [category, setCategory] = useState("");
   const [bid, setBid] = useState("");
-  const [limit, setLimit] = useState(100);
+  const [sort, setSort] = useState("task");
+  const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<{
-    id: string;
+    trial: TrialRecord;
     compare: boolean;
   } | null>(null);
-  const current = rows.find((t) => t.id === selected?.id);
-  const group = useMemo(
-    () =>
-      current
-        ? [
-            current,
-            ...rows.filter(
-              (t) =>
-                selected?.compare &&
-                t.id !== current.id &&
-                t.task_id === current.task_id &&
-                t.benchmark_id === current.benchmark_id,
-            ),
-          ]
-        : [],
-    [current, rows, selected?.compare],
-  );
-  const categories = useMemo(
-    () => [
-      ...new Set(
-        rows.map((t) => t.failure_category).filter((s) => s !== "none"),
-      ),
-    ],
-    [rows],
-  );
-  const matches = useMemo(() => {
-    const term = debouncedQ.toLowerCase();
-    return rows.filter(
-      (t) =>
-        (!filter || filter === t.status) &&
-        (!target || target === t.target_id) &&
-        (!category || category === t.failure_category) &&
-        (!bid || bid === t.benchmark_id) &&
-        (!term || t.task_id.toLowerCase().includes(term)),
-    );
-  }, [rows, filter, target, category, bid, debouncedQ]);
+  const params = {
+    q: debouncedQ,
+    status: filter,
+    category,
+    target_id: target,
+    benchmark_id: bid,
+    sort,
+    offset,
+  };
+  const page = useQuery({
+    queryKey: ["run", run.id, "trials", "page", params],
+    queryFn: () => api.trials(run.id, params),
+  });
+  const current = selected?.trial;
+  const compare = useQuery({
+    queryKey: ["run", run.id, "task", current?.benchmark_id, current?.task_id],
+    queryFn: () =>
+      api.compareTask(run.id, current!.benchmark_id, current!.task_id),
+    enabled: !!selected?.compare,
+    staleTime: 0,
+  });
+  const group = current
+    ? selected?.compare
+      ? (compare.data?.entries
+          .map((e) => e.trial)
+          .sort(
+            (a, b) => Number(b.id === current.id) - Number(a.id === current.id),
+          ) ?? [])
+      : [current]
+    : [];
+  const matches = page.data?.trials ?? [];
+  const total = page.data?.total ?? 0;
+  const categories = page.data?.categories ?? (category ? [category] : []);
   return (
     <Panel
       title={
         <>
-          트라이얼 <span className="count">{matches.length}</span>
+          트라이얼 <span className="count">{total}</span>
         </>
       }
     >
-      <div className="row filters trial-filters">
+      <div
+        className="row filters trial-filters"
+        onChangeCapture={() => setOffset(0)}
+      >
+        <select
+          aria-label="트라이얼 정렬"
+          value={sort}
+          onChange={(e) => setSort(e.target.value)}
+        >
+          <option value="task">과제순</option>
+          <option value="duration">오래 걸린 순</option>
+          <option value="recent">최근 변경순</option>
+        </select>
         <input
           type="search"
           placeholder="과제 검색"
@@ -307,7 +317,10 @@ function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
           ))}
         </select>
       </div>
-      {matches.length ? (
+      <Alert>{(page.error || compare.error)?.message}</Alert>
+      {page.isPending ? (
+        <Loading />
+      ) : matches.length ? (
         <div className="table-wrap">
           <table>
             <thead>
@@ -325,12 +338,12 @@ function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
               </tr>
             </thead>
             <tbody>
-              {matches.slice(0, limit).map((t) => (
+              {matches.map((t) => (
                 <tr key={t.id}>
                   <td>
                     <button
                       className="link"
-                      onClick={() => setSelected({ id: t.id, compare: false })}
+                      onClick={() => setSelected({ trial: t, compare: false })}
                     >
                       {t.task_id}
                     </button>
@@ -384,7 +397,7 @@ function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
                   <td>
                     <button
                       className="quiet"
-                      onClick={() => setSelected({ id: t.id, compare: true })}
+                      onClick={() => setSelected({ trial: t, compare: true })}
                     >
                       나란히 보기
                       <ArrowUpRight />
@@ -398,8 +411,25 @@ function TrialTable({ run, rows }: { run: RunRecord; rows: TrialRecord[] }) {
       ) : (
         <Empty>표시할 트라이얼이 없습니다.</Empty>
       )}
-      {matches.length > limit && (
-        <button onClick={() => setLimit(limit + 100)}>더 보기</button>
+      {(offset > 0 || total > 100) && (
+        <div className="row">
+          <button
+            disabled={!offset || page.isPending}
+            onClick={() => setOffset(Math.max(0, offset - 100))}
+          >
+            이전
+          </button>
+          <small>
+            {Math.floor(offset / 100) + 1} /{" "}
+            {Math.max(1, Math.ceil(total / 100))}
+          </small>
+          <button
+            disabled={offset + 100 >= total || page.isPending}
+            onClick={() => setOffset(offset + 100)}
+          >
+            다음
+          </button>
+        </div>
       )}
       {group.length > 0 && (
         <SideBySideCompare trials={group} close={() => setSelected(null)} />
@@ -533,7 +563,7 @@ export function RunDetail({ id, tab }: { id: string; tab: string }) {
   });
   const run = query.data?.run;
   const open = isOpen(run);
-  const trials = useTrials(id, open || chosen === "trials");
+  const trials = useTrials(id, open);
   const feed = useFeed(id, open);
   if (query.error)
     return (
@@ -609,14 +639,7 @@ export function RunDetail({ id, tab }: { id: string; tab: string }) {
       </nav>
       {chosen === "metrics" && <Metrics run={run} />}
       {chosen === "settings" && <RunSettings run={run} />}
-      {chosen === "trials" &&
-        (trials.error ? (
-          <Alert>{trials.error.message}</Alert>
-        ) : trials.data ? (
-          <TrialTable run={run} rows={trials.data.trials} />
-        ) : (
-          <Loading />
-        ))}
+      {chosen === "trials" && <TrialTable run={run} key={run.id} />}
       {chosen === "events" && (
         <Panel
           title="최근 이벤트"

@@ -566,7 +566,9 @@ def cli_rerun(
         req.task_ids = task_ids or req.task_ids
         req.benchmarks = benchmarks or req.benchmarks
         if server:
-            response = _post(server, "/api/runs/preview" if dry_run else "/api/runs", req.model_dump(mode="json"))
+            response = _post(
+                server, "/api/runs/preview" if dry_run else "/api/runs", req.model_dump(mode="json")
+            )
             _print_json(response)
             if dry_run and not response["ready"]:
                 raise typer.Exit(1)
@@ -713,11 +715,32 @@ def cli_trials(
     target_id: str | None = None,
     benchmark_id: str | None = None,
     task_id: str | None = None,
+    limit: Annotated[int | None, typer.Option(min=1, max=500)] = None,
+    offset: Annotated[int, typer.Option(min=0)] = 0,
+    q: str = "",
+    category: str | None = None,
+    sort: Literal["task", "duration", "recent"] = "task",
 ) -> None:
     store = BenchStore(BenchPaths.resolve())
     try:
         if not store.get_run(run_id):
             raise typer.BadParameter("Run not found")
+        if limit is not None or offset or q or category or sort != "task":
+            _print_json(
+                store.trial_page(
+                    run_id,
+                    limit=limit or 100,
+                    offset=offset,
+                    q=q,
+                    category=category,
+                    sort=sort,
+                    status=status,
+                    target_id=target_id,
+                    benchmark_id=benchmark_id,
+                    task_id=task_id,
+                )
+            )
+            return
         trials = store.list_trials(run_id, status=status, target_id=target_id, benchmark_id=benchmark_id)
         _print_json([t.model_dump(mode="json") for t in trials if not task_id or t.task_id == task_id])
     finally:

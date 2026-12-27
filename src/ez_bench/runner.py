@@ -176,6 +176,8 @@ def _setup_trial_proxy(
             inject_headers=inject_headers,
             extra_secrets=extra_secrets,
             model=target.model,
+            rpm_limit=target.rpm_limit,
+            tpm_limit=target.tpm_limit,
             pin_single_model=pin_single_model,
         )
     )

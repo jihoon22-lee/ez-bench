@@ -33,8 +33,8 @@ export const useMatrix = (id: string, scope?: string) =>
   });
 export const useTrials = (id: string, enabled = true) =>
   useQuery({
-    queryKey: ["run", id, "trials"],
-    queryFn: () => api.trials(id),
+    queryKey: ["run", id, "trials", "live"],
+    queryFn: () => api.trials(id, { status: "running" }),
     enabled: !!id && enabled,
   });
 
@@ -50,6 +50,7 @@ const kinds = [
   "trial_started",
   "trial_finished",
   "trial_backoff",
+  "target_paused",
   "trial_stage",
 ];
 
@@ -131,16 +132,18 @@ export function useFeed(id: string, live: boolean) {
         const completed = item.payload?.completed_trials;
         const total = item.payload?.total_trials;
         if (typeof completed === "number" && typeof total === "number") {
-          cache.setQueryData<{ run: RunRecord }>(["run", id, "summary"], (old) =>
-            old
-              ? {
-                  run: {
-                    ...old.run,
-                    completed_trials: completed,
-                    total_trials: total,
-                  },
-                }
-              : old,
+          cache.setQueryData<{ run: RunRecord }>(
+            ["run", id, "summary"],
+            (old) =>
+              old
+                ? {
+                    run: {
+                      ...old.run,
+                      completed_trials: completed,
+                      total_trials: total,
+                    },
+                  }
+                : old,
           );
         }
         pending.summary = true;

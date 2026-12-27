@@ -171,8 +171,10 @@ export const api = {
       undefined,
       action === "reanalyze" ? 120_000 : DEFAULT_TIMEOUT_MS,
     ),
-  trials: (id: string) =>
-    request<{ trials: TrialRecord[] }>(runPath(id) + "/trials?compact=true"),
+  trials: (id: string, options: object = {}) =>
+    request<{ trials: TrialRecord[]; total: number; categories: string[] }>(
+      runPath(id) + "/trials?" + qs({ compact: true, limit: 100, ...options }),
+    ),
   compareTask: (id: string, benchmark_id: string, task_id: string) =>
     request<{
       run_id: string;

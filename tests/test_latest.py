@@ -257,3 +257,21 @@ def test_only_latest_group_payload_loaded_and_codes_whitelisted(api, monkeypatch
     (row,) = client.get(ENDPOINT, params={"harness": "omp"}).json()["results"]
     assert loaded == ["winner"] and "private" not in str(row)
     assert row["termination_counts"] == {"unknown": 1}
+
+
+def test_live_events_do_not_recompute_completed_result(api, monkeypatch):
+    from ez_bench.analysis import latest
+
+    client, store = api
+    seed(store, "finished")
+    seed(store, "active", status="running")
+    before = client.get(ENDPOINT).json()
+    assert before["results"]
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("unchanged results must stay cached")
+
+    monkeypatch.setattr(latest, "summarize", unexpected)
+    store.append_event("active", "trial_stage", "progress")
+    store.update_trial_stage("active-0-0", "agent-start", "2026-01-05T00:00:00Z")
+    assert client.get(ENDPOINT).json() == before

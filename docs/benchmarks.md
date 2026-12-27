@@ -38,7 +38,7 @@
 - 기본 `task_default`는 `task.toml`의 에이전트 제한을 따르며 값이 없으면 카탈로그 기본값을 사용한다.
 - `--timeout-policy multiplier --timeout-multiplier 1.5`는 과제별 제한에 배수를 적용한다.
 - `--timeout-policy hard_cap --timeout-sec 600`은 과제별 제한과 지정한 초 중 작은 값을 사용한다. 기존 `--timeout-sec` 단독 옵션도 상한으로 해석한다.
-- 환경 준비와 채점은 Harbor가 정한 별도 제한을 사용한다. 턴·토큰 기준은 관측 경고이고 TPM 제한은 강제되지 않는다.
+- 환경 준비와 채점은 Harbor가 정한 별도 제한을 사용한다. 턴·토큰 기준은 관측 경고다. 같은 계측 프록시에서 동일 업스트림의 생성 요청은 설정된 RPM 간격을 따르고 최근 60초의 관측 토큰이 TPM 이상이면 다음 요청을 대기시킨다. 진행 중인 요청과 미보고 사용량까지 제한하지는 못한다.
 
 ```bash
 uv run ez-bench run -t my-pi -p custom -b terminal-bench --max-tasks 10 --dry-run

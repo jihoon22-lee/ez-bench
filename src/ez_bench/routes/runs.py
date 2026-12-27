@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
+from ez_bench.analysis.cache import CompletedCache
 from ez_bench.analysis.charts import summary_charts, trend_charts
 from ez_bench.analysis.compare import compare_runs
 from ez_bench.analysis.latest import Harness, latest_results
@@ -45,6 +46,7 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
     router = app
     store = ctx.store
     scheduler = ctx.scheduler
+    cache = CompletedCache(store)
 
     @router.get("/api/templates")
     def templates():
@@ -214,9 +216,28 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
         target_id: str | None = None,
         benchmark_id: str | None = None,
         compact: bool = False,
+        limit: int | None = Query(None, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        q: str = Query("", max_length=240),
+        category: str | None = None,
+        task_id: str | None = None,
+        sort: Literal["task", "duration", "recent"] = "task",
     ) -> dict[str, Any]:
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
+        if limit is not None or q or category or task_id or offset or sort != "task":
+            return store.trial_page(
+                run_id,
+                limit=limit or 100,
+                offset=offset,
+                q=q,
+                status=status,
+                target_id=target_id,
+                benchmark_id=benchmark_id,
+                category=category,
+                task_id=task_id,
+                sort=sort,
+            )
         if compact:
             return {
                 "trials": store.list_trials_compact_dicts(
@@ -253,7 +274,13 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
         }
 
     @router.get("/api/runs/{run_id}/matrix")
-    def get_matrix_route(run_id: str, charts: bool = False, benchmark_id: str = "ALL") -> dict[str, Any]:
+    def get_matrix_route(run_id: str, charts: bool = False, benchmark_id: str = "ALL") -> Response:
+        data = cache.render(
+            [run_id], ("matrix", charts, benchmark_id), lambda: render_matrix(run_id, charts, benchmark_id)
+        )
+        return Response(content=data, media_type="application/json")
+
+    def render_matrix(run_id: str, charts: bool, benchmark_id: str) -> bytes:
         run = store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
@@ -267,7 +294,7 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
                 else [c for c in matrix.cells if c.benchmark_id == benchmark_id]
             )
             response["charts"] = [c.dump() for c in summary_charts(cells)]
-        return response
+        return json.dumps(response, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
     @router.get("/api/compare-runs")
     @router.get("/api/compare-runs/report.html")
@@ -286,21 +313,38 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
             *(run_id or []),
             *[rid.strip() for part in run_ids or [] for rid in part.split(",") if rid.strip()],
         ]
-        try:
+        html = request.url.path.endswith("/report.html")
+
+        def render() -> bytes:
             result = compare_runs(store, ids, target_id, benchmark_id, pick, require_complete)
+            if html:
+                return render_comparison_report(result).encode()
+            response = result.model_dump(mode="json")
+            if charts:
+                response["charts"] = [
+                    c.dump() for c in trend_charts(result, common and bool(result.common_tasks))
+                ]
+            return json.dumps(response, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+        try:
+            options = (
+                "compare",
+                html,
+                tuple(target_id or []),
+                benchmark_id,
+                tuple(pick or []),
+                charts,
+                common,
+                require_complete,
+            )
+            data = cache.render(ids, options, render)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
-        if request.url.path.endswith("/report.html"):
+        if html:
             return HTMLResponse(
-                render_comparison_report(result),
-                headers={"Content-Disposition": 'inline; filename="ez-bench-compare.html"'},
+                data, headers={"Content-Disposition": 'inline; filename="ez-bench-compare.html"'}
             )
-        response = result.model_dump(mode="json")
-        if charts:
-            response["charts"] = [
-                c.dump() for c in trend_charts(result, common and bool(result.common_tasks))
-            ]
-        return response
+        return Response(content=data, media_type="application/json")
 
     @router.get("/api/runs/{run_id}/compare-task")
     def compare_task_route(
@@ -328,15 +372,16 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
 
     @router.get("/api/runs/{run_id}/report.html")
     def get_html_report_route(run_id: str) -> HTMLResponse:
-        run = store.get_run(run_id)
-        if run is None:
-            raise HTTPException(status_code=404, detail="Run not found")
-        trials = store.list_trials(run_id, include_blobs=False)
-        matrix = build_comparison_matrix(run, trials)
-        html_doc = render_static_html_report(run, matrix, trials)
+        def render() -> bytes:
+            run = store.get_run(run_id)
+            if run is None:
+                raise HTTPException(status_code=404, detail="Run not found")
+            trials = store.list_trials(run_id, include_blobs=False)
+            return render_static_html_report(run, build_comparison_matrix(run, trials), trials).encode()
+
         return HTMLResponse(
-            content=html_doc,
-            headers={"Content-Disposition": f'inline; filename="ez-bench-{run.id}.html"'},
+            content=cache.render([run_id], ("report",), render),
+            headers={"Content-Disposition": f'inline; filename="ez-bench-{run_id}.html"'},
         )
 
     @router.get("/api/runs/{run_id}/history")

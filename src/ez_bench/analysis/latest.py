@@ -16,7 +16,6 @@ from typing import Literal
 from ez_bench.models import ProfileMode, TimeoutPolicy, TrialRecord
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.stats import aggregate_cell
-from ez_bench.storage import get_db_epoch
 from ez_bench.telemetry.diagnostics import diagnose_saved, version_status
 
 Harness = Literal["opencode", "pi", "omp"]
@@ -57,7 +56,7 @@ METRICS = (
 
 # Schema v2 indexed query (compact trials table + normalized columns; zero blob scans)
 GROUPS_V2 = """
-WITH targets AS (
+WITH targets AS MATERIALIZED (
     SELECT r.id AS run_id, r.finished_at AS finished_at,
            json_extract(s.value,'$.id') AS target_id,
            json_extract(s.value,'$.ez_code_provider_id') AS provider_id,
@@ -97,8 +96,7 @@ SELECT a.*, t.benchmark_id, t.dataset_version AS dataset_version,
 """
 
 SAMPLES_V2 = """
-SELECT json_remove(t.payload_json, '$.last_tool', '$.trace_path', '$.failure_reason', '$.diagnostics.first_diagnostic') AS payload_json,
-       CASE WHEN json_type(t.payload_json,'$.diagnostics')='object' THEN '' ELSE COALESCE(b.verifier_output, '') END AS verifier_output
+SELECT t.payload_json, CASE WHEN json_type(t.payload_json,'$.diagnostics')='object' THEN '' ELSE COALESCE(b.verifier_output, '') END AS verifier_output
   FROM trials t
   LEFT JOIN trial_blobs b ON b.trial_id = t.id
  WHERE t.run_id=:run_id AND t.target_id=:target_id AND t.benchmark_id=:benchmark_id
@@ -169,23 +167,7 @@ def clear_latest_cache() -> None:
         _CACHE.clear()
 
 
-def _db_fingerprint(db_path: Path) -> tuple[int, int, int, int, bytes, int]:
-    """Capture both in-process write epoch and cross-process SQLite/WAL file state."""
-    st = db_path.stat()
-    wal = db_path.with_name(db_path.name + "-wal")
-    try:
-        wst = wal.stat()
-        wal_sig = (wst.st_mtime_ns, wst.st_size)
-    except OSError:
-        wal_sig = (0, 0)
-    header_counter = b""
-    try:
-        with db_path.open("rb") as fh:
-            fh.seek(24)
-            header_counter = fh.read(4)
-    except OSError:
-        pass
-    return (st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1], header_counter, get_db_epoch(db_path))
+_COMPUTE_LOCK = threading.Lock()
 
 
 def public_version(value: str | None) -> str | None:
@@ -219,12 +201,17 @@ def summarize(db: sqlite3.Connection, row: dict, *, v2_schema: bool = False) -> 
     endings = Counter()
     versions = row["harness_versions"]
     comparisons = set()
+    version_cache = {}
     for trial in trials:
         trial.diagnostics = d = trial.diagnostics or diagnose_saved(trial, row["provider_version"])
         codes.update(WARNINGS.intersection(d.warning_codes))
         reason = d.agent_termination
         endings[reason if reason in TERMINATIONS else "unknown"] += 1
-        comparisons.add(version_status(row["provider_version"], public_version(trial.harness_version)))
+        if trial.harness_version not in version_cache:
+            version_cache[trial.harness_version] = version_status(
+                row["provider_version"], public_version(trial.harness_version)
+            )
+        comparisons.add(version_cache[trial.harness_version])
     known = [v for v in versions if version_status(v, v) == "match"]
     status = (
         "mismatch"
@@ -277,32 +264,24 @@ def latest_results(
     response: dict = {"api_version": 1, "results": []}
     if not db_path.is_file():
         return response
-    fp = _db_fingerprint(db_path)
-    cache_key = (
-        str(db_path.resolve()),
-        fp,
-        params["provider_id"],
-        params["harness"],
-        params["model"],
-        params["thinking"],
-        params["profile"],
-        params["benchmark_id"],
-    )
-    with _CACHE_LOCK:
-        cached = _CACHE.get(cache_key)
-        if cached is not None:
-            _CACHE.move_to_end(cache_key)
-            return copy.deepcopy(cached)
-
-    results = []
-    # One snapshot per request. Automatically invalidated on DB epoch or WAL change.
-    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=15.0)) as db:
+    # Serialize misses. A hit still reads the revision in the same snapshot as the data.
+    with _COMPUTE_LOCK, closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=15.0)) as db:
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=15000")
         db.execute("PRAGMA temp_store=MEMORY")
         db.execute("BEGIN")
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone():
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "runs" not in tables:
             return response
+        cache_key = None
+        if "result_revision" in tables:
+            entry = db.execute("SELECT identity,revision FROM result_revision WHERE singleton=1").fetchone()
+            if entry:
+                cache_key = (str(db_path.resolve()), db_path.stat().st_ino, *entry, *params.values())
+                with _CACHE_LOCK:
+                    if cache_key in _CACHE:
+                        _CACHE.move_to_end(cache_key)
+                        return copy.deepcopy(_CACHE[cache_key])
+        results = []
         user_version = int(db.execute("PRAGMA user_version").fetchone()[0])
         v2_schema = user_version >= 2 and bool(
             db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trial_blobs'").fetchone()
@@ -342,10 +321,12 @@ def latest_results(
             row["pin_single_model"] = bool(row["pin_single_model"])
             row["strict_metering"] = bool(row["strict_metering"])
             results.append(summarize(db, row, v2_schema=v2_schema))
-    final = redact_obj({"api_version": 1, "results": results})
-    with _CACHE_LOCK:
-        _CACHE[cache_key] = copy.deepcopy(final)
-        _CACHE.move_to_end(cache_key)
-        while len(_CACHE) > _CACHE_MAX:
-            _CACHE.popitem(last=False)
-    return final
+        final = redact_obj({"api_version": 1, "results": results})
+        if cache_key is None:
+            return final
+        with _CACHE_LOCK:
+            _CACHE[cache_key] = copy.deepcopy(final)
+            _CACHE.move_to_end(cache_key)
+            while len(_CACHE) > _CACHE_MAX:
+                _CACHE.popitem(last=False)
+        return final
