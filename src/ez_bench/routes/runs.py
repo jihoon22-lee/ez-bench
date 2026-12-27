@@ -273,21 +273,10 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
         offset: int = Query(0, ge=0),
         attempt: int | None = Query(None, ge=1),
     ) -> dict[str, Any]:
-        trial = store.get_trial(trial_id, include_blobs=True)
-        if trial is None or trial.run_id != run_id:
-            raise HTTPException(status_code=404, detail="Trial not found")
-        attempts = store.attempts(trial_id)
-        if attempt is not None and attempt != trial.attempt:
-            trial = next((a for a in attempts if a.attempt == attempt), None)
-            if trial is None:
-                raise HTTPException(status_code=404, detail="Attempt not found")
-        events = store.read_trace_events(run_id, trial_id, limit=limit + 1, offset=offset, attempt=attempt)
-        return {
-            "trial": trial.model_dump(mode="json"),
-            "events": events[:limit],
-            "next_offset": offset + limit if len(events) > limit else None,
-            "attempts": [a.attempt for a in attempts],
-        }
+        try:
+            return store.trace_page(trial_id, run_id=run_id, limit=limit, offset=offset, attempt=attempt)
+        except BenchError as exc:
+            raise _http_from_exc(exc) from exc
 
     @router.get("/api/runs/{run_id}/matrix")
     def get_matrix_route(run_id: str, charts: bool = False, benchmark_id: str = "ALL") -> Response:

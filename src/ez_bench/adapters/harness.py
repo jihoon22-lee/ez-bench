@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 from dataclasses import dataclass, field
 
+from ez_bench.harnesses import ADAPTERS
 from ez_bench.models import AdapterSnapshot, HarnessKind, ProfileMode, TargetSpec
 from ez_bench.telemetry.parser import ParsedHarnessTelemetry as ParsedHarnessTelemetry
 from ez_bench.telemetry.parser import parse_harness_jsonl as parse_harness_jsonl
@@ -19,12 +20,6 @@ class HarnessInvocation:
     shell_command: str
     env: dict[str, str] = field(default_factory=dict)
     fairness_notes: list[str] = field(default_factory=list)
-
-
-def _format_opencode_model(model: str, thinking_level: str | None) -> str:
-    if not thinking_level or "#" in model:
-        return model
-    return f"{model}#{thinking_level}"
 
 
 def build_harness_invocation(
@@ -65,114 +60,10 @@ def build_harness_invocation(
     if extra_env:
         env.update(extra_env)
 
-    notes: list[str] = []
-    args_extra = list(extra_args or [])
-
-    if harness == HarnessKind.OPENCODE:
-        env.setdefault("HOME", f"{profile_root}/home")
-        env.setdefault("XDG_CONFIG_HOME", f"{profile_root}/config")
-        env.setdefault("XDG_DATA_HOME", f"{profile_root}/data")
-        env.setdefault("XDG_CACHE_HOME", f"{profile_root}/cache")
-        env.setdefault("XDG_STATE_HOME", f"{profile_root}/state")
-        model_arg = _format_opencode_model(model, thinking_level)
-        argv = [
-            binary_path,
-            "run",
-            "--standalone",
-            "--auto",
-            "--format",
-            "json",
-            "--archived",
-            "--model",
-            model_arg,
-            *args_extra,
-        ]
-        if profile_mode == ProfileMode.STOCK:
-            notes.append("opencode isolated stock XDG profile (no user plugins/skills)")
-        else:
-            notes.append("opencode user profile snapshot (copy-on-write inside sandbox)")
-
-    elif harness == HarnessKind.PI:
-        agent_dir = f"{profile_root}/agent"
-        env["PI_CODING_AGENT_DIR"] = agent_dir
-        argv = [
-            binary_path,
-            "--print",
-            "--mode",
-            "json",
-            "--no-session",
-            "--agent-dir",
-            agent_dir,
-            "--model",
-            model,
-        ]
-        if thinking_level:
-            argv.extend(["--thinking", thinking_level])
-        if profile_mode == ProfileMode.STOCK:
-            argv.extend(
-                [
-                    "--no-extensions",
-                    "--no-mcp",
-                    "--no-skills",
-                    "--no-prompt-templates",
-                    "--no-context-files",
-                    "--no-themes",
-                ]
-            )
-            notes.append("pi stock mode (--no-extensions --no-mcp --no-skills --no-context-files)")
-        else:
-            notes.append("pi user profile snapshot (extensions/skills enabled)")
-        argv.extend(args_extra)
-
-    elif harness == HarnessKind.OMP:
-        agent_dir = f"{profile_root}/agent"
-        env["PI_CODING_AGENT_DIR"] = agent_dir
-        argv = [
-            binary_path,
-            "--print",
-            "--mode",
-            "json",
-            "--no-session",
-            "--model",
-            model,
-            "--no-pty",
-        ]
-        if pin_single_model:
-            argv.extend(
-                [
-                    "--smol",
-                    model,
-                    "--slow",
-                    model,
-                    "--plan",
-                    model,
-                    "--no-prewalk",
-                    "--no-judge",
-                    "--no-spotlight",
-                    "--offline",
-                ]
-            )
-            notes.append("omp single-model pinned (smol/slow/plan locked to target model, native tools kept)")
-        if thinking_level:
-            argv.extend(["--thinking", thinking_level])
-        if profile_mode == ProfileMode.STOCK:
-            argv.extend(["--no-extensions"])
-            notes.append("omp stock mode (--no-extensions, built-in tools preserved)")
-        else:
-            notes.append("omp user profile snapshot (user extensions enabled)")
-        argv.extend(args_extra)
-
-    elif harness == HarnessKind.CODEX:
-        argv = [binary_path, "exec", "--json", "--model", model, *args_extra]
-        notes.append("codex headless JSON exec")
-
-    elif harness == HarnessKind.CLAUDE:
-        argv = [binary_path, "-p", "--output-format", "stream-json", "--model", model, *args_extra]
-        notes.append("claude headless stream-json")
-
-    else:
-        argv = [binary_path, *args_extra]
-        notes.append("custom CLI harness")
+    args, notes = ADAPTERS[harness].build(
+        model, thinking_level, profile_root, profile_mode, pin_single_model, env
+    )
+    argv = [binary_path, *args, *(extra_args or [])]
 
     quoted_cmd = " ".join(shlex.quote(a) for a in argv)
     # Read prompt safely from file to prevent shell quoting issues on multi-line prompts

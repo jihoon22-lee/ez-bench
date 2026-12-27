@@ -14,12 +14,9 @@ from urllib.parse import urlsplit
 import json5
 import yaml
 
-from ez_bench.models import HarnessKind, ProfileMode, TargetSpec
+from ez_bench.harnesses import ADAPTERS
+from ez_bench.models import ProfileMode, TargetSpec
 from ez_bench.redaction import redact_obj
-
-OC = HarnessKind.OPENCODE
-PI = HarnessKind.PI
-OMP = HarnessKind.OMP
 
 
 def native_path(target: TargetSpec) -> Path | None:
@@ -29,17 +26,15 @@ def native_path(target: TargetSpec) -> Path | None:
             path = Path(target.profile_dir).expanduser() / "config" / path
         return path
     profile = Path(target.profile_dir).expanduser() if target.profile_dir else None
-    if target.harness == OC:
+    spec = ADAPTERS[target.harness]
+    if spec.family == "opencode":
         default = profile / "config" if profile else Path.home() / ".config"
         directory = Path(target.env_paths.get("XDG_CONFIG_HOME", default)) / "opencode"
-        return next(
-            (p for p in (directory / "opencode.json", directory / "opencode.jsonc") if p.is_file()), None
-        )
-    if target.harness in (PI, OMP):
-        directory = profile or Path.home() / (".pi" if target.harness == PI else ".omp") / "agent"
-        names = ("models.json",) if target.harness == PI else ("models.yml", "models.yaml", "models.json")
-        return next((directory / n for n in names if (directory / n).is_file()), None)
-    return None
+    elif spec.family == "agent":
+        directory = profile or Path.home() / spec.profile_dir / "agent"
+    else:
+        return None
+    return next((directory / name for name in spec.configs if (directory / name).is_file()), None)
 
 
 def read_config(path: Path) -> dict:
@@ -93,16 +88,16 @@ def binary_digest(target: TargetSpec) -> str | None:
 
 def profile_files(target: TargetSpec, mode: ProfileMode) -> list[tuple[Path, str]]:
     """Keep project/session databases and unrelated credentials out of snapshots."""
-    if mode != ProfileMode.USER or target.harness not in (OC, PI, OMP):
+    if mode != ProfileMode.USER or not ADAPTERS[target.harness].verified:
         return []
     base = Path(target.profile_dir).expanduser() if target.profile_dir else None
-    if target.harness == OC:
+    if ADAPTERS[target.harness].family == "opencode":
         default = base / "config" if base else Path.home() / ".config"
         root = Path(target.env_paths.get("XDG_CONFIG_HOME", default)) / "opencode"
         names = ("AGENTS.md", "agents", "commands", "plugins", "skills", "tools", "themes")
         dest = "config/opencode"
     else:
-        root = base or Path.home() / (".pi" if target.harness == PI else ".omp") / "agent"
+        root = base or Path.home() / ADAPTERS[target.harness].profile_dir / "agent"
         names = (
             "AGENTS.md",
             "settings.json",
@@ -181,7 +176,7 @@ def prepare_native(target: TargetSpec, mode: ProfileMode, env: dict[str, str] | 
         raise ValueError("Invalid Provider")
     if mode == ProfileMode.STOCK:
         cfg = {group: {provider: selected}} if selected else {}
-    if target.harness == OC:
+    if ADAPTERS[target.harness].family == "opencode":
         key = "settings" if group == "providers" else "options"
         settings = selected.setdefault(key, {})
         url_key = "baseURL"
@@ -205,9 +200,9 @@ def prepare_native(target: TargetSpec, mode: ProfileMode, env: dict[str, str] | 
         ):
             upstream = None
     if not selected.get("models") and target.base_url and model_id:
-        if target.harness == OC:
+        if ADAPTERS[target.harness].family == "opencode":
             selected.update(package="@ai-sdk/openai-compatible", models={model_id: {"name": model_id}})
-        elif target.harness in (PI, OMP):
+        elif ADAPTERS[target.harness].family == "agent":
             selected.update(api="openai-completions", models=[{"id": model_id, "name": model_id}])
         cfg.setdefault(group, {})[provider] = selected
     allowed = env or {}
@@ -257,12 +252,12 @@ def auth_entry(target: TargetSpec, native: NativeProfile) -> tuple[str, dict] | 
     if native.api_key:
         return None
     base = Path(target.profile_dir).expanduser() if target.profile_dir else None
-    if target.harness == OC:
+    if ADAPTERS[target.harness].family == "opencode":
         default = base / "data" if base else Path.home() / ".local" / "share"
         path = Path(target.env_paths.get("XDG_DATA_HOME", default)) / "opencode" / "auth.json"
         dest = "data/opencode/auth.json"
-    elif target.harness in (PI, OMP):
-        home = base or Path.home() / (".pi" if target.harness == PI else ".omp") / "agent"
+    elif ADAPTERS[target.harness].family == "agent":
+        home = base or Path.home() / ADAPTERS[target.harness].profile_dir / "agent"
         path = home / "auth.json"
         dest = "agent/auth.json"
     else:

@@ -44,26 +44,6 @@ from ez_bench.storage import BenchStore
 
 logger = logging.getLogger("ez_bench.scheduler")
 
-_RETRY_PRESERVE_FIELDS = (
-    "id",
-    "run_id",
-    "target_id",
-    "harness",
-    "model",
-    "benchmark_id",
-    "task_id",
-    "repeat_index",
-    "plan_index",
-    "attempt",
-    "task_checksum",
-    "effective_timeout_sec",
-    "dataset_version",
-    "network_policy",
-    "image_digest",
-    "task_timeout_sec",
-    "metrics_version",
-)
-
 
 class _TargetRateLimiter:
     """Simple async token-spacing limiter for per-target RPM constraints."""
@@ -113,10 +93,6 @@ def _estimate_duration(
     for w in work:
         lanes[lanes.index(min(lanes))] += w
     return round(max(lanes), 1)
-
-
-def _fresh_retry_trial(trial: TrialRecord) -> TrialRecord:
-    return TrialRecord(**{k: getattr(trial, k) for k in _RETRY_PRESERVE_FIELDS})
 
 
 class RunScheduler:
@@ -191,6 +167,8 @@ class RunScheduler:
             subs = self._subscribers.get(run_id)
             if subs and q in subs:
                 del subs[q]
+                if not subs:
+                    self._subscribers.pop(run_id, None)
 
     def _emit(self, run_id: str, kind: str, message: str, payload: dict[str, Any] | None = None) -> None:
         clean_payload = redact_obj(payload or {})
@@ -535,8 +513,8 @@ class RunScheduler:
             if run.reanalysis_of:
                 raise ConflictError("Reanalysis is read-only")
             with self.store.run_lock(run_id):
-                if run.status == RunStatus.RUNNING:
-                    raise ConflictError("This Run already has an active owner")
+                if run.status not in (RunStatus.PAUSED, RunStatus.QUEUED):
+                    raise ConflictError("Only a paused or queued Run can start")
             self._cancel_flags[run_id] = False
             ev = self._pause_flags.setdefault(run_id, asyncio.Event())
             ev.set()
@@ -573,11 +551,16 @@ class RunScheduler:
             if run.reanalysis_of:
                 raise ConflictError("Reanalysis is read-only")
             ensure_targets_enabled(run.targets_snapshot)
+            if run.status not in (RunStatus.QUEUED, RunStatus.PAUSED):
+                raise ConflictError("Only a paused or queued Run can start")
+            if run.execution_mode == ExecutionMode.EZ_CODE_DAEMON:
+                raise BadRequestError("ez-code Daemon is read-only")
             try:
-                return await self._execute_owned(run_id)
+                return await self._execute_owned(run)
             except asyncio.CancelledError:
-                if not self._cancel_flags.get(run_id):
-                    await asyncio.to_thread(self.store.recover_owned_run, run_id)
+                if self._cancel_flags.get(run_id):
+                    return await asyncio.to_thread(self.store.cancel_unfinished, run_id)
+                await asyncio.to_thread(self.store.recover_owned_run, run_id)
                 raise
             except Exception as exc:
                 logger.error("Run %s crashed: %s", run_id, redact_text(f"{type(exc).__name__}: {exc}"))
@@ -587,6 +570,11 @@ class RunScheduler:
                 await asyncio.to_thread(self.store.save_run, run)
                 await asyncio.to_thread(self._emit, run.id, "run_failed", f"{type(exc).__name__}: {exc}")
                 return run
+            finally:
+                with self._state_lock:
+                    if run_id not in self._tasks:
+                        self._cancel_flags.pop(run_id, None)
+                        self._pause_flags.pop(run_id, None)
 
     async def _run_trial_with_retries(
         self,
@@ -607,15 +595,11 @@ class RunScheduler:
         for attempt_idx in range(max_attempts):
             await pause_ev.wait()
             if self._cancel_flags.get(run.id):
-                trial.status = TrialStatus.CANCELLED
-                await asyncio.to_thread(self.store.upsert_trial, trial)
                 return
 
             async with sem:
                 await pause_ev.wait()
                 if self._cancel_flags.get(run.id):
-                    trial.status = TrialStatus.CANCELLED
-                    await asyncio.to_thread(self.store.upsert_trial, trial)
                     return
 
                 if strikes[target.id] >= 5:
@@ -623,8 +607,6 @@ class RunScheduler:
                 await limiter.acquire()
                 await pause_ev.wait()
                 if self._cancel_flags.get(run.id):
-                    trial.status = TrialStatus.CANCELLED
-                    await asyncio.to_thread(self.store.upsert_trial, trial)
                     return
 
                 async with trial_slot(self.paths.db_path.parent, pause_ev):
@@ -639,7 +621,7 @@ class RunScheduler:
                         {"trial_id": trial.id, "target_id": target.id, "task_id": trial.task_id},
                     )
                     if trial.attempt and trial.status == TrialStatus.INFRA_ERROR:
-                        trial = _fresh_retry_trial(trial)
+                        trial = trial.next_attempt()
 
                     if trial.attempt:
                         history = await asyncio.to_thread(self.store.attempts, trial.id)
@@ -648,20 +630,34 @@ class RunScheduler:
                             if len(history) == trial.attempt and all(a.metrics.usage_samples for a in history)
                             else None
                         )
-                    updated = await execute_trial(
-                        trial=trial,
-                        target=target,
-                        task_dir=task_dir,
-                        paths=self.paths,
-                        store=self.store,
-                        guardrails=run.guardrails,
-                        profile_mode=run.profile_mode,
-                        thinking_level=target.thinking_level or run.thinking_level,
-                        pin_single_model=run.pin_single_model,
-                        execution_mode=run.execution_mode,
-                        proxy=proxy,
-                        corp_net=self.corp_net,
-                    )
+                    attempt = trial.attempt + 1
+                    try:
+                        updated = await execute_trial(
+                            trial=trial,
+                            target=target,
+                            task_dir=task_dir,
+                            paths=self.paths,
+                            store=self.store,
+                            guardrails=run.guardrails,
+                            profile_mode=run.profile_mode,
+                            thinking_level=target.thinking_level or run.thinking_level,
+                            pin_single_model=run.pin_single_model,
+                            execution_mode=run.execution_mode,
+                            proxy=proxy,
+                            corp_net=self.corp_net,
+                        )
+                    except Exception as exc:
+                        # Save the failing attempt, never the outer worker's stale initial row.
+                        # Unexpected harness errors count toward the same per-target limit.
+                        detail = redact_text(f"{type(exc).__name__}: {exc}")[:500]
+                        logger.error("Trial %s failed unexpectedly: %s", trial.id, detail)
+                        trial.attempt = attempt
+                        trial.status = TrialStatus.INFRA_ERROR
+                        trial.failure_category = FailureCategory.INFRA_UNKNOWN
+                        trial.failure_reason = detail
+                        trial.termination_reason = "runtime_error"
+                        trial.finished_at = utc_now_iso()
+                        updated = await asyncio.to_thread(self.store.upsert_trial, trial)
 
                 will_retry = (
                     updated.status == TrialStatus.INFRA_ERROR
@@ -714,11 +710,9 @@ class RunScheduler:
                 continue
             break
 
-    async def _execute_owned(self, run_id: str) -> RunRecord:
+    async def _execute_owned(self, run: RunRecord) -> RunRecord:
         """Execute all PENDING trials via a bounded worker pool with per-trial fault isolation."""
-        run = await asyncio.to_thread(self.store.get_run, run_id)
-        if run is None:
-            raise NotFoundError(f"Run not found: {run_id}")
+        run_id = run.id
 
         with self._state_lock:
             self._cancel_flags[run_id] = False
@@ -782,29 +776,6 @@ class RunScheduler:
                         pause_ev=pause_ev,
                         strikes=strikes,
                     )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    # Isolate unexpected trial errors so sibling trials finish cleanly.
-                    logger.error(
-                        "Trial %s failed unexpectedly: %s",
-                        trial.id,
-                        redact_text(f"{type(exc).__name__}: {exc}"),
-                    )
-                    trial.status = TrialStatus.INFRA_ERROR
-                    trial.failure_category = FailureCategory.INFRA_UNKNOWN
-                    trial.failure_reason = redact_text(f"{type(exc).__name__}: {exc}")[:500]
-                    trial.termination_reason = "runtime_error"
-                    trial.finished_at = utc_now_iso()
-                    await asyncio.to_thread(self.store.upsert_trial, trial)
-                    await asyncio.to_thread(self.store.recompute_run_counts, run_id)
-                    await asyncio.to_thread(
-                        self._emit,
-                        run_id,
-                        "trial_finished",
-                        f"[{trial.target_id}] {trial.task_id} -> infra_error (infra_unknown)",
-                        {"trial_id": trial.id, "status": "infra_error", "failure_category": "infra_unknown"},
-                    )
                 finally:
                     queue.task_done()
 
@@ -813,27 +784,16 @@ class RunScheduler:
         try:
             if workers:
                 await asyncio.gather(*workers)
-        except asyncio.CancelledError:
+        except BaseException:
+            # Do not release ownership until every sibling has stopped writing.
             for w in workers:
                 if not w.done():
                     w.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
-            if not self._cancel_flags.get(run_id):
-                raise
-            for t in await asyncio.to_thread(self.store.list_trials, run_id, include_blobs=False):
-                if t.status in (TrialStatus.RUNNING, TrialStatus.PENDING):
-                    t.status = TrialStatus.CANCELLED
-                    t.termination_reason = "cancelled"
-                    t.finished_at = utc_now_iso()
-                    await asyncio.to_thread(self.store.upsert_trial, t)
+            raise
 
         final = await asyncio.to_thread(self.store.recompute_run_counts, run_id) or run
-        if self._cancel_flags.get(run_id):
-            final.status = RunStatus.CANCELLED
-            final.finished_at = utc_now_iso()
-            await asyncio.to_thread(self.store.save_run, final)
-            await asyncio.to_thread(self._emit, run_id, "run_cancelled", "Run cancelled by user")
-        elif final.completed_trials < final.total_trials:
+        if final.completed_trials < final.total_trials:
             final.status = RunStatus.PAUSED
             final.finished_at = None
             await asyncio.to_thread(self.store.save_run, final)
@@ -900,22 +860,15 @@ class RunScheduler:
                 raise NotFoundError(f"Run not found: {run_id}")
             if run.status not in (RunStatus.PAUSED, RunStatus.QUEUED, RunStatus.RUNNING):
                 raise ConflictError("This Run is already finished")
-            if not self.is_active(run_id):
+            if self.is_active(run_id):
+                result = self.store.cancel_unfinished(run_id)
+                self._cancel_flags[run_id] = True
+                self._tasks[run_id].cancel()
+            else:
                 with self.store.run_lock(run_id):
-                    for t in self.store.list_trials(run_id, status=TrialStatus.PENDING, include_blobs=False):
-                        t.status = TrialStatus.CANCELLED
-                        self.store.upsert_trial(t)
-            self._cancel_flags[run_id] = True
-            ev = self._pause_flags.setdefault(run_id, asyncio.Event())
-            ev.set()
-            task = self._tasks.get(run_id)
-            if task and not task.done():
-                task.cancel()
-            run.status = RunStatus.CANCELLED
-            run.finished_at = utc_now_iso()
-            self.store.save_run(run)
-            self._emit(run_id, "run_cancelled", "Run cancel requested")
-            return run
+                    result = self.store.cancel_unfinished(run_id)
+            self._emit(run_id, "run_cancelled", "Run cancelled by user")
+            return result
 
     def retry_run(self, run_id: str, *, infra_only: bool = True, auto_start: bool = True) -> dict[str, Any]:
         with self._state_lock:
@@ -979,7 +932,7 @@ class RunScheduler:
             )
         )
         trials = [
-            _fresh_retry_trial(t).model_copy(
+            t.next_attempt().model_copy(
                 update=dict(id=f"{rid}-{uuid.uuid4().hex[:12]}", run_id=rid, attempt=0)
             )
             for t in rows

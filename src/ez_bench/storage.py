@@ -17,7 +17,6 @@ from typing import Any
 from ez_bench.config import BenchPaths
 from ez_bench.errors import BadRequestError, ConflictError, NotFoundError
 from ez_bench.models import (
-    FailureCategory,
     RunRecord,
     RunStatus,
     TrialRecord,
@@ -577,7 +576,7 @@ class BenchStore:
             cur = conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
         return cur.rowcount > 0
 
-    def upsert_trial(self, trial: TrialRecord) -> TrialRecord:
+    def upsert_trial(self, trial: TrialRecord, *, record_attempt: bool = True) -> TrialRecord:
         trial.updated_at = utc_now_iso()
         compact, compact_json, diff_ex, ver_out, last_out = _trial_compact_and_blobs(trial)
         with self._write_tx() as conn:
@@ -627,7 +626,7 @@ class BenchStore:
                 )
             else:
                 conn.execute("DELETE FROM trial_blobs WHERE trial_id = ?", (trial.id,))
-            if trial.attempt and trial.status != TrialStatus.PENDING:
+            if record_attempt and trial.attempt and trial.status != TrialStatus.PENDING:
                 attempt_payload = json.dumps(
                     {
                         **compact,
@@ -1032,20 +1031,7 @@ class BenchStore:
                 continue
             if t.attempt and t.status != TrialStatus.PENDING:
                 preserve_ids.append((t.id, t.attempt))
-            t.trace_path = None
-            t.diff_excerpt = t.verifier_output = t.last_output = t.last_tool = ""
-            t.warnings.clear()
-            t.diagnostics = None
-            t.adapter_snapshot = None
-            t.adapter_status = None
-            t.harness_version = None
-            t.metrics = type(t.metrics)()
-            t.termination_reason = t.verifier_status = t.telemetry_status = "unknown"
-            t.status = TrialStatus.PENDING
-            t.failure_category = FailureCategory.NONE
-            t.failure_reason = ""
-            t.started_at = None
-            t.finished_at = None
+            t = t.next_attempt()
             t.updated_at = now
             _, compact_json, _, _, _ = _trial_compact_and_blobs(t)
             trial_updates.append(
@@ -1096,6 +1082,37 @@ class BenchStore:
                 conn.executemany("DELETE FROM trial_blobs WHERE trial_id = ?", blob_deletes)
                 self._update_counts(conn, run_id, queued=True)
         return reset
+
+    def cancel_unfinished(self, run_id: str) -> RunRecord:
+        """Close active attempts and cancel queued work without rewriting prior attempts."""
+        with self._write_tx() as db:
+            row = db.execute("SELECT payload_json FROM runs WHERE id=?", (run_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Run not found")
+            run = RunRecord.model_validate_json(row[0])
+            if run.status in (RunStatus.COMPLETED, RunStatus.FAILED):
+                raise ConflictError("This Run is already finished")
+            now = run.finished_at or utc_now_iso()
+            for trial in self.list_trials(run_id, status=TrialStatus.RUNNING, include_blobs=True):
+                trial.status = TrialStatus.CANCELLED
+                trial.termination_reason = "cancelled"
+                trial.finished_at = now
+                self.upsert_trial(trial)
+            # A pending retry has not started yet. Its attempt points to the last
+            # completed attempt, so updating trial_attempts would lose evidence.
+            db.execute(
+                """
+                UPDATE trials SET status='cancelled', updated_at=?,
+                    payload_json=json_set(payload_json,'$.status','cancelled',
+                       '$.termination_reason','cancelled','$.finished_at',?,'$.updated_at',?)
+                WHERE run_id=? AND status='pending'
+            """,
+                (now, now, now, run_id),
+            )
+            run.status = RunStatus.CANCELLED
+            run.finished_at = now
+            self.save_run(run)
+            return self._update_counts(db, run_id) or run
 
     def recompute_run_counts(self, run_id: str) -> RunRecord | None:
         with self._write_tx() as conn:
@@ -1218,6 +1235,36 @@ class BenchStore:
                 fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
         return str(path)
 
+    def trace_page(
+        self,
+        trial_id: str,
+        *,
+        run_id: str | None = None,
+        attempt: int | None = None,
+        offset: int = 0,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        trial = self.get_trial(trial_id)
+        if trial is None or (run_id and trial.run_id != run_id):
+            raise NotFoundError("Trial not found")
+        attempts = self.attempts(trial_id)
+        if attempt is not None:
+            # A pending or cancelled retry still carries its previous attempt number.
+            saved = next((a for a in attempts if a.attempt == attempt), None)
+            if saved is not None:
+                trial = saved
+            elif trial.attempt != attempt:
+                raise NotFoundError("Attempt not found")
+        events = self.read_trace_events(
+            trial.run_id, trial_id, limit=limit + 1, offset=offset, attempt=attempt
+        )
+        return {
+            "trial": trial.model_dump(mode="json"),
+            "events": events[:limit],
+            "next_offset": offset + limit if len(events) > limit else None,
+            "attempts": [a.attempt for a in attempts],
+        }
+
     def read_trace_events(
         self, run_id: str, trial_id: str, limit: int = 500, *, offset: int = 0, attempt: int | None = None
     ) -> list[dict[str, Any]]:
@@ -1301,11 +1348,9 @@ class BenchStore:
         for trial in running:
             trial.status = TrialStatus.CANCELLED
             trial.termination_reason = "interrupted"
+            trial.finished_at = trial.finished_at or utc_now_iso()
             self.upsert_trial(trial)
-            trial.status = TrialStatus.PENDING
-            trial.adapter_snapshot = None
-            trial.adapter_status = None
-            self.upsert_trial(trial)
+            self.upsert_trial(trial.next_attempt())
         run.status = RunStatus.PAUSED
         self.save_run(run)
         self.recompute_run_counts(run.id)
