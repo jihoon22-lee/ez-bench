@@ -265,7 +265,7 @@ class RunCreateRequest(BaseModel):
 
     name: str = ""
     preview_digest: str | None = None
-    seed: int = Field(default=42,ge=0,le=2_147_483_647)
+    seed: int = Field(default=42, ge=0, le=2_147_483_647)
     environment_notes: str = Field(default="", max_length=1000)
     target_ids: list[str] = Field(min_length=1)
     preset: str = "sanity"
@@ -273,7 +273,7 @@ class RunCreateRequest(BaseModel):
     task_ids: list[str] = Field(default_factory=list)
     model_overrides: dict[str, list[str]] = Field(default_factory=dict)
     thinking_overrides: dict[str, str] = Field(default_factory=dict)
-    thinking_levels: dict[str,list[str]] = Field(default_factory=dict)
+    thinking_levels: dict[str, list[str]] = Field(default_factory=dict)
     source_run_id: str | None = None
     max_tasks_per_benchmark: int | None = Field(default=None, ge=1)
     repeats: int | None = Field(default=None, ge=1, le=10)
@@ -319,13 +319,29 @@ class TrialMetrics(BaseModel):
     http_retries: int = 0
     http_429_count: int = 0
     http_5xx_count: int = 0
+    request_ttft_ms: list[float] | None = None
+    cost_known: bool | None = None
     cost_usd: float = 0.0
     metering_source: str = "harness_json"  # proxy | harness_json | hybrid
+
+
+class ToolActivity(BaseModel):
+    calls: dict[str, int] = Field(default_factory=dict)
+    errors: dict[str, int] = Field(default_factory=dict)
+    categories: dict[str, int] = Field(default_factory=dict)
+    repeated_calls: int = 0
+    edit_recoveries: int = 0
+    first_tool_sec: float | None = None
+    first_edit_sec: float | None = None
+    first_error_event: int | None = None
+    last_success_event: int | None = None
+    signals: list[str] = Field(default_factory=list)
 
 
 class TrialDiagnostics(BaseModel):
     """Optional evidence, absent from original records created before B1."""
 
+    activity: ToolActivity | None = None
     score: float | None
     agent_termination: str
     verifier_error: Literal["RewardFileNotFoundError"] | None = None
@@ -354,6 +370,7 @@ class TrialRecord(BaseModel):
     model: str
     benchmark_id: str
     task_id: str
+    previous_tokens: int | None = None
     plan_index: int | None = None
     observed_image: str | None = None
     cpu_limit: float | None = None
@@ -415,7 +432,7 @@ class RunRecord(BaseModel):
     source_run_id: str | None = None
     diagnostic_of: str | None = None
     seed: int | None = None
-    versions: dict[str,str] | None = None
+    versions: dict[str, str] | None = None
     environment_notes: str = ""
 
     def public_record(self) -> dict:
@@ -474,6 +491,17 @@ class CellStats(BaseModel):
     avg_ttft_ms: float | None = None
     p50_ttft_ms: float | None = None
     p95_ttft_ms: float | None = None
+    request_latency: dict[str, float] | None = None
+    latency_samples: int = 0
+    p10_tokens_per_sec: float | None = None
+    p50_tokens_per_sec: float | None = None
+    avg_setup_sec: float | None = None
+    avg_agent_sec: float | None = None
+    avg_verifier_sec: float | None = None
+    seconds_per_solved: float | None = None
+    failed_tokens: int | None = None
+    previous_tokens: int | None = None
+    cache_read_ratio: float | None = None
     avg_tokens_per_sec: float | None = None
     avg_total_tokens: float | None = None
     tokens_per_solved: float | None = None

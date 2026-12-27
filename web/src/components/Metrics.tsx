@@ -141,6 +141,56 @@ export function Metrics({ run }: { run: RunRecord }) {
             <Plot key={c.id} chart={c} />
           ))}
       </div>
+      <Panel title="응답 분포와 효율">
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>타깃</th>
+                <th>요청 TTFT 표본</th>
+                <th>요청 TTFT 평균 / p50 / p90 / p95 / p99 (ms)</th>
+                <th>tok/s p10 / p50</th>
+                <th>준비 / 실행 / 채점 평균</th>
+                <th>해결당 시간</th>
+                <th>실패 토큰</th>
+                <th>이전 시도 토큰</th>
+                <th>캐시 읽기 비율</th>
+              </tr>
+            </thead>
+            <tbody>
+              {cells.map((c) => (
+                <tr key={c.target_id}>
+                  <td>{c.target_name}</td>
+                  <td>{c.latency_samples}</td>
+                  <td>
+                    {c.request_latency
+                      ? ["mean", "p50", "p90", "p95", "p99"]
+                          .map((q) => decimal(c.request_latency?.[q]))
+                          .join(" / ")
+                      : "—"}
+                  </td>
+                  <td>
+                    {decimal(c.p10_tokens_per_sec)} /{" "}
+                    {decimal(c.p50_tokens_per_sec)}
+                  </td>
+                  <td>
+                    {duration(c.avg_setup_sec)} / {duration(c.avg_agent_sec)} /{" "}
+                    {duration(c.avg_verifier_sec)}
+                  </td>
+                  <td>{duration(c.seconds_per_solved)}</td>
+                  <td>{decimal(c.failed_tokens, 0)}</td>
+                  <td>{decimal(c.previous_tokens, 0)}</td>
+                  <td>{pct(c.cache_read_ratio)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <small>
+          요청 분포는 개별 스트리밍 응답 기준입니다. 해결당 시간은 효율 표본의
+          전체 수행 시간을 통과 건수로 나눕니다.
+        </small>
+      </Panel>
       <CoverageTable cells={cells} strict={run.guardrails.strict_metering} />
       {cells.length > 1 && (
         <Panel title="같은 과제에서의 차이">

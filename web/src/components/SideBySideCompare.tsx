@@ -13,6 +13,14 @@ import {
 import { Alert, Harness, Loading, Modal, Status } from "./UI";
 
 import { Patch, Timeline } from "./Trace";
+const signalLabel: Record<string, string> = {
+  context_limit: "컨텍스트 한도",
+  request_format: "요청 형식",
+  repeated_calls: "동일 호출 반복",
+  edit_not_recovered: "편집 오류 후 성공 미관측",
+  no_change: "파일 변경 없음",
+  timeout: "시간 초과",
+};
 type Mode = "summary" | "diff" | "turns" | "verifier";
 function Inspect({
   trial,
@@ -170,6 +178,51 @@ function Inspect({
               {m.edit_errors} / {m.edit_calls}
             </dd>
           </dl>
+          {d?.activity && (
+            <details>
+              <summary>도구별 동작과 오류 위치</summary>
+              <dl>
+                <dt>첫 도구 / 첫 편집 성공</dt>
+                <dd>
+                  {duration(d.activity.first_tool_sec)} /{" "}
+                  {duration(d.activity.first_edit_sec)}
+                </dd>
+                <dt>동일 인수 재호출 / 편집 복구</dt>
+                <dd>
+                  {d.activity.repeated_calls} / {d.activity.edit_recoveries}
+                </dd>
+                <dt>최초 오류 / 마지막 도구 성공</dt>
+                <dd>
+                  {d.activity.first_error_event == null
+                    ? "—"
+                    : "#" + (d.activity.first_error_event + 1)}{" "}
+                  /{" "}
+                  {d.activity.last_success_event == null
+                    ? "—"
+                    : "#" + (d.activity.last_success_event + 1)}
+                </dd>
+                <dt>읽기 / 편집 / 검색 / 셸 / 기타</dt>
+                <dd>
+                  {["read", "edit", "search", "shell", "other"]
+                    .map((k) => d.activity!.categories[k] ?? 0)
+                    .join(" / ")}
+                </dd>
+                <dt>도구별 오류 / 호출</dt>
+                <dd>
+                  {Object.entries(d.activity.calls).map(([tool, n]) => (
+                    <div key={tool}>
+                      {tool} · 오류 {d.activity!.errors[tool] ?? 0} / {n}
+                    </div>
+                  ))}
+                </dd>
+              </dl>
+              {d.activity.signals.map((code) => (
+                <span className="tag" key={code}>
+                  {signalLabel[code] ?? code}
+                </span>
+              ))}
+            </details>
+          )}
           <AdapterOptions
             snapshot={t.adapter_snapshot}
             status={t.adapter_status}

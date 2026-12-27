@@ -200,7 +200,21 @@ export interface AdapterSnapshot {
   has_extra_args: boolean;
 }
 
+export interface ToolActivity {
+  calls: Record<string, number>;
+  errors: Record<string, number>;
+  categories: Record<string, number>;
+  repeated_calls: number;
+  edit_recoveries: number;
+  first_tool_sec: number | null;
+  first_edit_sec: number | null;
+  first_error_event: number | null;
+  last_success_event: number | null;
+  signals: string[];
+}
+
 export interface TrialRecord {
+  previous_tokens?: number | null;
   adapter_snapshot: AdapterSnapshot | null;
   adapter_status: "match" | "changed" | "unrecorded" | null;
   diagnostics: {
@@ -216,6 +230,7 @@ export interface TrialRecord {
     proxy_complete: boolean;
     harness_complete: boolean;
     warning_codes: string[];
+    activity?: ToolActivity | null;
     repeated_tool_name_errors: number | null;
     delegation_calls: number | null;
     harness_usage_samples: number | null;
@@ -283,6 +298,17 @@ export interface CellStats {
   avg_duration_sec: number | null;
   p50_duration_sec: number | null;
   p95_duration_sec: number | null;
+  request_latency: Record<string, number> | null;
+  latency_samples: number;
+  p10_tokens_per_sec: number | null;
+  p50_tokens_per_sec: number | null;
+  avg_setup_sec: number | null;
+  avg_agent_sec: number | null;
+  avg_verifier_sec: number | null;
+  seconds_per_solved: number | null;
+  failed_tokens: number | null;
+  previous_tokens: number | null;
+  cache_read_ratio: number | null;
   avg_ttft_ms: number | null;
   p50_ttft_ms: number | null;
   p95_ttft_ms: number | null;

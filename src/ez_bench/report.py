@@ -154,6 +154,42 @@ def comparison_table(title: str, cells: list[CellStats]):
     )
 
 
+def efficiency_table(cells: list[CellStats]) -> str:
+    return table(
+        "응답 분포와 효율",
+        [
+            "타깃",
+            "요청 TTFT 표본",
+            "요청 평균 / p50 / p90 / p95 / p99 (ms)",
+            "속도 p10 / p50",
+            "준비 / 실행 / 채점 (초)",
+            "해결당 초",
+            "실패 토큰",
+            "이전 시도 토큰",
+            "캐시 읽기",
+            "보고 비용 (USD)",
+        ],
+        [
+            [
+                esc(c.target_name),
+                str(c.latency_samples),
+                " / ".join(num(c.request_latency[q]) for q in ("mean", "p50", "p90", "p95", "p99"))
+                if c.request_latency
+                else "—",
+                f"{num(c.p10_tokens_per_sec)} / {num(c.p50_tokens_per_sec)}",
+                f"{num(c.avg_setup_sec)} / {num(c.avg_agent_sec)} / {num(c.avg_verifier_sec)}",
+                num(c.seconds_per_solved),
+                num(c.failed_tokens, 0),
+                num(c.previous_tokens, 0),
+                pct(c.cache_read_ratio),
+                num(c.total_cost_usd, 5),
+            ]
+            for c in cells
+        ],
+        "응답 분포는 관측된 요청 표본 기준입니다. 비용은 효율 표본의 하네스 보고액이며 일부 누락되면 표시하지 않습니다.",
+    )
+
+
 def coverage_table(cells: list[CellStats]):
     rows = [
         [
@@ -278,6 +314,7 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
         charts_html(summary_charts(cells)),
         comparison_table("타깃별 지표", cells),
         coverage_table(cells),
+        efficiency_table(cells),
         f"<section><h2>실패 분류</h2>{failures or '관측된 실패 없음'}</section>",
     ]
     if len(run.benchmarks) > 1:
@@ -285,7 +322,7 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
     if len(cells) > 1:
         parts.append(paired_table(matrix.pairwise))
         if run.repeats > 1:
-            parts.append(paired_table(matrix.balanced_pairwise).replace("짝비교", "반복 충족 짝비교",1))
+            parts.append(paired_table(matrix.balanced_pairwise).replace("짝비교", "반복 충족 짝비교", 1))
     versions = []
     for target in run.targets_snapshot:
         reported = sorted(
@@ -463,6 +500,7 @@ def render_comparison_report(result: RunComparison) -> str:
         parts.append(comparison_table("공통 과제" if common else "전체 과제", cells))
         if not common:
             parts.append(coverage_table(cells))
+            parts.append(efficiency_table(cells))
     pairs = [p.delta for p in result.points if p.delta]
     if pairs:
         parts.append(paired_table(pairs))

@@ -47,6 +47,7 @@ from ez_bench.proxy import MeteringProxyServer, TrialProxyRoute
 from ez_bench.redaction import credential_values, redact_text
 from ez_bench.stats import complete_metering
 from ez_bench.storage import BenchStore
+from ez_bench.telemetry.behavior import activity
 from ez_bench.telemetry.diagnostics import diagnose
 from ez_bench.telemetry.result import finalize_trial, publish_evidence
 
@@ -532,6 +533,7 @@ async def execute_trial_mock(
     events.append({"type": "verifier", "passed": passed, "reward": metrics.reward})
     trial.trace_path = store.write_trace_events(trial.run_id, trial.id, events, attempt=trial.attempt)
     trial.diagnostics = diagnose(trial, target.provider_version)
+    trial.diagnostics.activity = activity(trial, events, None)
     return store.upsert_trial(trial)
 
 

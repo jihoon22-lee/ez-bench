@@ -44,6 +44,7 @@ class ParsedHarnessTelemetry:
     input_tokens: int = 0
     output_tokens: int = 0
     cached_tokens: int = 0
+    cost_samples: int = 0
     cost_usd: float = 0.0
     error_messages: list[str] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
@@ -118,7 +119,8 @@ def _usage(tel: ParsedHarnessTelemetry, usage: dict, cost: Any = None) -> None:
     cost = usage.get("cost", cost)
     if isinstance(cost, dict):
         cost = cost.get("total")
-    if isinstance(cost, (float, int)) and math.isfinite(cost):
+    if type(cost) in (float, int) and math.isfinite(cost) and cost >= 0:
+        tel.cost_samples += 1
         tel.cost_usd += cost
 
 
@@ -222,7 +224,13 @@ class _ParserState:
         )
         self.tel.last_tool = name
         if status in ("pending", "running"):
-            self.emit("tool_start", tool=name, args=self.safe_text(state.get("input")))
+            self.emit(
+                "tool_start",
+                tool=name,
+                args=self.safe_text(state.get("input")),
+                call_id=part.get("callID"),
+                timestamp=ev.get("timestamp"),
+            )
             return
         cid = str(part.get("callID") or ev.get("toolCallId") or "")
         if cid and cid in self.seen_tools:
@@ -247,6 +255,7 @@ class _ParserState:
             "tool_result",
             tool=name,
             call_id=cid,
+            timestamp=ev.get("timestamp") or _obj(state.get("time")).get("end"),
             isError=failed,
             **({"issue": "repeated_tool_name"} if repeated else {}),
             args=self.safe_text(state.get("input")),
@@ -275,6 +284,7 @@ class _ParserState:
                 "tool_start",
                 tool=self.tel.last_tool,
                 call_id=ev.get("toolCallId"),
+                timestamp=ev.get("timestamp"),
                 args=self.safe_text(ev.get("args")),
             )
         elif pt == "tool" or kind in ("tool_use", "tool_execution_end", "tool_result"):

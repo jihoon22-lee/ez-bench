@@ -12,6 +12,7 @@ from ez_bench.artifacts.workspace import workspace_diff
 from ez_bench.failure_classifier import classify_trial_failure
 from ez_bench.models import FailureCategory, TrialMetrics, TrialRecord, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
+from ez_bench.telemetry.behavior import activity
 from ez_bench.telemetry.diagnostics import MISSING_REWARD, diagnose, verifier_log
 from ez_bench.telemetry.parser import ParsedHarnessTelemetry, parse_log
 
@@ -74,6 +75,12 @@ def merge_metrics(
         edit_calls=tel.edit_calls,
         edit_errors=tel.edit_errors,
         cost_usd=tel.cost_usd,
+        cost_known=bool(
+            tel.cost_samples
+            and tel.cost_samples == tel.usage_samples
+            and (not requests or tel.cost_samples == p.get("successful_requests"))
+        ),
+        request_ttft_ms=p.get("request_ttft_ms"),
         usage_samples=p["usage_samples"] if use_proxy else tel.usage_samples,
         usage_source="proxy" if use_proxy else ("harness_json" if tel.usage_samples else "unknown"),
         input_tokens=inp,
@@ -258,6 +265,9 @@ def finalize_trial(
         incomplete=bool(tel.incomplete_lines or tel.error_messages),
         input_required=input_required,
         proxy_mismatch=bool((proxy or {}).get("model_mismatch")),
+    )
+    trial.diagnostics.activity = activity(
+        trial, tel.events, (result.get("agent_execution") or {}).get("started_at"), error
     )
     trial.diagnostics.delegation_calls = tel.delegation_calls if tel.events else None
     trial.diagnostics.repeated_tool_name_errors = tel.repeated_tool_name_errors if tel.events else None

@@ -94,3 +94,35 @@ async def test_manifest_order_and_evidence(engine):
     assert [x["plan_index"] for x in data["trials"]] == list(range(run.total_trials))
     assert "executable" not in data["targets"][0]
     assert all(x["observed_image"] is None for x in data["trials"])
+
+
+def test_store_close_waits_for_inflight_sqlite_reader():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ez_bench.config import BenchPaths
+    from ez_bench.storage import BenchStore
+
+    store = BenchStore(BenchPaths.resolve())
+    entered = threading.Event()
+    release = threading.Event()
+
+    def reader():
+        def delay():
+            entered.set()
+            release.wait(10)
+            return 0
+
+        store._read_conn().set_progress_handler(delay, 1)
+        return store.get_run("missing")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(reader)
+        assert entered.wait(5)
+        closing = pool.submit(store.close)
+        try:
+            assert not closing.done()
+        finally:
+            release.set()
+        assert future.result(timeout=5) is None
+        closing.result(timeout=5)
