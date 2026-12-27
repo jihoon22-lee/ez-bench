@@ -590,6 +590,13 @@ class RunScheduler:
                 if trial.attempt and trial.status == TrialStatus.INFRA_ERROR:
                     trial = _fresh_retry_trial(trial)
 
+                if trial.attempt:
+                    history = await asyncio.to_thread(self.store.attempts, trial.id)
+                    trial.previous_tokens = (
+                        sum(a.metrics.total_tokens for a in history)
+                        if len(history) == trial.attempt and all(a.metrics.usage_samples for a in history)
+                        else None
+                    )
                 updated = await execute_trial(
                     trial=trial,
                     target=target,

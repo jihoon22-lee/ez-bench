@@ -10,6 +10,7 @@ import sqlite3
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -182,6 +183,26 @@ def _hydrate_trial(row: sqlite3.Row, *, include_blobs: bool) -> TrialRecord:
     return trial
 
 
+def _reading(method):
+    """Keep SQLite connection close outside execute/fetch, including cancelled to_thread jobs."""
+
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        with self._read_conns_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed store.")
+            self._readers += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            with self._read_conns_lock:
+                self._readers -= 1
+                if not self._readers:
+                    self._read_conns_lock.notify_all()
+
+    return read
+
+
 class BenchStore:
     """Thread-safe SQLite WAL + JSONL store with separated readers and blob storage."""
 
@@ -189,7 +210,8 @@ class BenchStore:
         self.paths = paths
         self.paths.ensure_dirs()
         self._lock = threading.RLock()
-        self._read_conns_lock = threading.Lock()
+        self._read_conns_lock = threading.Condition()
+        self._readers = 0
         self._read_conns: list[sqlite3.Connection] = []
         self._local = threading.local()
         self._closed = False
@@ -304,6 +326,7 @@ class BenchStore:
     def close(self) -> None:
         with self._read_conns_lock:
             self._closed = True
+            self._read_conns_lock.wait_for(lambda: not self._readers)
             conns = list(self._read_conns)
             self._read_conns.clear()
         for conn in conns:
@@ -416,6 +439,7 @@ class BenchStore:
                 raise NotFoundError("Run not found")
         return RunRecord.model_validate_json(row["payload_json"])
 
+    @_reading
     def get_run(self, run_id: str) -> RunRecord | None:
         row = self._read_conn().execute("SELECT payload_json FROM runs WHERE id = ?", (run_id,)).fetchone()
         if row is None:
@@ -425,6 +449,7 @@ class BenchStore:
     def list_runs(self, limit: int = 50) -> list[RunRecord]:
         return self.search_runs(limit=limit)[0]
 
+    @_reading
     def search_runs(
         self, limit: int = 50, offset: int = 0, q: str = "", status: RunStatus | None = None
     ) -> tuple[list[RunRecord], int]:
@@ -579,6 +604,7 @@ class BenchStore:
                 (stage, stage_started_at, now, now, trial_id),
             )
 
+    @_reading
     def attempts(self, trial_id: str) -> list[TrialRecord]:
         rows = (
             self._read_conn()
@@ -651,6 +677,7 @@ class BenchStore:
                     blob_rows,
                 )
 
+    @_reading
     def get_trial(self, trial_id: str, *, include_blobs: bool = True) -> TrialRecord | None:
         conn = self._read_conn()
         if include_blobs:
@@ -669,6 +696,7 @@ class BenchStore:
             return None
         return _hydrate_trial(row, include_blobs=include_blobs)
 
+    @_reading
     def _query_trial_rows(
         self,
         run_id: str,
@@ -753,6 +781,7 @@ class BenchStore:
             out.append(item)
         return out
 
+    @_reading
     def recent_timings(self, target_id: str, model: str, profile: str, mode: str) -> dict[str, list[float]]:
         """Pool only comparable, original trials for the duration preview."""
         rows = (
@@ -926,6 +955,7 @@ class BenchStore:
             )
             return cur.rowcount
 
+    @_reading
     def list_events(
         self, run_id: str, *, after_seq: int = 0, limit: int = 200, tail: bool = False
     ) -> list[dict[str, Any]]:
@@ -1018,6 +1048,7 @@ class BenchStore:
                 except json.JSONDecodeError:
                     yield {"type": "raw", "text": redact_text(line)}
 
+    @_reading
     def prune_stale_locks(self) -> int:
         """Remove orphan .lock files for deleted runs without disturbing active locks."""
         existing = {r[0] for r in self._read_conn().execute("SELECT id FROM runs").fetchall()}
@@ -1034,6 +1065,7 @@ class BenchStore:
                 continue
         return removed
 
+    @_reading
     def mark_interrupted_runs_paused(self) -> int:
         """On server restart, convert stranded RUNNING runs/trials cleanly to PAUSED/PENDING."""
         count = 0

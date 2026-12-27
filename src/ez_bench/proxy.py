@@ -145,6 +145,9 @@ class ProxyTrialStats:
         return {
             "http_requests": self.http_requests,
             "measured_requests": self.successful_requests,
+            "request_ttft_ms": list(self.ttft_ms_samples)
+            if len(self.ttft_ms_samples) <= MAX_REQUEST_LOGS
+            else None,
             "ttft_samples": len(self.ttft_ms_samples),
             "successful_requests": self.successful_requests,
             "usage_samples": self.usage_samples,

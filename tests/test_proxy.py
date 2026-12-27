@@ -32,7 +32,7 @@ def _start_mock_upstream() -> tuple[str, uvicorn.Server, threading.Thread]:
 
             async def gen():
                 yield f"data: {json.dumps({'choices': [{'delta': {'content': 'hello'}}]})}\n\n".encode()
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.2)
                 yield (
                     f"data: {json.dumps({'usage': {'prompt_tokens': 500, 'completion_tokens': 60, 'prompt_tokens_details': {'cached_tokens': 120}}})}\n\n"
                 ).encode()

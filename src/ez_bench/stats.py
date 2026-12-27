@@ -170,6 +170,10 @@ def aggregate_cell(
     network = [t.metrics for t in finished]
     diagnostics = [t.diagnostics for t in finished if t.diagnostics]
     covered = len(diagnostics) == len(finished)
+    requests = [ms for m in measured for ms in (m.request_ttft_ms or [])]
+    failures = [t.metrics for t in efficient if t.status == TrialStatus.FAILED]
+    retried = [t for t in finished if t.attempt > 1]
+    cache_input = sum(m.input_tokens + m.cached_tokens + m.cache_write_tokens for m in usage)
     return CellStats(
         target_id=target_id,
         target_name=target_name,
@@ -222,8 +226,34 @@ def aggregate_cell(
         edit_calls=edits,
         tool_error_rate=round(sum(m.tool_errors for m in measured) / tools, 4) if tools else None,
         edit_error_rate=round(sum(m.edit_errors for m in measured) / edits, 4) if edits else None,
+        latency_samples=len(requests),
+        request_latency={
+            "mean": average(requests),
+            **{f"p{q}": round(percentile(requests, q), 2) for q in (50, 90, 95, 99)},
+        }
+        if requests
+        else None,
+        avg_setup_sec=average([m.setup_duration_sec for m in measured if m.setup_duration_sec is not None]),
+        avg_agent_sec=average([m.agent_duration_sec for m in measured if m.agent_duration_sec is not None]),
+        avg_verifier_sec=average(
+            [m.verifier_duration_sec for m in measured if m.verifier_duration_sec is not None]
+        ),
+        seconds_per_solved=round(sum(durations) / solved, 2)
+        if solved and len(durations) == len(measured)
+        else None,
+        failed_tokens=sum(m.total_tokens for m in failures)
+        if measured and all(m.usage_samples for m in failures)
+        else None,
+        previous_tokens=sum(t.previous_tokens or 0 for t in retried)
+        if retried and all(t.previous_tokens is not None for t in retried)
+        else None,
+        cache_read_ratio=round(sum(m.cached_tokens for m in usage) / cache_input, 4)
+        if cache_input and len(usage) == len(measured)
+        else None,
+        p10_tokens_per_sec=round(percentile(tps, 10), 2) if tps else None,
+        p50_tokens_per_sec=round(percentile(tps, 50), 2) if tps else None,
         total_cost_usd=round(sum(m.cost_usd for m in measured), 6)
-        if any(m.cost_usd > 0 for m in measured)
+        if measured and all(m.cost_known for m in measured)
         else None,
         failure_breakdown=dict(sorted(breakdown.items())),
         **{
