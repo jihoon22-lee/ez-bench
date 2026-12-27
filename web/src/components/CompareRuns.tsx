@@ -22,7 +22,8 @@ export function initialRuns(runs: RunRecord[]) {
   const seen = new Set<string>();
   const done = runs.filter((r) => {
     const origin = r.reanalysis_of || r.id;
-    if (r.status !== "completed" || seen.has(origin)) return false;
+    if (r.diagnostic_of || r.status !== "completed" || seen.has(origin))
+      return false;
     seen.add(origin);
     return true;
   });
@@ -33,9 +34,18 @@ export function initialRuns(runs: RunRecord[]) {
       .slice(1)
       .find(
         (r) =>
+          r.baseline &&
           r.execution_mode === first.execution_mode &&
           r.benchmarks.some((b) => first.benchmarks.includes(b)),
-      ) ?? done[1];
+      ) ??
+    done
+      .slice(1)
+      .find(
+        (r) =>
+          r.execution_mode === first.execution_mode &&
+          r.benchmarks.some((b) => first.benchmarks.includes(b)),
+      ) ??
+    done[1];
   return second ? [first.id, second.id] : [first.id];
 }
 const excluded: Record<string, string> = {
@@ -51,8 +61,49 @@ const diff = (value: number) =>
   (value > 0 ? "+" : "") + decimal(value * 100) + "%p";
 
 function Points({ data, common }: { data: CrossRun; common: boolean }) {
+  const [sort, setSort] = useState("");
+  const [onlyFull, setOnlyFull] = useState(false);
+  const getCell = (p: Observation) =>
+    common && p.common ? p.common : p.overall;
+  function score(p: Observation) {
+    const c = getCell(p);
+    if (sort === "quality")
+      return c.pass_rate == null ? Infinity : -c.pass_rate;
+    if (sort === "speed") return c.avg_duration_sec ?? Infinity;
+    if (sort === "tokens") return c.tokens_per_solved ?? Infinity;
+    return 0;
+  }
+  const rows = data.points
+    .filter(
+      (p) =>
+        !onlyFull ||
+        (getCell(p).evaluated_trials > 0 &&
+          getCell(p).complete_trials === getCell(p).evaluated_trials),
+    )
+    .sort((a, b) => score(a) - score(b));
   return (
     <Panel title={common ? "공통 과제 지표" : "전체 과제 지표"}>
+      <div className="row">
+        <select
+          value={sort}
+          aria-label="비교 결과 정렬"
+          onChange={(e) => setSort(e.target.value)}
+        >
+          <option value="">실행 순서</option>
+          <option value="quality">통과율 높은 순</option>
+          <option value="speed">평균 시간 짧은 순</option>
+          <option value="tokens">해결당 토큰 적은 순</option>
+        </select>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={onlyFull}
+            onChange={(e) => setOnlyFull(e.target.checked)}
+          />
+          완전 계측 행만
+        </label>
+      </div>
+      {!rows.length && <small>조건에 맞는 결과가 없습니다.</small>}
       <div className="table-wrap">
         <table>
           <thead>
@@ -71,7 +122,7 @@ function Points({ data, common }: { data: CrossRun; common: boolean }) {
             </tr>
           </thead>
           <tbody>
-            {data.points.map((p) => {
+            {rows.map((p) => {
               const cell = common && p.common ? p.common : p.overall;
               return (
                 <tr key={p.run_id + "/" + p.target_id}>
@@ -191,8 +242,9 @@ function Deltas({ data }: { data: CrossRun }) {
         </table>
       </div>
       <small>
-        각 시리즈의 첫 실행을 기준으로 과제별 평균 차이를 구합니다. 공통 과제가
-        하나면 구간을 표시하지 않습니다. 반복 실행은 McNemar 검정을 생략합니다.
+        고정한 기준 실행 또는 각 시리즈의 첫 실행을 기준으로 과제별 평균 차이를
+        구합니다. 공통 과제가 하나면 구간을 표시하지 않습니다. 반복 실행은
+        McNemar 검정을 생략합니다.
       </small>
     </Panel>
   );
@@ -610,14 +662,16 @@ function Selection({
 }
 export function CompareRuns({ params }: { params: URLSearchParams }) {
   const runs = useRuns({ limit: 100, status: "completed" });
-  if (runs.error) return <Alert>{runs.error.message}</Alert>;
-  if (!runs.data) return <Loading />;
+  const pinned = useRuns({ limit: 1, baseline: true, status: "completed" });
+  if (runs.error || pinned.error)
+    return <Alert>{(runs.error ?? pinned.error)?.message}</Alert>;
+  if (!runs.data || !pinned.data) return <Loading />;
   return (
     <Selection
       initial={
         params.has("run_id")
           ? [...new Set(params.getAll("run_id"))]
-          : initialRuns(runs.data.runs)
+          : initialRuns([...runs.data.runs, ...pinned.data.runs])
       }
       params={params}
     />

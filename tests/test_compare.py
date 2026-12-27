@@ -315,3 +315,23 @@ def test_paired_rates_distinguish_baseline_and_unavailable():
     assert pair.regression_rate == 1
     assert pair.recovery_rate == 0.6667
     assert pair.win_rate == 0.5
+
+
+def test_pinned_reference_and_annotation_persistence(store):
+    early, late = record("early"), record("late", day=2)
+    for r in (early, late):
+        store.create_run(r)
+        store.upsert_trial(sample(r.id, success=r is late))
+    store.annotate(early.id, baseline=True)
+    store.annotate(late.id, tags=["local", "local"], favorite=True, notes="first batch", baseline=True)
+    store.save_run(late)
+    assert not store.get_run("early").baseline
+    assert store.get_run("late").baseline
+    assert store.search_runs(q="first batch", tag="local", favorite=True)[1] == 1
+    assert store.search_runs(q="demo/model")[1] == 2
+    assert store.search_runs(q="2026-01-02")[1] == 1
+    result = compare_runs(store, ["early", "late"])
+    assert result.points[0].reference == "late"
+    assert result.points[0].delta.delta_pass_rate == -1
+    assert result.points[1].delta is None
+    assert store.progress("late")["total_tokens"] == 50

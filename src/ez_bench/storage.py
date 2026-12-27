@@ -393,8 +393,8 @@ class BenchStore:
         return run
 
     def save_run(self, run: RunRecord) -> RunRecord:
-        # The executor may hold a snapshot from before a concurrent rename.
-        # Change the name only through rename_run, never on a progress update.
+        # Execution updates can race user edits. Keep annotations in SQLite and
+        # copy back the latest values so the next event uses the edited record.
         run.notes = redact_text(run.notes)
         run.updated_at = utc_now_iso()
         payload = json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False)
@@ -404,7 +404,11 @@ class BenchStore:
                 UPDATE runs
                    SET status = ?,
                        preset = ?,
-                       payload_json = json_set(?, '$.name', name),
+                       payload_json = json_set(?, '$.name', name,
+                            '$.tags',json(coalesce(json_extract(payload_json,'$.tags'),'[]')),
+                            '$.favorite',coalesce(json_extract(payload_json,'$.favorite'),0),
+                            '$.baseline',coalesce(json_extract(payload_json,'$.baseline'),0),
+                            '$.notes',coalesce(json_extract(payload_json,'$.notes'),'')),
                        updated_at = ?,
                        execution_mode = ?,
                        profile_mode = ?,
@@ -412,7 +416,10 @@ class BenchStore:
                        reanalysis_of = ?,
                        finished_at = ?
                  WHERE id = ?
-             RETURNING name
+             RETURNING name,json_extract(payload_json,'$.tags') AS tags,
+                       json_extract(payload_json,'$.favorite') AS favorite,
+                       json_extract(payload_json,'$.baseline') AS baseline,
+                       json_extract(payload_json,'$.notes') AS notes
                 """,
                 (
                     run.status.value,
@@ -429,28 +436,61 @@ class BenchStore:
             ).fetchone()
         if row is not None:
             run.name = row["name"]
+            run.tags = json.loads(row["tags"])
+            run.favorite = bool(row["favorite"])
+            run.baseline = bool(row["baseline"])
+            run.notes = row["notes"]
         return run
 
     def rename_run(self, run_id: str, name: str) -> RunRecord:
-        name = redact_text(name.strip())
-        if not 1 <= len(name) <= 160:
-            raise BadRequestError("실행 이름은 1~160자로 입력하세요.")
-        now = utc_now_iso()
-        with self._write_tx() as conn:
-            row = conn.execute(
-                """
-                UPDATE runs
-                   SET name = ?,
-                       updated_at = ?,
-                       payload_json = json_set(payload_json, '$.name', ?, '$.updated_at', ?)
-                 WHERE id = ?
-             RETURNING payload_json
-                """,
-                (name, now, name, now, run_id),
-            ).fetchone()
-            if row is None:
+        return self.annotate(run_id, name=name)
+
+    def annotate(
+        self,
+        run_id: str,
+        *,
+        name: str | None = None,
+        tags: list[str] | None = None,
+        favorite: bool | None = None,
+        baseline: bool | None = None,
+        notes: str | None = None,
+    ) -> RunRecord:
+        with self._write_tx() as db:
+            row = db.execute("SELECT payload_json FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not row:
                 raise NotFoundError("Run not found")
-        return RunRecord.model_validate_json(row["payload_json"])
+            run = RunRecord.model_validate_json(row[0])
+            if name is not None:
+                run.name = redact_text(name.strip())
+                if not 1 <= len(run.name) <= 160:
+                    raise BadRequestError("실행 이름은 1~160자로 입력하세요.")
+            if tags is not None:
+                run.tags = list(dict.fromkeys(redact_text(t.strip()) for t in tags if t.strip()))
+                if len(run.tags) > 20 or any(len(t) > 40 for t in run.tags):
+                    raise BadRequestError("태그는 40자 이내로 최대 20개까지 지정할 수 있습니다.")
+            if favorite is not None:
+                run.favorite = favorite
+            if notes is not None:
+                run.notes = redact_text(notes.strip())
+            if baseline is not None:
+                if baseline:
+                    if run.status != RunStatus.COMPLETED or run.reanalysis_of or run.diagnostic_of:
+                        raise ConflictError("완료된 원본 실행만 기준으로 설정할 수 있습니다.")
+                    db.execute(
+                        "UPDATE runs SET payload_json=json_set(payload_json,'$.baseline',0) WHERE json_extract(payload_json,'$.baseline')=1"
+                    )
+                run.baseline = baseline
+            run.updated_at = utc_now_iso()
+            db.execute(
+                "UPDATE runs SET name=?,updated_at=?,payload_json=? WHERE id=?",
+                (
+                    run.name,
+                    run.updated_at,
+                    json.dumps(redact_obj(run.model_dump(mode="json")), ensure_ascii=False),
+                    run_id,
+                ),
+            )
+        return run
 
     @_reading
     def completed_revision(self, run_ids: list[str]) -> tuple | None:
@@ -479,66 +519,51 @@ class BenchStore:
 
     @_reading
     def search_runs(
-        self, limit: int = 50, offset: int = 0, q: str = "", status: RunStatus | None = None
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        q: str = "",
+        status: RunStatus | None = None,
+        *,
+        favorite: bool = False,
+        baseline: bool = False,
+        tag: str = "",
+        family: str = "",
     ) -> tuple[list[RunRecord], int]:
         conn = self._read_conn()
-        q_clean = q.strip()
-        if status and q_clean:
-            params: tuple[Any, ...] = (status.value, q_clean)
-            count = conn.execute(
-                """
-                SELECT count(*) FROM runs
-                 WHERE status = ?
-                   AND instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
-                       coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
-                       coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0
-                """,
-                params,
-            ).fetchone()[0]
-            rows = conn.execute(
-                """
-                SELECT payload_json FROM runs
-                 WHERE status = ?
-                   AND instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
-                       coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
-                       coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0
-                 ORDER BY created_at DESC, id LIMIT ? OFFSET ?
-                """,
-                (*params, limit, offset),
-            ).fetchall()
-        elif status:
-            count = conn.execute("SELECT count(*) FROM runs WHERE status = ?", (status.value,)).fetchone()[0]
-            rows = conn.execute(
-                "SELECT payload_json FROM runs WHERE status = ? ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
-                (status.value, limit, offset),
-            ).fetchall()
-        elif q_clean:
-            count = conn.execute(
-                """
-                SELECT count(*) FROM runs
-                 WHERE instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
-                       coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
-                       coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0
-                """,
-                (q_clean,),
-            ).fetchone()[0]
-            rows = conn.execute(
-                """
-                SELECT payload_json FROM runs
-                 WHERE instr(lower(name || ' ' || id || ' ' || preset || ' ' ||
-                       coalesce(json_extract(payload_json,'$.benchmarks'), '') || ' ' ||
-                       coalesce(json_extract(payload_json,'$.target_ids'), '')), lower(?)) > 0
-                 ORDER BY created_at DESC, id LIMIT ? OFFSET ?
-                """,
-                (q_clean, limit, offset),
-            ).fetchall()
-        else:
-            count = conn.execute("SELECT count(*) FROM runs").fetchone()[0]
-            rows = conn.execute(
-                "SELECT payload_json FROM runs ORDER BY created_at DESC, id LIMIT ? OFFSET ?",
-                (limit, offset),
-            ).fetchall()
-        return [RunRecord.model_validate_json(r["payload_json"]) for r in rows], count
+        conditions = []
+        args = []
+        if status:
+            conditions.append("status=?")
+            args.append(status.value)
+        if favorite:
+            conditions.append("json_extract(payload_json,'$.favorite')=1")
+        if baseline:
+            conditions.append("json_extract(payload_json,'$.baseline')=1")
+        if tag:
+            conditions.append("EXISTS(SELECT 1 FROM json_each(payload_json,'$.tags') WHERE value=?)")
+            args.append(tag)
+        if family:
+            conditions.append(
+                "(id=? OR json_extract(payload_json,'$.source_run_id')=? OR json_extract(payload_json,'$.diagnostic_of')=? OR reanalysis_of=?)"
+            )
+            args.extend([family] * 4)
+        if q.strip():
+            conditions.append("""(instr(lower(name||' '||id||' '||preset||' '||substr(created_at,1,10)||' '||
+             coalesce(json_extract(payload_json,'$.benchmarks'),'')||' '||coalesce(json_extract(payload_json,'$.target_ids'),'')||' '||
+             coalesce(json_extract(payload_json,'$.notes'),'')||' '||coalesce(json_extract(payload_json,'$.tags'),'')),lower(?))>0
+             OR EXISTS (SELECT 1 FROM json_each(runs.payload_json,'$.targets_snapshot') t WHERE
+             instr(lower(coalesce(json_extract(t.value,'$.model'),'')||' '||coalesce(json_extract(t.value,'$.harness'),'')||' '||
+             coalesce(json_extract(t.value,'$.provider_version'),'')),lower(?))>0)
+             OR EXISTS (SELECT 1 FROM trials t WHERE t.run_id=runs.id AND instr(lower(t.harness_version),lower(?))>0))""")
+            args.extend([q.strip()] * 3)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        count = conn.execute("SELECT count(*) FROM runs" + where, args).fetchone()[0]
+        rows = conn.execute(
+            "SELECT payload_json FROM runs" + where + " ORDER BY created_at DESC,id LIMIT ? OFFSET ?",
+            (*args, limit, offset),
+        ).fetchall()
+        return [RunRecord.model_validate_json(row[0]) for row in rows], count
 
     def delete_finished_run(self, run_id: str) -> bool:
         with self.run_lock(run_id):
@@ -908,6 +933,52 @@ class BenchStore:
             item.pop("last_output", None)
             out.append(item)
         return out
+
+    @_reading
+    def progress(self, run_id: str) -> dict:
+        db = self._read_conn()
+        row = db.execute(
+            """
+            SELECT count(*) AS finished,
+              sum(CASE WHEN json_extract(payload_json,'$.metrics.usage_samples')>0 THEN json_extract(payload_json,'$.metrics.total_tokens') END) AS total_tokens,
+              sum(json_extract(payload_json,'$.metrics.usage_samples')>0) AS usage_trials,
+              sum(max(attempts-1,0)) AS retries
+            FROM (SELECT payload_json, json_extract(payload_json,'$.attempt') AS attempts FROM trials WHERE run_id=? AND status IN ('passed','failed','infra_error'))
+            """,
+            (run_id,),
+        ).fetchone()
+        result = dict(row)
+        result["retries"] = result["retries"] or 0
+        result["usage_trials"] = result["usage_trials"] or 0
+        result["active"] = [
+            r[0] for r in db.execute("SELECT id FROM trials WHERE run_id=? AND status='running'", (run_id,))
+        ]
+        return result
+
+    @_reading
+    def recent_usage(
+        self, target_id: str, model: str, profile: str, mode: str, thinking: str | None
+    ) -> dict[str, list[int]]:
+        rows = self._read_conn().execute(
+            """
+            SELECT t.benchmark_id,json_extract(t.payload_json,'$.metrics.total_tokens')
+            FROM trials t JOIN runs r ON r.id=t.run_id
+            WHERE t.target_id=? AND t.model=? AND t.status IN ('passed','failed')
+            AND r.profile_mode=? AND r.execution_mode=? AND r.reanalysis_of IS NULL
+            AND json_extract(r.payload_json,'$.diagnostic_of') IS NULL
+            AND json_extract(t.payload_json,'$.metrics.usage_samples')>0
+            AND EXISTS (SELECT 1 FROM json_each(r.payload_json,'$.targets_snapshot') s
+                 WHERE json_extract(s.value,'$.id')=t.target_id
+                 AND coalesce(json_extract(s.value,'$.thinking_level'),json_extract(r.payload_json,'$.thinking_level')) IS ?)
+            ORDER BY t.updated_at DESC LIMIT 500
+        """,
+            (target_id, model, profile, mode, thinking),
+        )
+        samples = {}
+        for bid, total in rows:
+            if total is not None:
+                samples.setdefault(bid, []).append(total)
+        return samples
 
     @_reading
     def recent_timings(self, target_id: str, model: str, profile: str, mode: str) -> dict[str, list[float]]:

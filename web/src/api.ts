@@ -163,8 +163,22 @@ export const api = {
     }),
   create: (data: object) => post<{ run: RunRecord }>("/runs", data, 30_000),
   remove: (id: string) => request(runPath(id), { method: "DELETE" }),
-  rename: (id: string, name: string) =>
-    request(runPath(id), { method: "PATCH", body: JSON.stringify({ name }) }),
+  progress: (id: string) =>
+    request<{
+      total_tokens: number | null;
+      usage_trials: number;
+      finished: number;
+      retries: number;
+      inflight: Record<
+        string,
+        { http_requests: number; total_tokens: number; usage_samples: number }
+      >;
+    }>(runPath(id) + "/progress"),
+  rename: (id: string, name: string, fields: object = {}) =>
+    request(runPath(id), {
+      method: "PATCH",
+      body: JSON.stringify({ name, ...fields }),
+    }),
   control: (id: string, action: string) =>
     post<{ run?: RunRecord; run_id?: string; reset_count?: number }>(
       runPath(id) + "/" + action,

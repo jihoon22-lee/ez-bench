@@ -1179,6 +1179,13 @@ tr:hover td {
   width: 240px;
   max-width: 100%;
 }
+.run-filters {
+  margin-block: 6px 12px;
+}
+.run-filters > input {
+  width: min(100%, 240px);
+  flex: 0 1 240px;
+}
 .trial-filters {
   margin-bottom: 14px;
 }

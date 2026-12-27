@@ -147,6 +147,20 @@ class RunScheduler:
                 self._proxy.start()
             return self._proxy
 
+    def live_progress(self, run_id: str) -> dict:
+        data = self.store.progress(run_id)
+        proxy = self._proxy
+        data["inflight"] = {}
+        for tid in data.pop("active"):
+            if not proxy:
+                continue
+            stats = proxy.get_trial_stats(tid)
+            if stats.get("http_requests"):
+                data["inflight"][tid] = {
+                    k: stats[k] for k in ("total_tokens", "http_requests", "usage_samples", "http_retries")
+                }
+        return data
+
     def shutdown(self) -> None:
         with self._state_lock:
             for task in list(self._tasks.values()):
@@ -362,6 +376,9 @@ class RunScheduler:
             "targets": target_rows,
             "total_trials": len(tasks) * len(selected) * repeats,
             "agent_budget_sec": seconds * len(selected),
+            "estimated_tokens": sum(r["estimated_tokens"] for r in target_rows)
+            if all(r["estimated_tokens"] is not None for r in target_rows)
+            else None,
             "host_slots": HOST_SLOTS,
             "estimated_duration_sec": max(
                 max(estimates),
@@ -407,6 +424,15 @@ class RunScheduler:
         concurrency = min(guard.default_concurrency, target.concurrency)
         measured = self.store.recent_timings(target.id, target.model, req.profile_mode, req.execution_mode)
         estimate = _estimate_duration(measured, tasks, repeats, concurrency)
+        usage = self.store.recent_usage(
+            target.id, target.model, req.profile_mode, req.execution_mode, target.thinking_level
+        )
+        totals = {bid: median(values) for bid, values in usage.items() if len(values) >= 3}
+        predicted = (
+            round(sum(totals[t["benchmark_id"]] for t in tasks) * repeats)
+            if all(t["benchmark_id"] in totals for t in tasks)
+            else None
+        )
         if req.execution_mode == ExecutionMode.HARBOR_OFFLINE and (
             not guard.use_metering_proxy or not target.proxy_ready
         ):
@@ -422,6 +448,7 @@ class RunScheduler:
                 "concurrency": concurrency,
                 "proxy_ready": target.proxy_ready,
                 "estimated_duration_sec": estimate,
+                "estimated_tokens": predicted,
                 "provider_version": target.provider_version,
                 "adapter_snapshot": target.adapter_snapshot.model_dump(mode="json")
                 if target.adapter_snapshot
@@ -934,6 +961,8 @@ class RunScheduler:
                 id=rid,
                 name=f"{original.name} · 실패 재평가",
                 diagnostic_of=original.id,
+                baseline=False,
+                favorite=False,
                 versions=versions(),
                 status=RunStatus.QUEUED,
                 created_at=utc_now_iso(),

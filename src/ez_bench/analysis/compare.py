@@ -278,9 +278,12 @@ def compare_runs(
         warnings.append("비교 가능한 공통 과제가 없어 각 실행의 전체 수치만 표시합니다.")
     if not picks and len({frozenset(g.target.id for g in groups if g.run.id == rid) for rid in runs}) > 1:
         warnings.append("실행마다 타깃 구성이 다릅니다. 서로 다른 타깃 ID는 직접 선택해서 비교하세요.")
+    pinned = next((g.run for g in groups if g.run.baseline), None)
+    if pinned:
+        warnings.append("고정한 기준 실행과 비교합니다. 기준 실행이 없는 시리즈는 첫 실행을 사용합니다.")
     baseline = {}
     points = []
-    for group in groups:
+    for group in sorted(groups, key=lambda g: bool(pinned and g.run.id != pinned.id)):
         r, t = group.run, group.target
         samples = [tr for tr in group.trials if task_key(tr) in common]
         limits = [tr.effective_timeout_sec for tr in group.trials if tr.effective_timeout_sec is not None]
@@ -328,6 +331,7 @@ def compare_runs(
             else:
                 baseline[point.series] = point, outcomes(samples)
         points.append(point)
+    points.sort(key=lambda p: p.position)
     correct_multiple_tests([p.delta for p in points if p.delta])
     return RunComparison(
         balanced_tasks=len(full),

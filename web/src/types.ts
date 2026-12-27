@@ -126,6 +126,9 @@ export interface RunRecipe {
 }
 
 export interface RunRecord {
+  favorite?: boolean;
+  tags?: string[];
+  baseline?: boolean;
   source_run_id?: string | null;
   metrics_version: number;
   reanalysis_of: string | null;
@@ -532,6 +535,8 @@ export interface RunPreview {
   total_trials: number;
   estimated_duration_sec: number | null;
   agent_budget_sec: number;
+  host_slots: number;
+  estimated_tokens: number | null;
 }
 export interface Preflight {
   total: number;
@@ -550,6 +555,10 @@ export interface TrialTrace extends TaskCompareEntry {
   next_offset: number | null;
 }
 export interface RunQuery {
+  favorite?: boolean;
+  baseline?: boolean;
+  family?: string;
+  tag?: string;
   q?: string;
   status?: RunStatus | "";
   limit?: number;

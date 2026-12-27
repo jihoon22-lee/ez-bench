@@ -431,6 +431,9 @@ class RunRecord(BaseModel):
     reanalysis_of: str | None = None
     source_run_id: str | None = None
     diagnostic_of: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    favorite: bool = False
+    baseline: bool = False
     seed: int | None = None
     versions: dict[str, str] | None = None
     environment_notes: str = ""

@@ -177,6 +177,7 @@ NUMERIC_METRICS = frozenset(
         "p50_tokens_per_sec",
         "failed_tokens",
         "previous_tokens",
+        "estimated_tokens",
         "avg_total_tokens",
         "avg_input_tokens",
         "avg_output_tokens",

@@ -790,6 +790,37 @@ test("다중 강도 템플릿과 원본 과제 복제", async ({ page }, info) =
     await capture(page, "clone");
   } finally {
     expect((await page.request.delete("/api/runs/" + runId)).ok()).toBe(true);
-    expect((await page.request.delete("/api/templates/" + encodeURIComponent(title))).ok()).toBe(true);
+    expect(
+      (
+        await page.request.delete("/api/templates/" + encodeURIComponent(title))
+      ).ok(),
+    ).toBe(true);
   }
+});
+
+test("즐겨찾기와 기준, 태그 필터를 실행 기록에 반영", async ({ page }) => {
+  await page.goto("/#/runs");
+  await page.getByLabel("실행 검색").fill("코드 편집 성능 비교");
+  await expect(page.locator(".run-row")).toHaveCount(1);
+  const edit = page.getByRole("button", {
+    name: "코드 편집 성능 비교 이름 수정",
+  });
+  await edit.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("태그").fill("workstation, cli");
+  await dialog.getByLabel("즐겨찾기").check();
+  await dialog.getByLabel("비교 기준으로 고정").check();
+  await capture(page, "organize-run");
+  await dialog.getByRole("button", { name: "저장" }).click();
+  await page.getByLabel("즐겨찾기만").check();
+  await page.getByLabel("태그 필터").fill("workstation");
+  await expect(page.locator(".run-row")).toContainText("#workstation");
+  await expect(page.locator(".run-row")).toContainText("기준");
+  await capture(page, "favorites");
+  await edit.click();
+  await dialog.getByLabel("태그").clear();
+  await dialog.getByLabel("즐겨찾기").uncheck();
+  await dialog.getByLabel("비교 기준으로 고정").uncheck();
+  await dialog.getByRole("button", { name: "저장" }).click();
+  await expect(page.locator(".run-row")).toHaveCount(0);
 });
