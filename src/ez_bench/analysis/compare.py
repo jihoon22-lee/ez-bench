@@ -14,7 +14,16 @@ from ez_bench.models import (
     TargetSpec,
     TrialRecord,
 )
-from ez_bench.stats import TaskKey, aggregate_cell, is_evaluated, outcomes, paired_result, task_key
+from ez_bench.stats import (
+    TaskKey,
+    aggregate_cell,
+    complete_outcomes,
+    correct_multiple_tests,
+    is_evaluated,
+    outcomes,
+    paired_result,
+    task_key,
+)
 from ez_bench.storage import BenchStore
 
 
@@ -55,6 +64,8 @@ class Observation(BaseModel):
 class RunComparison(BaseModel):
     run_ids: list[str]
     benchmark_id: str
+    balanced_tasks: int = 0
+    require_complete: bool = False
     common_tasks: int
     union_tasks: int
     exclusions: dict[str, int]
@@ -77,6 +88,7 @@ class _Group:
             benchmark_id=scope,
             trials=rows,
             strict_metering=self.run.guardrails.strict_metering,
+            repeats=self.run.repeats,
         )
 
 
@@ -195,13 +207,17 @@ def _changed(points: list[Observation], groups: list[_Group], common: set[TaskKe
             changes.append("어댑터 옵션")
     budgets = defaultdict(set)
     images = defaultdict(set)
+    resources = defaultdict(set)
     for point, group in zip(points, groups, strict=True):
         for t in group.trials:
             if task_key(t) in common:
                 budgets[point.series, task_key(t)].add(t.effective_timeout_sec)
-                images[point.series, task_key(t)].add(t.image_digest)
+                images[point.series, task_key(t)].add(t.observed_image or t.image_digest)
+                resources[point.series, task_key(t)].add((t.cpu_limit, t.memory_limit_bytes))
     if any(len(v) > 1 for v in budgets.values()):
         changes.append("과제별 시간 한도")
+    if any(len(v) > 1 for v in resources.values()):
+        changes.append("컨테이너 CPU·메모리 제한")
     if any(len(v) > 1 for v in images.values()):
         changes.append("이미지 지문")
     return list(dict.fromkeys(changes))
@@ -213,6 +229,7 @@ def compare_runs(
     target_ids: list[str] | None = None,
     benchmark_id: str | None = None,
     picks: list[str] | None = None,
+    require_complete: bool = False,
 ) -> RunComparison:
     """Show all aggregates, then pair only evaluated tasks with a matching digest."""
     scope = benchmark_id or "ALL"
@@ -245,6 +262,16 @@ def compare_runs(
         warnings.append("데이터셋 버전 미기록 과제는 내용 지문으로 일치 여부를 확인합니다.")
     if any(not g.target.binary_digest or not g.target.config_digest for g in groups):
         warnings.append("실행 파일 또는 설정 지문을 확인할 수 없는 타깃이 있습니다.")
+    full = set(common)
+    if len({g.run.repeats for g in groups}) > 1:
+        full.clear()
+    for g in groups:
+        full.intersection_update(complete_outcomes(g.trials, g.run.repeats))
+    if full != common:
+        warnings.append(f"반복 횟수 또는 유효 표본이 다릅니다. 동일 반복 충족 {len(full)}/{len(common)}개")
+        if require_complete:
+            exclusions["incomplete_repeats"] = len(common) - len(full)
+            common = full
     if 0 < len(common) < 5:
         warnings.append("공통 과제 표본이 작아 관측한 차이를 일반화하기 어렵습니다.")
     if not common:
@@ -301,7 +328,10 @@ def compare_runs(
             else:
                 baseline[point.series] = point, outcomes(samples)
         points.append(point)
+    correct_multiple_tests([p.delta for p in points if p.delta])
     return RunComparison(
+        balanced_tasks=len(full),
+        require_complete=require_complete,
         run_ids=list(runs),
         benchmark_id=scope,
         common_tasks=len(common),

@@ -44,6 +44,8 @@ const excluded: Record<string, string> = {
   data_mismatch: "과제 내용·버전 불일치",
   mixed_execution: "실행 방식 혼합",
   same_origin: "원본 중복",
+  diagnostic: "실패 재평가",
+  incomplete_repeats: "반복 미충족",
 };
 const diff = (value: number) =>
   (value > 0 ? "+" : "") + decimal(value * 100) + "%p";
@@ -130,6 +132,8 @@ function Deltas({ data }: { data: CrossRun }) {
               <th>과제 평균 차이</th>
               <th>부트스트랩 95% CI</th>
               <th>McNemar p</th>
+              <th>Holm p</th>
+              <th>개선 / 하락</th>
             </tr>
           </thead>
           <tbody>
@@ -162,6 +166,24 @@ function Deltas({ data }: { data: CrossRun }) {
                       : diff(d.delta_ci_low) + " ~ " + diff(d.delta_ci_high)}
                   </td>
                   <td>{decimal(d.mcnemar_p_value, 5)}</td>
+                  <td>{decimal(d.holm_p_value, 5)}</td>
+                  <td>
+                    <details>
+                      <summary>
+                        {d.improved.length} / {d.regressed.length}
+                      </summary>
+                      {["개선", "하락"].map((label, i) => (
+                        <div key={label}>
+                          <strong>{label}</strong>
+                          {(i ? d.regressed : d.improved).map(([b, t]) => (
+                            <small key={b + "/" + t}>
+                              {b} · {t}
+                            </small>
+                          ))}
+                        </div>
+                      ))}
+                    </details>
+                  </td>
                 </tr>
               );
             })}
@@ -367,6 +389,9 @@ function Selection({
   );
   const [mode, setMode] = useState(params.has("pick") ? "pick" : "all");
   const [bid, setBid] = useState(params.get("benchmark_id") || "");
+  const [complete, setComplete] = useState(
+    params.get("require_complete") === "true",
+  );
   const [common, setCommon] = useState(params.get("common") !== "false");
   const [search, setSearch] = useState("");
   const q = useDebounce(search);
@@ -387,7 +412,13 @@ function Selection({
     mode === "pick"
       ? chosen.map((r) => r.id + ":" + (picks[r.id] || r.target_ids[0]))
       : [];
-  const request = { run_id: selected, pick, benchmark_id: bid, common };
+  const request = {
+    run_id: selected,
+    pick,
+    benchmark_id: bid,
+    common,
+    require_complete: complete,
+  };
   const query = qs(request);
   const ready = selected.length >= 2 && selected.length === chosen.length;
   const comparison = useQuery({
@@ -555,7 +586,24 @@ function Selection({
       ) : null}
       {ready && <Alert>{comparison.error?.message}</Alert>}
       {ready && comparison.data && (
-        <Result data={comparison.data} common={common} setCommon={setCommon} />
+        <>
+          <label className="row">
+            <input
+              type="checkbox"
+              checked={complete}
+              onChange={(e) => {
+                setComplete(e.target.checked);
+                setCommon(true);
+              }}
+            />{" "}
+            동일 반복 충족 과제만 비교 · {comparison.data.balanced_tasks}개
+          </label>
+          <Result
+            data={comparison.data}
+            common={common}
+            setCommon={setCommon}
+          />
+        </>
       )}
     </>
   );

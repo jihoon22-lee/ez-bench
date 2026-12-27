@@ -22,7 +22,9 @@ async def engine():
 def plan(scheduler):
     targets = [TargetSpec(id=h, name=h, harness=h, model="fixture/M") for h in ("pi", "omp", "opencode")]
     return scheduler.create_run(
-        RunCreateRequest(target_ids=[t.id for t in targets], preset="balanced", repeats=1, execution_mode="mock"),
+        RunCreateRequest(
+            target_ids=[t.id for t in targets], preset="balanced", repeats=1, execution_mode="mock"
+        ),
         targets,
     )
 
@@ -80,3 +82,15 @@ async def test_failed_insert_rolls_back_run(engine, monkeypatch):
     with pytest.raises(OSError):
         plan(scheduler)
     assert not store.list_runs()
+
+
+async def test_manifest_order_and_evidence(engine):
+    from ez_bench.execution.manifest import manifest
+
+    scheduler, store = engine
+    run = plan(scheduler)
+    data = manifest(run, store.list_trials(run.id))
+    assert data["seed"] == 42 and data["versions"]["harbor"] == "0.31.0"
+    assert [x["plan_index"] for x in data["trials"]] == list(range(run.total_trials))
+    assert "executable" not in data["targets"][0]
+    assert all(x["observed_image"] is None for x in data["trials"])

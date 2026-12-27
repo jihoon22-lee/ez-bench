@@ -140,8 +140,8 @@ PRESET_DEFINITIONS: tuple[PresetSpec, ...] = (
     ),
     PresetSpec(
         id="precision",
-        name="Precision (정밀 검증 · 6대 벤치 층화)",
-        description="6대 벤치마크에서 층화 추출한 ~120문제로 모델 × 하네스 종합 실력을 95% 신뢰구간과 짝비교로 측정합니다.",
+        name="Precision (정밀 검증 · 7종 벤치 층화)",
+        description="7종 벤치마크에서 층화 추출한 ~120문제로 모델 × 하네스 종합 실력을 95% 신뢰구간과 짝비교로 측정합니다.",
         benchmarks=[
             "terminal-bench",
             "aider-polyglot",
@@ -166,8 +166,8 @@ PRESET_DEFINITIONS: tuple[PresetSpec, ...] = (
     ),
     PresetSpec(
         id="deep",
-        name="Deep (초정밀 빡센 검증 · 3회 반복)",
-        description="대형/전수 셋 ~480문제를 3회 반복(mean@3·분산·McNemar 유의성 검정)하는 야간·주말 배치 검증입니다.",
+        name="Deep (대규모 반복 검증 · 3회 반복)",
+        description="대형/전수 셋 ~480문제를 3회 반복(pass@3·반복 일관성·과제별 짝비교)하는 야간·주말 배치 검증입니다.",
         benchmarks=[
             "terminal-bench",
             "aider-polyglot",
@@ -188,7 +188,7 @@ PRESET_DEFINITIONS: tuple[PresetSpec, ...] = (
         },
         repeats=3,
         target_total_tasks=480,
-        recommended_use="최종 사내 모델 선정 및 통계적 유의성 확정",
+        recommended_use="반복 측정과 변동성 확인",
     ),
     PresetSpec(
         id="custom",

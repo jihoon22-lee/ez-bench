@@ -402,6 +402,16 @@ function RunSettings({ run }: { run: RunRecord }) {
       <Panel title="실행 설정">
         <div className="form-row">
           <dl>
+            <dt>재현 명세</dt>
+            <dd>
+              <a
+                className="btn"
+                href={"/api" + runPath(run.id) + "/manifest"}
+                download={run.id + ".json"}
+              >
+                JSON 저장
+              </a>
+            </dd>
             <dt>실행 ID</dt>
             <dd>{run.id}</dd>
             <dt>프리셋</dt>

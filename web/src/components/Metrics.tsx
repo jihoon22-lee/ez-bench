@@ -7,6 +7,7 @@ import { decimal, duration, pct } from "../lib";
 import { Alert, Empty, Harness, Loading, Panel } from "./UI";
 
 export function Metrics({ run }: { run: RunRecord }) {
+  const [balanced, setBalanced] = useState(false);
   const [bid, setBid] = useState(
     run.benchmarks.length === 1 ? run.benchmarks[0] : "ALL",
   );
@@ -19,7 +20,9 @@ export function Metrics({ run }: { run: RunRecord }) {
     bid === "ALL"
       ? matrix.overall_by_target
       : matrix.cells.filter((c) => c.benchmark_id === bid);
-  const pairs = matrix.pairwise.filter((p) => p.benchmark_id === bid);
+  const pairs = (balanced ? matrix.balanced_pairwise : matrix.pairwise).filter(
+    (p) => p.benchmark_id === bid,
+  );
   const name = (target: string) =>
     cells.find((c) => c.target_id === target)?.target_name ?? target;
   return (
@@ -61,6 +64,10 @@ export function Metrics({ run }: { run: RunRecord }) {
                 <th>편집 오류율</th>
                 <th>mean@k</th>
                 <th>pass@1</th>
+                <th>반복 충족 / 유효 과제</th>
+                <th>pass@{run.repeats}</th>
+                <th>pass^{run.repeats}</th>
+                <th>일관성</th>
                 <th>시간 p50 / p95</th>
                 <th>TTFT p50 / p95</th>
               </tr>
@@ -103,6 +110,12 @@ export function Metrics({ run }: { run: RunRecord }) {
                   <td>{pct(c.mean_at_k)}</td>
                   <td>{pct(c.pass_at_1)}</td>
                   <td>
+                    {c.complete_tasks} / {c.evaluated_tasks}
+                  </td>
+                  <td>{pct(c.pass_at_k)}</td>
+                  <td>{pct(c.pass_all_k)}</td>
+                  <td>{pct(c.consistency)}</td>
+                  <td>
                     {decimal(c.p50_duration_sec)} /{" "}
                     {decimal(c.p95_duration_sec)}
                   </td>
@@ -116,7 +129,9 @@ export function Metrics({ run }: { run: RunRecord }) {
         </div>
         <small>
           인프라 오류는 통과율에서 제외합니다. — 는 미수집 또는 계산 불가입니다.
-          반복 실행의 Wilson 구간은 개별 트라이얼 기준입니다.
+          반복 실행의 Wilson 구간은 개별 트라이얼 기준입니다. 반복 충족 과제에서
+          pass@k는 한 번 이상, pass^k는 매번 통과한 비율입니다. 일관성은 모두
+          성공하거나 모두 실패한 비율입니다.
         </small>
       </Panel>
       <div className="plots">
@@ -129,6 +144,16 @@ export function Metrics({ run }: { run: RunRecord }) {
       <CoverageTable cells={cells} strict={run.guardrails.strict_metering} />
       {cells.length > 1 && (
         <Panel title="같은 과제에서의 차이">
+          {run.repeats > 1 && (
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={balanced}
+                onChange={(e) => setBalanced(e.target.checked)}
+              />{" "}
+              양쪽 모두 {run.repeats}회 평가한 과제만 비교
+            </label>
+          )}
           {pairs.length ? (
             <div className="table-wrap">
               <table>
@@ -143,6 +168,8 @@ export function Metrics({ run }: { run: RunRecord }) {
                     <th>A만 통과</th>
                     <th>B만 통과</th>
                     <th>McNemar p</th>
+                    <th>Holm p</th>
+                    <th>A 우세 / 열세</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -167,6 +194,10 @@ export function Metrics({ run }: { run: RunRecord }) {
                       <td>{p.a_only_pass ?? "—"}</td>
                       <td>{p.b_only_pass ?? "—"}</td>
                       <td>{decimal(p.mcnemar_p_value, 5)}</td>
+                      <td>{decimal(p.holm_p_value, 5)}</td>
+                      <td>
+                        {p.improved.length} / {p.regressed.length}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

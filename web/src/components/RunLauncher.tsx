@@ -278,6 +278,8 @@ function Launcher({
     params.get("benchmark") ? "custom" : "sanity",
   );
   const [bids, setBids] = useState<string[]>(params.getAll("benchmark"));
+  const [seed, setSeed] = useState(42);
+  const [environmentNotes, setEnvironmentNotes] = useState("");
   const [repeats, setRepeats] = useState(1);
   const [limit, setLimit] = useState("");
   const [ids, setIds] = useState("");
@@ -333,6 +335,8 @@ function Launcher({
     task_ids: list(ids),
     max_tasks_per_benchmark: limit ? Number(limit) : null,
     repeats,
+    seed,
+    environment_notes: environmentNotes,
     guardrails: {
       timeout_policy: policy,
       task_timeout_sec: seconds,
@@ -634,6 +638,27 @@ function Launcher({
             </div>
           </Panel>
           <Panel title="실행 한도와 계측">
+            <div className="form-row">
+              <label>
+                샘플링 시드
+                <input
+                  type="number"
+                  min={0}
+                  max={2147483647}
+                  value={seed}
+                  onChange={(e) => setSeed(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                실험 환경 메모
+                <input
+                  value={environmentNotes}
+                  maxLength={1000}
+                  placeholder="서빙 엔진, 양자화, GPU 등"
+                  onChange={(e) => setEnvironmentNotes(e.target.value)}
+                />
+              </label>
+            </div>
             <div className="stack">
               <div className="form-row">
                 <label>

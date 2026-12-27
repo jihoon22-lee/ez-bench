@@ -250,6 +250,12 @@ export interface CellStats {
   wilson_low: number | null;
   wilson_high: number | null;
   mean_at_k: number | null;
+  planned_repeats: number;
+  complete_tasks: number;
+  evaluated_tasks: number;
+  pass_at_k: number | null;
+  pass_all_k: number | null;
+  consistency: number | null;
   pass_at_1: number | null;
   task_std: number | null;
   avg_duration_sec: number | null;
@@ -307,6 +313,10 @@ export interface PairwiseComparison {
   b_only_pass: number | null;
   both_fail: number | null;
   mcnemar_p_value: number | null;
+  holm_p_value: number | null;
+  improved: [string, string][];
+  regressed: [string, string][];
+  win_rate: number;
   significant_005: boolean | null;
   repeated: boolean;
 }
@@ -346,6 +356,7 @@ export interface ComparisonMatrix {
   cells: CellStats[];
   overall_by_target: CellStats[];
   pairwise: PairwiseComparison[];
+  balanced_pairwise: PairwiseComparison[];
   task_matrix: TaskMatrixRow[];
   generated_at: string;
   charts?: Chart[];
@@ -550,6 +561,7 @@ export interface CrossRun {
   run_ids: string[];
   benchmark_id: string;
   common_tasks: number;
+  balanced_tasks: number;
   union_tasks: number;
   exclusions: Record<string, number>;
   warnings: string[];

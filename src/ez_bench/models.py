@@ -265,6 +265,8 @@ class RunCreateRequest(BaseModel):
 
     name: str = ""
     preview_digest: str | None = None
+    seed: int = Field(default=42,ge=0,le=2_147_483_647)
+    environment_notes: str = Field(default="", max_length=1000)
     target_ids: list[str] = Field(min_length=1)
     preset: str = "sanity"
     benchmarks: list[str] = Field(default_factory=list)
@@ -350,6 +352,10 @@ class TrialRecord(BaseModel):
     model: str
     benchmark_id: str
     task_id: str
+    plan_index: int | None = None
+    observed_image: str | None = None
+    cpu_limit: float | None = None
+    memory_limit_bytes: int | None = None
     repeat_index: int = 0
     status: TrialStatus = TrialStatus.PENDING
     failure_category: FailureCategory = FailureCategory.NONE
@@ -405,6 +411,9 @@ class RunRecord(BaseModel):
     metrics_version: int = 1
     reanalysis_of: str | None = None
     diagnostic_of: str | None = None
+    seed: int | None = None
+    versions: dict[str,str] | None = None
+    environment_notes: str = ""
 
     def public_record(self) -> dict:
         # Keep private execution inputs usable for resume without exposing free CLI arguments.
@@ -447,6 +456,12 @@ class CellStats(BaseModel):
     pass_rate: float | None = None
     wilson_low: float | None = None
     wilson_high: float | None = None
+    planned_repeats: int = 1
+    complete_tasks: int = 0
+    evaluated_tasks: int = 0
+    pass_at_k: float | None = None
+    pass_all_k: float | None = None
+    consistency: float | None = None
     mean_at_k: float | None = None
     pass_at_1: float | None = None
     task_std: float | None = None
@@ -508,6 +523,12 @@ class PairwiseComparison(BaseModel):
     both_fail: int | None = None
     mcnemar_p_value: float | None = None
     significant_005: bool | None = None
+    holm_p_value: float | None = None
+    improved: list[tuple[str, str]] = Field(default_factory=list)
+    regressed: list[tuple[str, str]] = Field(default_factory=list)
+    win_rate: float = 0
+    regression_rate: float | None = None
+    recovery_rate: float | None = None
     repeated: bool = False
 
 
@@ -520,6 +541,7 @@ class ComparisonMatrix(BaseModel):
     status: RunStatus
     cells: list[CellStats] = Field(default_factory=list)
     overall_by_target: list[CellStats] = Field(default_factory=list)
+    balanced_pairwise: list[PairwiseComparison] = Field(default_factory=list)
     pairwise: list[PairwiseComparison] = Field(default_factory=list)
     task_matrix: list[dict[str, Any]] = Field(default_factory=list)
     generated_at: str = Field(default_factory=utc_now_iso)

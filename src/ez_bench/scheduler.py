@@ -19,6 +19,7 @@ from ez_bench.artifacts.bundle import check_task
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, get_preset
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.errors import BadRequestError, ConflictError, NotFoundError
+from ez_bench.execution.manifest import versions
 from ez_bench.execution.policy import describe_task
 from ez_bench.execution.targets import ensure_targets_enabled, select_targets
 from ez_bench.models import (
@@ -49,6 +50,7 @@ _RETRY_PRESERVE_FIELDS = (
     "benchmark_id",
     "task_id",
     "repeat_index",
+    "plan_index",
     "attempt",
     "task_checksum",
     "effective_timeout_sec",
@@ -240,7 +242,7 @@ class RunScheduler:
             limit = preset_limits[bid]
         if cached:
             filtered = [p for p in cached if not explicit_ids or p.name in explicit_ids]
-            selected = stratified_sample_tasks(filtered, limit, seed=42)
+            selected = stratified_sample_tasks(filtered, limit, seed=req.seed)
             return [(p.name, p) for p in selected]
         if req.execution_mode == ExecutionMode.MOCK:
             count = min(limit or 6, 20)
@@ -303,6 +305,8 @@ class RunScheduler:
             target_rows.append(row)
 
         identity = {
+            "seed": req.seed,
+            "environment_notes": req.environment_notes,
             "tasks": tasks,
             "targets": [t.model_dump(mode="json", exclude={"notes", "lifecycle"}) for t in selected],
             "repeats": repeats,
@@ -408,7 +412,12 @@ class RunScheduler:
             for rep in range(repeats)
         ]
 
+        for index, trial in enumerate(trials):
+            trial.plan_index = index
         run = RunRecord(
+            seed=req.seed,
+            versions=versions(),
+            environment_notes=req.environment_notes,
             id=run_id,
             metrics_version=2,
             name=run_name,
@@ -642,6 +651,8 @@ class RunScheduler:
         pending = await asyncio.to_thread(
             self.store.list_trials, run_id, status=TrialStatus.PENDING, include_blobs=False
         )
+        if pending and all(t.plan_index is not None for t in pending):
+            pending.sort(key=lambda t: t.plan_index)
         queue: asyncio.Queue[TrialRecord] = asyncio.Queue()
         for t in pending:
             queue.put_nowait(t)
@@ -832,6 +843,7 @@ class RunScheduler:
                 id=rid,
                 name=f"{original.name} · 실패 재평가",
                 diagnostic_of=original.id,
+                versions=versions(),
                 status=RunStatus.QUEUED,
                 created_at=utc_now_iso(),
                 started_at=None,
