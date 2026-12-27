@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import signal
 import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
@@ -246,5 +247,12 @@ def main():
         uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning", access_log=False)
 
 
+def _terminate(_signum, _frame):
+    # Uvicorn re-raises SIGTERM after graceful shutdown. Unwind TemporaryDirectory
+    # instead of taking the default signal exit and leaving the fixture DB on disk.
+    raise SystemExit(0)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _terminate)
     main()
