@@ -265,3 +265,53 @@ def test_adapter_history_distinguishes_missing_version_and_option_changes(store)
     options = compare_runs(store, ["r3", "r4"])
     assert "어댑터 옵션" in options.changes and "어댑터 버전" not in options.changes
     assert "--no-session" in render_comparison_report(options)
+
+
+def test_repeat_balance_mcnemar_and_disagreement(store):
+    a = record("first", repeats=3)
+    b = record("next", day=2, repeats=3)
+    for r in (a, b):
+        store.create_run(r)
+        for task in ("stable", "partial", "mixed"):
+            for i in range(3):
+                tr = sample(r.id, task=task, rep=i, success=task != "mixed" or i == 0)
+                if task == "partial" and r is a and i:
+                    tr.status = TrialStatus.INFRA_ERROR
+                    tr.failure_category = FailureCategory.INFRA_RATE_LIMIT
+                store.upsert_trial(tr)
+    all_rows = compare_runs(store, [a.id, b.id])
+    assert all_rows.common_tasks == 3 and all_rows.balanced_tasks == 2
+    fair = compare_runs(store, [a.id, b.id], require_complete=True)
+    assert fair.common_tasks == 2 and fair.exclusions == {"incomplete_repeats": 1}
+    cell = fair.points[0].overall
+    assert cell.evaluated_tasks == 3 and cell.complete_tasks == 2
+    assert cell.pass_at_k == 1 and cell.pass_all_k == cell.consistency == 0.5
+    assert fair.points[1].delta.holm_p_value is None
+    b.repeats = 2
+    store.save_run(b)
+    assert compare_runs(store, [a.id, b.id], require_complete=True).common_tasks == 0
+
+
+def test_holm_and_repeat_index_validation():
+    r = record("a")
+    rows = [
+        sample("a", t, task=str(i), success=(t == "a" or (t == "b" and i < 2)))
+        for t in ("a", "b", "c")
+        for i in range(8)
+    ]
+    m = build_comparison_matrix(r, rows)
+    best = min(m.pairwise, key=lambda p: p.mcnemar_p_value)
+    assert abs(best.holm_p_value - 3 / 128) < 0.000003
+    assert best.win_rate == 1 and len(best.improved) == 8 and best.regressed == []
+    r.repeats = 2
+    m = build_comparison_matrix(r, rows + rows)
+    assert m.balanced_pairwise == [] and m.cells[0].pass_at_k is None
+
+
+def test_paired_rates_distinguish_baseline_and_unavailable():
+    rows = [sample("r", "a", task=str(i), success=i < 2) for i in range(4)]
+    rows += [sample("r", "b", task=str(i), success=i == 2) for i in range(4)]
+    pair = build_comparison_matrix(record("r"), rows).pairwise[0]
+    assert pair.regression_rate == 1
+    assert pair.recovery_rate == 0.6667
+    assert pair.win_rate == 0.5

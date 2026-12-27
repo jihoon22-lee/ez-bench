@@ -17,6 +17,7 @@ from ez_bench.analysis.replay import reanalyze
 from ez_bench.artifacts.bundle import preflight
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
 from ez_bench.config import BenchPaths
+from ez_bench.execution.manifest import manifest
 from ez_bench.ez_code_loader import discover_all_targets, link_target, load_yaml_targets, save_yaml_targets
 from ez_bench.integrations.ez_code.mappings import change_mapping, mappings
 from ez_bench.integrations.ez_code.usage import usage_summary
@@ -360,6 +361,8 @@ def cli_run(
     pin_single_model: Annotated[bool, typer.Option("--pin-single-model/--no-pin-single-model")] = True,
     mode: Annotated[Literal["harbor_offline", "mock"], typer.Option("--mode")] = "harbor_offline",
     models: Annotated[list[str] | None, typer.Option("--model", help="Repeat TARGET=PROVIDER/MODEL")] = None,
+    seed: int = 42,
+    environment_notes: str = "",
     strengths: Annotated[list[str] | None, typer.Option("--target-thinking", help="TARGET=LEVEL")] = None,
     proxy: Annotated[bool, typer.Option("--proxy/--no-proxy")] = True,
     strict_metering: Annotated[bool, typer.Option("--strict-metering")] = False,
@@ -395,6 +398,7 @@ def cli_run(
         req = RunCreateRequest(
             name=name,
             max_tasks_per_benchmark=max_tasks,
+            seed=seed, environment_notes=environment_notes,
             task_ids=task_ids or [],
             model_overrides=overrides,
             thinking_overrides=levels,
@@ -648,9 +652,23 @@ def cli_matrix(run_id: str) -> None:
         store.close()
 
 
+@app.command("manifest")
+def cli_manifest(run_id:str):
+    """Print observed versions, settings and the original trial order."""
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        run = store.get_run(run_id)
+        if run is None:
+            raise typer.BadParameter("Run not found")
+        _print_json(manifest(run, store.list_trials(run_id,include_blobs=False)))
+    finally:
+        store.close()
+
+
 @app.command("compare")
 def cli_compare(
     run_ids: Annotated[list[str], typer.Argument(help="Two or more run IDs")],
+    require_complete: bool = False,
     targets: Annotated[list[str] | None, typer.Option("--target", "-t")] = None,
     pick: Annotated[list[str] | None, typer.Option("--pick", help="One RUN_ID:TARGET_ID per run")] = None,
     benchmark: Annotated[str | None, typer.Option("--benchmark", "-b")] = None,
@@ -658,7 +676,7 @@ def cli_compare(
     """Compare task-matched snapshots chronologically and emit JSON."""
     store = BenchStore(BenchPaths.resolve())
     try:
-        _print_json(compare_runs(store, run_ids, targets, benchmark, pick).model_dump(mode="json"))
+        _print_json(compare_runs(store, run_ids, targets, benchmark, pick, require_complete).model_dump(mode="json"))
     except ValueError as exc:
         raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:
@@ -670,6 +688,7 @@ def cli_report(
     run_id: str,
     output: Annotated[Path | None, typer.Option("--output", "-o")] = None,
     compare: Annotated[list[str] | None, typer.Option("--compare")] = None,
+    require_complete: bool = False,
     targets: Annotated[list[str] | None, typer.Option("--target", "-t")] = None,
     pick: Annotated[list[str] | None, typer.Option("--pick")] = None,
     benchmark: Annotated[str | None, typer.Option("--benchmark", "-b")] = None,
@@ -682,7 +701,7 @@ def cli_report(
             typer.echo(f"Run not found: {run_id}", err=True)
             raise typer.Exit(code=1)
         if compare:
-            result = compare_runs(store, [run_id, *compare], targets, benchmark, pick)
+            result = compare_runs(store, [run_id, *compare], targets, benchmark, pick, require_complete)
             html_doc = render_comparison_report(result)
             filename = f"{run.id}-compare.html"
         else:

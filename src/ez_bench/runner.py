@@ -28,6 +28,7 @@ from ez_bench.catalog import (
     invalidate_catalog_cache,
 )
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
+from ez_bench.execution.manifest import observe_container
 from ez_bench.execution.offline import docker_context
 from ez_bench.execution.policy import describe_task
 from ez_bench.failure_classifier import classify_trial_failure
@@ -338,6 +339,8 @@ async def execute_trial_harbor(
 
                 async def record_stage(hook: TrialHookEvent) -> None:
                     # Persist only phase and time. The hook config contains private environment data.
+                    if hook.event == TrialEvent.AGENT_START:
+                        await observe_container(trial, trial_name)
                     trial.stage = hook.event.value
                     trial.stage_started_at = hook.timestamp.isoformat()
                     await asyncio.to_thread(

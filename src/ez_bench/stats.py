@@ -135,6 +135,7 @@ def aggregate_cell(
     benchmark_id: str,
     trials: list[TrialRecord],
     strict_metering: bool = False,
+    repeats: int = 1,
 ) -> CellStats:
     first = trials[0]
     infra = sum(t.status == TrialStatus.INFRA_ERROR or t.failure_category.is_infra for t in trials)
@@ -144,6 +145,7 @@ def aggregate_cell(
     low, high = wilson_interval(passed, n) if n else (None, None)
     tasks = outcomes(evaluated)
     means = [fmean(vals) for vals in tasks.values()]
+    complete = list(complete_outcomes(evaluated, repeats).values())
     efficient = [t for t in evaluated if not strict_metering or complete_metering(t)]
     measured = [t.metrics for t in efficient]
     solved = sum(t.status == TrialStatus.PASSED for t in efficient)
@@ -182,6 +184,12 @@ def aggregate_cell(
         pass_rate=round(passed / n, 4) if n else None,
         wilson_low=low,
         wilson_high=high,
+        planned_repeats=repeats,
+        evaluated_tasks=len(tasks),
+        complete_tasks=len(complete),
+        pass_at_k=average([float(any(v)) for v in complete], 4),
+        pass_all_k=average([float(all(v)) for v in complete], 4),
+        consistency=average([float(len(set(v)) == 1) for v in complete], 4) if repeats > 1 else None,
         mean_at_k=average(means, 4),
         pass_at_1=average([pass_at_k(len(vals), sum(vals)) for vals in tasks.values()], 4),
         task_std=round(stdev(means), 4) if len(means) > 1 else None,
@@ -249,6 +257,29 @@ def outcomes(trials: list[TrialRecord]) -> Outcomes:
     return dict(result)
 
 
+def complete_outcomes(trials: list[TrialRecord], repeats: int) -> Outcomes:
+    """Every planned repeat must have exactly one evaluated outcome."""
+    groups = defaultdict(list)
+    for t in trials:
+        if is_evaluated(t):
+            groups[task_key(t)].append(t)
+    wanted = set(range(repeats))
+    return {
+        key: [t.status == TrialStatus.PASSED for t in group]
+        for key, group in groups.items()
+        if len(group) == repeats and {t.repeat_index for t in group} == wanted
+    }
+
+
+def correct_multiple_tests(pairs: list[PairwiseComparison]) -> None:
+    """Apply step-down Holm adjustment within each family of reported tests."""
+    tests = sorted((p for p in pairs if p.mcnemar_p_value is not None), key=lambda p: p.mcnemar_p_value)
+    bound = 0.0
+    for index, pair in enumerate(tests):
+        bound = max(bound, (len(tests) - index) * pair.mcnemar_p_value)
+        pair.holm_p_value = round(min(1.0, bound), 6)
+
+
 def paired_result(
     a: Outcomes, b: Outcomes, *, label_a: str, label_b: str, scope: str, repeated: bool = False
 ) -> PairwiseComparison | None:
@@ -271,6 +302,15 @@ def paired_result(
         delta_ci_low=low,
         delta_ci_high=high,
         repeated=repeated,
+        improved=[key[:2] for key, d in zip(keys, delta, strict=True) if d > 0],
+        regressed=[key[:2] for key, d in zip(keys, delta, strict=True) if d < 0],
+        win_rate=round(sum(d > 0 for d in delta) / len(keys), 4),
+        regression_rate=average(
+            [float(d < 0) for d, b_mean in zip(delta, right, strict=True) if b_mean > 0], 4
+        ),
+        recovery_rate=average(
+            [float(d > 0) for d, b_mean in zip(delta, right, strict=True) if b_mean < 1], 4
+        ),
     )
     if not repeated:
         result.both_pass = sum(x == 1 and y == 1 for x, y in zip(left, right, strict=True))
@@ -301,6 +341,7 @@ def build_comparison_matrix(run: RunRecord, trials: list[TrialRecord]) -> Compar
                 benchmark_id=bid,
                 trials=group,
                 strict_metering=run.guardrails.strict_metering,
+                repeats=run.repeats,
             )
         )
 
@@ -313,6 +354,7 @@ def build_comparison_matrix(run: RunRecord, trials: list[TrialRecord]) -> Compar
                 benchmark_id="ALL",
                 trials=group,
                 strict_metering=run.guardrails.strict_metering,
+                repeats=run.repeats,
             )
         )
 
@@ -323,6 +365,8 @@ def build_comparison_matrix(run: RunRecord, trials: list[TrialRecord]) -> Compar
     scopes = [*benchmarks, "ALL"] if len(benchmarks) > 1 else benchmarks
 
     grouped = {tid: outcomes(group) for tid, group in by_target.items()}
+    balanced = {tid: complete_outcomes(group, run.repeats) for tid, group in by_target.items()}
+    balanced_pairs = []
     for scope in scopes:
         for ta, tb in combinations(target_ids, 2):
             pair = paired_result(
@@ -330,6 +374,14 @@ def build_comparison_matrix(run: RunRecord, trials: list[TrialRecord]) -> Compar
             )
             if pair:
                 pairwise.append(pair)
+            full = paired_result(
+                balanced[ta], balanced[tb], label_a=ta, label_b=tb, scope=scope, repeated=run.repeats > 1
+            )
+            if full:
+                balanced_pairs.append(full)
+
+    correct_multiple_tests(pairwise)
+    correct_multiple_tests(balanced_pairs)
 
     # Task matrix (benchmark + task -> outcomes per target)
     task_rows_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -361,5 +413,6 @@ def build_comparison_matrix(run: RunRecord, trials: list[TrialRecord]) -> Compar
         cells=cells,
         overall_by_target=overall,
         pairwise=pairwise,
+        balanced_pairwise=balanced_pairs,
         task_matrix=list(task_rows_map.values()),
     )

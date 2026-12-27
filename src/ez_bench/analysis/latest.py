@@ -244,6 +244,7 @@ def summarize(db: sqlite3.Connection, row: dict, *, v2_schema: bool = False) -> 
         benchmark_id=row["benchmark_id"],
         trials=trials,
         strict_metering=row["strict_metering"],
+        repeats=row["repeats"],
     )
     return {
         **row,

@@ -117,6 +117,8 @@ def comparison_table(title: str, cells: list[CellStats]):
                 f'<strong class="good">{pct(c.pass_rate)}</strong><small>{c.passed_trials}/{c.evaluated_trials}</small>',
                 ci,
                 f"{pct(c.mean_at_k)}<small>σ {num(c.task_std, 2)}</small>",
+                f"{pct(c.pass_at_k)} / {pct(c.pass_all_k)}<small>k={c.planned_repeats} · {c.complete_tasks}개</small>",
+                pct(c.consistency),
                 f"{num(c.avg_duration_sec)}<small>p95 {num(c.p95_duration_sec)}</small>",
                 f"{num(c.avg_ttft_ms)}<small>p95 {num(c.p95_ttft_ms)}</small>",
                 num(c.avg_tokens_per_sec),
@@ -135,6 +137,8 @@ def comparison_table(title: str, cells: list[CellStats]):
             "통과율",
             "Wilson 95% CI",
             "mean@k",
+            "pass@k / pass^k",
+            "일관성",
             "시간 (초)",
             "TTFT (ms)",
             "tok/s",
@@ -210,6 +214,8 @@ def paired_table(pairs: list[PairwiseComparison]):
                 interval,
                 f"{esc(p.a_only_pass)} / {esc(p.b_only_pass)}",
                 num(p.mcnemar_p_value, 5),
+                num(p.holm_p_value, 5),
+                str(len(p.improved)) + " / " + str(len(p.regressed)),
             ]
         )
     return table(
@@ -224,6 +230,8 @@ def paired_table(pairs: list[PairwiseComparison]):
             "부트스트랩 95% CI",
             "A만 / B만",
             "McNemar p",
+            "Holm p",
+            "A 개선 / 하락",
         ],
         rows,
         "과제별 평균 통과율 차이를 재표집합니다. 반복 실행은 McNemar 검정을 생략하며 공통 과제가 한 개면 구간을 표시하지 않습니다.",
@@ -276,6 +284,8 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
         parts.append(comparison_table("벤치마크별 지표", matrix.cells))
     if len(cells) > 1:
         parts.append(paired_table(matrix.pairwise))
+        if run.repeats > 1:
+            parts.append(paired_table(matrix.balanced_pairwise).replace("짝비교", "반복 충족 짝비교",1))
     versions = []
     for target in run.targets_snapshot:
         reported = sorted(

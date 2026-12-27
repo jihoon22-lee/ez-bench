@@ -15,6 +15,7 @@ from ez_bench.analysis.compare import compare_runs
 from ez_bench.analysis.latest import Harness, latest_results
 from ez_bench.analysis.replay import reanalyze
 from ez_bench.errors import BenchError
+from ez_bench.execution.manifest import manifest
 from ez_bench.models import ProfileMode, RunCreateRequest, RunStatus, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.report import render_comparison_report, render_static_html_report
@@ -96,6 +97,13 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         return {"run": run.public_record()}
+
+    @router.get("/api/runs/{run_id}/manifest")
+    def run_manifest(run_id: str) -> dict:
+        run = store.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404,detail="Run not found")
+        return manifest(run, store.list_trials(run_id, include_blobs=False))
 
     @router.patch("/api/runs/{run_id}")
     def rename_run_route(run_id: str, req: RenameRequest) -> dict[str, Any]:
@@ -229,13 +237,14 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
         benchmark_id: str | None = None,
         charts: bool = False,
         common: bool = True,
+        require_complete: bool = False,
     ):
         ids = [
             *(run_id or []),
             *[rid.strip() for part in run_ids or [] for rid in part.split(",") if rid.strip()],
         ]
         try:
-            result = compare_runs(store, ids, target_id, benchmark_id, pick)
+            result = compare_runs(store, ids, target_id, benchmark_id, pick, require_complete)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
         if request.url.path.endswith("/report.html"):
