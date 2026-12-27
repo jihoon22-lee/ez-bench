@@ -997,6 +997,7 @@ dialog {
   border: 1px solid var(--edge);
   border-radius: 16px;
   max-height: 90dvh;
+  scroll-padding-block: 76px 24px;
   padding: 0;
   width: min(540px, 94vw);
   max-width: 96vw;
@@ -1011,7 +1012,15 @@ dialog::backdrop,
   display: flex;
   flex-direction: column;
   gap: 20px;
-  padding: 22px;
+  padding: 0 22px 22px;
+}
+.dialog-inner > .spread:first-child {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  padding-block: 15px 8px;
+  background: var(--card);
+  box-shadow: 0 6px 8px -5px var(--card);
 }
 dialog.wide {
   width: min(1560px, 96vw);
@@ -1842,7 +1851,7 @@ tr:hover td {
     left: auto;
   }
   .dialog-inner {
-    padding: 14px;
+    padding: 0 14px 14px;
     gap: 14px;
   }
   .inspect {

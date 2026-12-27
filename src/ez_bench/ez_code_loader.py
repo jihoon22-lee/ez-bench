@@ -22,6 +22,7 @@ from ez_bench.config import (
     ez_code_disabled,
     resolve_ez_code_instance_root,
 )
+from ez_bench.harnesses import ADAPTERS, SUPPORTED
 from ez_bench.integrations.ez_code.client import PATH_KEYS, EzCodeClient
 from ez_bench.models import HarnessKind, ProfileMode, TargetSpec, utc_now_iso
 from ez_bench.redaction import redact_obj
@@ -38,12 +39,11 @@ def _expand_user_var(value: str) -> str:
 
 def _protocol_to_harness(protocol: str | None, executable: str = "") -> HarnessKind:
     proto = (protocol or "").strip().lower()
-    if proto in ("", "v2", "opencode-v2"):
+    if proto in ("", "v2"):
         return HarnessKind.OPENCODE
-    if proto == "pi-rpc":
-        return HarnessKind.PI
-    if proto == "omp-acp":
-        return HarnessKind.OMP
+    for spec in SUPPORTED:
+        if proto == spec.protocol:
+            return spec.kind
     base = Path(executable).name.lower()
     if "omp" in base:
         return HarnessKind.OMP
@@ -134,16 +134,10 @@ def probe_harness_models(
     if not resolved or not Path(resolved).is_file():
         return []
 
-    cmd: list[str] | None = None
-    if harness == HarnessKind.OPENCODE:
-        cmd = [resolved, "models"]
-    elif harness == HarnessKind.PI:
-        cmd = [resolved, "--list-models"]
-    elif harness == HarnessKind.OMP:
-        # OMP shares pi's model listing flag in many builds; fail gracefully if unsupported
-        cmd = [resolved, "--list-models"]
-    if cmd is None:
+    probe = ADAPTERS[harness].probe
+    if not probe:
         return []
+    cmd = [resolved, *probe]
 
     with tempfile.TemporaryDirectory(prefix="ez-bench-probe-") as tmp:
         env = _build_safe_probe_env(env_paths or {}, allow_env or [], tmp)
@@ -209,8 +203,8 @@ def _provider_target(item: dict, previous: TargetSpec | None = None) -> TargetSp
         root = Path(_expand_user_var(profile)).expanduser()
         if native and not Path(native).is_absolute():
             native = str(root / "config" / native)
-        if harness in (HarnessKind.PI, HarnessKind.OMP):
-            default = ".pi" if harness == HarnessKind.PI else ".omp"
+        if ADAPTERS[harness].family == "agent":
+            default = ADAPTERS[harness].profile_dir
             if paths.get("PI_CODING_AGENT_DIR"):
                 root = Path(paths["PI_CODING_AGENT_DIR"])
             elif paths.get("HOME") and (management != "external" or root == Path.home() / default / "agent"):
@@ -387,11 +381,9 @@ def link_target(provider: TargetSpec, target_id: str, model: str, name: str = ""
 def discover_local_cli_defaults() -> list[TargetSpec]:
     """Detect locally installed opencode / pi / omp binaries as quick-start target templates."""
     defaults: list[TargetSpec] = []
-    for harness, label in (
-        (HarnessKind.OPENCODE, "OpenCode (local CLI)"),
-        (HarnessKind.PI, "Pi (local CLI)"),
-        (HarnessKind.OMP, "OMP (local CLI)"),
-    ):
+    for spec in SUPPORTED:
+        harness = spec.kind
+        label = f"{spec.title} (local CLI)"
         exe = shutil.which(harness.value)
         if not exe:
             continue

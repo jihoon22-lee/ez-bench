@@ -40,6 +40,7 @@ export interface TargetSpec {
   pin_single_model: boolean;
   concurrency: number;
   rpm_limit?: number | null;
+  tpm_limit?: number | null;
   available_models: string[];
   binary_exists: boolean;
   binary_glibc_max?: string | null;

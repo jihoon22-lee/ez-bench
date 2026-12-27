@@ -360,6 +360,27 @@ class TrialDiagnostics(BaseModel):
     proxy_usage_samples: int | None = None
 
 
+_RETRY_PRESERVE_FIELDS = (
+    "id",
+    "run_id",
+    "target_id",
+    "harness",
+    "model",
+    "benchmark_id",
+    "task_id",
+    "repeat_index",
+    "plan_index",
+    "attempt",
+    "task_checksum",
+    "effective_timeout_sec",
+    "dataset_version",
+    "network_policy",
+    "image_digest",
+    "task_timeout_sec",
+    "metrics_version",
+)
+
+
 class TrialRecord(BaseModel):
     """Persistent state of a single (target, benchmark, task, repeat) execution."""
 
@@ -407,6 +428,12 @@ class TrialRecord(BaseModel):
     started_at: str | None = None
     finished_at: str | None = None
     updated_at: str = Field(default_factory=utc_now_iso)
+
+    def next_attempt(self) -> TrialRecord:
+        """Keep planned inputs and the last attempt number, never its evidence."""
+        return TrialRecord(
+            **{k: getattr(self, k) for k in _RETRY_PRESERVE_FIELDS}, telemetry_status="unknown"
+        )
 
 
 class RunRecord(BaseModel):

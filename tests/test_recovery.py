@@ -126,3 +126,89 @@ def test_store_close_waits_for_inflight_sqlite_reader():
             release.set()
         assert future.result(timeout=5) is None
         closing.result(timeout=5)
+
+
+async def test_cancel_retry_queue_preserves_last_attempt(engine):
+    from ez_bench.models import FailureCategory
+
+    scheduler, store = engine
+    run = plan(scheduler)
+    trial = store.list_trials(run.id)[0]
+    trial.status = TrialStatus.INFRA_ERROR
+    trial.attempt = 1
+    trial.failure_category = FailureCategory.INFRA_UPSTREAM
+    trial.stage = "agent"
+    trial.observed_image = "sha256:observed"
+    trial.metrics.total_tokens = 777
+    trial.diff_excerpt = "attempt #1"
+    store.upsert_trial(trial)
+    store.reset_trials_for_retry(run.id)
+    pending = store.get_trial(trial.id)
+    assert pending.attempt == 1 and pending.status == "pending"
+    assert pending.stage == "pending" and pending.observed_image is None
+    assert store.attempts(trial.id) == [trial]
+    scheduler.cancel_run(run.id)
+    assert store.get_run(run.id).status == "cancelled"
+    assert store.attempts(trial.id) == [trial]
+    assert store.get_trial(trial.id).termination_reason == "cancelled"
+    assert store.trace_page(trial.id, attempt=1)["trial"]["diff_excerpt"] == "attempt #1"
+    assert store.trace_page(trial.id)["trial"]["status"] == "cancelled"
+    assert not scheduler._pause_flags and not scheduler._cancel_flags
+    from ez_bench.analysis.replay import reanalyze
+
+    analysis = reanalyze(store, run.id)
+    same = next(t for t in store.list_trials(analysis.id) if t.plan_index == trial.plan_index)
+    assert same.status == TrialStatus.CANCELLED
+    assert store.trace_page(same.id, attempt=1)["trial"]["diff_excerpt"] == "attempt #1"
+
+
+async def test_immediate_cancel_before_first_yield_is_final(engine):
+    from ez_bench.errors import ConflictError
+
+    scheduler, store = engine
+    run = plan(scheduler)
+    scheduler.start_run_background(run.id)
+    scheduler.cancel_run(run.id)
+    await scheduler.close()
+    assert store.get_run(run.id).status == "cancelled"
+    assert all(t.status == TrialStatus.CANCELLED for t in store.list_trials(run.id))
+    with pytest.raises(ConflictError):
+        await scheduler.execute_run(run.id)
+    with pytest.raises(ConflictError):
+        scheduler.start_run_background(run.id)
+
+
+async def test_interrupted_attempt_metadata_only_survives_in_history(engine):
+    scheduler, store = engine
+    run = plan(scheduler)
+    run.status = type(run.status).RUNNING
+    store.save_run(run)
+    trial = store.list_trials(run.id)[0]
+    trial.attempt = 1
+    trial.started_at = "2026-01-01T00:00:00+00:00"
+    trial.status = TrialStatus.RUNNING
+    trial.stage = "agent"
+    trial.metrics.total_tokens = 150
+    trial.diff_excerpt = "evidence-before-interruption"
+    trial.observed_image = "image-id"
+    store.upsert_trial(trial)
+    assert store.mark_interrupted_runs_paused() == 1
+    pending = store.get_trial(trial.id)
+    assert pending.attempt == 1 and pending.stage == "pending"
+    assert pending.started_at is None and pending.finished_at is None
+    assert pending.observed_image is None and not pending.diff_excerpt
+    assert pending.metrics.total_tokens == 0
+    (before,) = store.attempts(trial.id)
+    assert before.termination_reason == "interrupted" and before.status == "cancelled"
+    assert before.metrics.total_tokens == 150 and before.diff_excerpt == trial.diff_excerpt
+    assert store.mark_interrupted_runs_paused() == 0
+
+
+async def test_subscriptions_and_direct_run_release_state(engine):
+    scheduler, _store = engine
+    run = plan(scheduler)
+    q = scheduler.subscribe(run.id)
+    scheduler.unsubscribe(run.id, q)
+    await scheduler.execute_run(run.id)
+    assert run.id not in scheduler._subscribers
+    assert run.id not in scheduler._pause_flags and run.id not in scheduler._cancel_flags

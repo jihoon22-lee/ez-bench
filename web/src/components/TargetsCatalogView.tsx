@@ -71,6 +71,7 @@ function TargetEditor({
   const [env, setEnv] = useState(base?.api_key_env ?? "");
   const [binary, setBinary] = useState(base?.executable ?? "");
   const [concurrency, setConcurrency] = useState(base?.concurrency ?? 2);
+  const [tpm, setTpm] = useState(String(base?.tpm_limit ?? ""));
   const [rpm, setRpm] = useState(String(base?.rpm_limit ?? ""));
   const modelMenu = useId();
   const isLink = template === "ezcode",
@@ -103,6 +104,7 @@ function TargetEditor({
         ez_code_provider_id: isLink ? pid : null,
         concurrency,
         rpm_limit: rpm ? Number(rpm) : null,
+        tpm_limit: tpm ? Number(tpm) : null,
         base_url: template === "endpoint" ? url.trim() : null,
         api_key_env: template === "endpoint" && env ? env.trim() : null,
       });
@@ -317,7 +319,7 @@ function TargetEditor({
                 />
               </label>
               <label>
-                분당 시작 한도
+                분당 시작·요청 한도
                 <input
                   type="number"
                   value={rpm}
@@ -327,6 +329,21 @@ function TargetEditor({
                 />
               </label>
             </div>
+            <label>
+              분당 토큰 한도
+              <input
+                type="number"
+                value={tpm}
+                min={1000}
+                onChange={(e) => setTpm(e.target.value)}
+                placeholder="제한 없음"
+              />
+            </label>
+            <small>
+              요청·토큰 한도는 같은 계측 프록시의 서버 주소별로 적용합니다. 최근
+              1분 동안 보고된 토큰이 한도에 도달하면 다음 요청부터 대기합니다.
+              처리 중인 요청으로 한도를 넘을 수 있습니다.
+            </small>
           </div>
         </details>
         <Alert>{save.error?.message}</Alert>

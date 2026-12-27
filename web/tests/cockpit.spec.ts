@@ -122,6 +122,16 @@ test("ez-code 집계, Provider 연결, 데이터셋과 폐쇄망 도구", async 
   await page.getByRole("button", { name: "연결", exact: true }).first().click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await capture(page, "connect");
+  await page.getByText("실행 파일과 처리량").click();
+  await page.getByLabel("분당 시작·요청 한도").fill("30");
+  await page.getByLabel("분당 토큰 한도").fill("20000");
+  await page
+    .getByLabel("분당 토큰 한도")
+    .evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await expect(
+    page.getByRole("dialog").getByLabel("닫기", { exact: true }),
+  ).toBeInViewport({ ratio: 1 });
+  await capture(page, "limits");
   await page.keyboard.press("Escape");
   await page.goto("/#/datasets");
   await expect(page.locator(".dataset").first()).toBeVisible();

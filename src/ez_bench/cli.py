@@ -258,7 +258,8 @@ def cli_targets_add(
     base_url: Annotated[str | None, typer.Option("--base-url")] = None,
     api_key_env: Annotated[str | None, typer.Option("--api-key-env")] = None,
     concurrency: Annotated[int, typer.Option("--concurrency")] = 2,
-    rpm_limit: Annotated[int | None, typer.Option("--rpm-limit")] = None,
+    rpm_limit: Annotated[int | None, typer.Option("--rpm-limit", min=1)] = None,
+    tpm_limit: Annotated[int | None, typer.Option("--tpm-limit", min=1000)] = None,
 ) -> None:
     paths = BenchPaths.resolve()
     paths.ensure_dirs()
@@ -275,6 +276,7 @@ def cli_targets_add(
             api_key_env=api_key_env,
             concurrency=concurrency,
             rpm_limit=rpm_limit,
+            tpm_limit=tpm_limit,
         )
         existing.append(new_t)
         save_yaml_targets(paths.targets_yaml, existing)
@@ -588,6 +590,8 @@ def cli_rerun(
             _print_json(result.public_record())
 
         asyncio.run(launch())
+    except httpx.HTTPError as exc:
+        raise typer.BadParameter("실행 설정을 요청하지 못했습니다. 서버 주소를 확인하세요.") from exc
     except ValueError as exc:
         raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:
@@ -811,25 +815,9 @@ def cli_trace(
 ) -> None:
     store = BenchStore(BenchPaths.resolve())
     try:
-        trial = store.get_trial(trial_id)
-        if not trial:
-            raise typer.BadParameter("Trial not found")
-        attempts = store.attempts(trial_id)
-        if attempt and trial.attempt != attempt:
-            trial = next((t for t in attempts if t.attempt == attempt), None)
-            if not trial:
-                raise typer.BadParameter("Attempt not found")
-        events = store.read_trace_events(
-            trial.run_id, trial_id, limit=limit + 1, offset=offset, attempt=attempt
-        )
-        _print_json(
-            {
-                "trial": trial.model_dump(mode="json"),
-                "attempts": [a.attempt for a in attempts],
-                "events": events[:limit],
-                "next_offset": offset + limit if len(events) > limit else None,
-            }
-        )
+        _print_json(store.trace_page(trial_id, limit=limit, offset=offset, attempt=attempt))
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:
         store.close()
 

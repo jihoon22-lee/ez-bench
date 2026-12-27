@@ -18,6 +18,7 @@ from ez_bench.adapters.harness import build_harness_invocation
 from ez_bench.adapters.native import NativeProfile, prepare_native
 from ez_bench.artifacts.workspace import snapshot
 from ez_bench.execution.offline import with_relay
+from ez_bench.harnesses import ADAPTERS
 from ez_bench.models import HarnessKind, ProfileMode, TargetSpec
 from ez_bench.telemetry.parser import parse_log
 
@@ -136,7 +137,9 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         await self._stage_profile(environment)
         await snapshot(environment, "before")
 
-    def _materialize_staged_profile(self, root: Path, native: NativeProfile, config_rel: str) -> list[tuple[Path, str]]:
+    def _materialize_staged_profile(
+        self, root: Path, native: NativeProfile, config_rel: str
+    ) -> list[tuple[Path, str]]:
         for source, relative in native.files:
             dest = root / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -170,20 +173,12 @@ class EzBenchOfflineAgent(BaseInstalledAgent):
         native = self.native or await asyncio.to_thread(
             prepare_native, target, self.profile_mode, self.allow_env_values
         )
-        destinations = {
-            HarnessKind.OPENCODE: "config/opencode/opencode.json",
-            HarnessKind.PI: "agent/models.json",
-            HarnessKind.OMP: "agent/models.yml"
-            if not native.path or native.path.suffix != ".json"
-            else "agent/models.json",
-        }
-        if self.harness not in destinations:
+        destination = ADAPTERS[self.harness].destination(native.path)
+        if destination is None:
             return
         # Only the staged copy is mutable. No session database is uploaded.
         with tempfile.TemporaryDirectory(prefix="ez-profile-") as tmp:
-            staged = await asyncio.to_thread(
-                self._materialize_staged_profile, Path(tmp), native, destinations[self.harness]
-            )
+            staged = await asyncio.to_thread(self._materialize_staged_profile, Path(tmp), native, destination)
             for file, remote in staged:
                 await environment.exec(
                     command=f"mkdir -p {shlex.quote(str(Path(remote).parent))}", user="root"

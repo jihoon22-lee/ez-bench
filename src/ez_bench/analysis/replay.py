@@ -10,7 +10,15 @@ from ez_bench.telemetry.diagnostics import diagnose_saved
 from ez_bench.telemetry.result import finalize_trial
 
 
-def copy_v2(store: BenchStore, trial: TrialRecord, run_id: str, trial_id: str, version: str | None):
+def copy_v2(
+    store: BenchStore,
+    trial: TrialRecord,
+    run_id: str,
+    trial_id: str,
+    version: str | None,
+    *,
+    record_attempt: bool = True,
+):
     # v2 stores a sanitized tail in the DB and normalized events, not raw Harbor logs.
     # Never feed that projection back into the legacy scorer.
     path = store.trace_file_path(trial.run_id, trial.id, trial.attempt)
@@ -23,7 +31,7 @@ def copy_v2(store: BenchStore, trial: TrialRecord, run_id: str, trial_id: str, v
         )
     if trial.diagnostics is None and trial.status not in (TrialStatus.PENDING, TrialStatus.SKIPPED):
         trial.diagnostics = diagnose_saved(trial, version)
-    store.upsert_trial(trial)
+    store.upsert_trial(trial, record_attempt=record_attempt)
 
 
 def reanalyze(store: BenchStore, run_id: str) -> RunRecord:
@@ -48,10 +56,23 @@ def reanalyze(store: BenchStore, run_id: str) -> RunRecord:
                 store.create_run(result)
                 for t in trials:
                     new_id = f"{result.id}-{uuid.uuid4().hex[:12]}"
+                    # The current row can be a cancelled, never-started retry.
+                    # Its attempt number still refers to a separate completed attempt.
+                    copied_current = False
                     for attempt in store.attempts(t.id):
-                        if attempt.attempt != t.attempt:
-                            copy_v2(store, attempt, result.id, new_id, versions.get(t.target_id))
-                    copy_v2(store, t, result.id, new_id, versions.get(t.target_id))
+                        if attempt.attempt == t.attempt:
+                            if t.status != TrialStatus.CANCELLED or t.started_at:
+                                continue
+                            copied_current = True
+                        copy_v2(store, attempt, result.id, new_id, versions.get(t.target_id))
+                    copy_v2(
+                        store,
+                        t,
+                        result.id,
+                        new_id,
+                        versions.get(t.target_id),
+                        record_attempt=not copied_current,
+                    )
                 return store.recompute_run_counts(result.id) or result
             for t in trials:
                 directory = store.paths.trials_dir / run_id / t.id

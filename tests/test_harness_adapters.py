@@ -178,3 +178,87 @@ def test_adapter_templates_cover_every_supported_harness_without_launching():
             ]
         if kind == HarnessKind.CUSTOM:
             assert not snapshot.options
+
+
+def test_builtin_adapters_cover_every_kind_and_staging_path():
+    from pathlib import Path
+
+    from ez_bench.ez_code_loader import _protocol_to_harness
+    from ez_bench.harnesses import ADAPTERS, SUPPORTED
+
+    assert set(ADAPTERS) == set(HarnessKind)
+    assert {spec.kind.value for spec in SUPPORTED} == {"opencode", "pi", "omp"}
+    assert len({spec.protocol for spec in SUPPORTED}) == len(SUPPORTED)
+    for kind, spec in ADAPTERS.items():
+        if not spec.verified:
+            assert spec.destination(None) is None and not spec.probe
+            continue
+        assert _protocol_to_harness(spec.protocol) == kind
+        for name in spec.configs:
+            dest = spec.destination(Path(name))
+            assert dest and not dest.startswith("/") and ".." not in Path(dest).parts
+    assert (
+        ADAPTERS[HarnessKind.OPENCODE].destination(Path("opencode.jsonc")) == "config/opencode/opencode.json"
+    )
+    assert ADAPTERS[HarnessKind.OMP].destination(Path("models.yaml")) == "agent/models.yml"
+    assert ADAPTERS[HarnessKind.OMP].destination(Path("models.json")) == "agent/models.json"
+
+
+def test_offline_command_contracts_with_quoted_paths_and_variants():
+    import itertools
+    import shlex
+
+    from ez_bench.harnesses import ADAPTERS
+
+    for kind, profile, pinned, level, model, proxy in itertools.product(
+        HarnessKind, ProfileMode, [False, True], [None, "high"], ["demo/x", "demo/x#fixed"], [False, True]
+    ):
+        invocation = build_harness_invocation(
+            harness=kind,
+            binary_path="/opt/my cli",
+            model=model,
+            prompt_file="/data/a'b.txt",
+            profile_mode=profile,
+            pin_single_model=pinned,
+            thinking_level=level,
+            proxy_base_url="http://mock.invalid" if proxy else None,
+            ca_cert_path="/fixtures/ca.crt",
+            extra_args=["--name", "two words"],
+            extra_env={"XDG_CONFIG_HOME": "/tmp/isolated"},
+        )
+        argv = invocation.argv
+        assert invocation.shell_command.startswith(shlex.join(argv) + " ")
+        assert shlex.quote("/data/a'b.txt") in invocation.shell_command
+        assert argv[-2:] == ["--name", "two words"]
+        assert ("OPENAI_BASE_URL" in invocation.env) is proxy
+        assert invocation.env["XDG_CONFIG_HOME"] == "/tmp/isolated"
+        assert invocation.env["CURL_CA_BUNDLE"] == "/fixtures/ca.crt"
+        if kind == HarnessKind.CUSTOM:
+            assert len(argv) == 3
+            continue
+        expected = model
+        if kind == HarnessKind.OPENCODE and level and "#" not in model:
+            expected += "#high"
+        assert argv[argv.index("--model") + 1] == expected
+        assert ("--smol" in argv) == (kind == HarnessKind.OMP and pinned)
+        assert ("--thinking" in argv) == (kind in (HarnessKind.OMP, HarnessKind.PI) and bool(level))
+        for flag in ADAPTERS[kind].stock_flags:
+            assert (flag in argv) == (profile == ProfileMode.STOCK)
+
+
+def test_pinned_catalog_versions_and_preset_sizes():
+    from ez_bench.catalog import BENCHMARK_DEFINITIONS, BENCHMARKS_BY_ID, PRESET_DEFINITIONS, PRESETS_BY_ID
+
+    assert len(BENCHMARKS_BY_ID) == len(BENCHMARK_DEFINITIONS)
+    assert len(PRESETS_BY_ID) == len(PRESET_DEFINITIONS)
+    for benchmark in BENCHMARK_DEFINITIONS:
+        if not benchmark.local_builtin:
+            dataset, sep, version = benchmark.harbor_dataset.partition("@")
+            assert dataset and sep and version == benchmark.version and version != "latest"
+    for preset in PRESET_DEFINITIONS:
+        assert set(preset.benchmarks) <= BENCHMARKS_BY_ID.keys()
+        assert len(preset.benchmarks) == len(set(preset.benchmarks))
+        if preset.id != "custom":
+            assert set(preset.benchmarks) == preset.tasks_per_benchmark.keys()
+            assert all(n > 0 for n in preset.tasks_per_benchmark.values())
+        assert sum(preset.tasks_per_benchmark.values()) == preset.target_total_tasks

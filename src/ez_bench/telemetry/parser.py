@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ez_bench.harnesses import ADAPTERS
 from ez_bench.models import HarnessKind
 from ez_bench.redaction import redact_text
 
@@ -201,7 +202,7 @@ class _ParserState:
         usage = _obj(part.get("tokens") or msg.get("usage") or ev.get("usage"))
         # A delegated tool can include an entire transcript or aggregate usage.
         # Count only assistant completions here. The proxy already sees child requests.
-        if self.harness in (HarnessKind.PI, HarnessKind.OMP):
+        if ADAPTERS[self.harness].family == "agent":
             if msg.get("role", "assistant") != "assistant":
                 return {}
             response_id = msg.get("id") or msg.get("responseId")
@@ -242,7 +243,7 @@ class _ParserState:
             self.check_input(str(err))
         failed = bool(err or ev.get("isError") or status in ("failed", "error"))
         self.tel.tool_calls += 1
-        if (self.harness, name) in ((HarnessKind.OMP, "task"), (HarnessKind.OPENCODE, "subagent")):
+        if name and name == ADAPTERS[self.harness].delegation_tool:
             self.tel.delegation_calls += 1
         self.tel.tool_errors += int(failed)
         # Record only observed failures. Do not rewrite calls or retry a tool.
@@ -293,7 +294,7 @@ class _ParserState:
             self.check_input(raw_line)
             self.tel.error_messages.append(self.safe_text(ev.get("error") or ev.get("message"))[:400])
             self.emit("error", detail=self.tel.error_messages[-1])
-        elif self.harness not in (HarnessKind.OPENCODE, HarnessKind.PI, HarnessKind.OMP) and ev.get("usage"):
+        elif not ADAPTERS[self.harness].verified and ev.get("usage"):
             _usage(self.tel, _obj(ev.get("usage")))
 
 
