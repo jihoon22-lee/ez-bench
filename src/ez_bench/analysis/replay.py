@@ -38,6 +38,7 @@ def reanalyze(store: BenchStore, run_id: str) -> RunRecord:
         result.created_at = utc_now_iso()
         result.name = f"{source.name} · 재분석 v2"
         result.reanalysis_of = source.id
+        result.baseline = result.favorite = False
         result.metrics_version = 2
         result.status = RunStatus.COMPLETED
         trials = store.list_trials(source.id)

@@ -34,7 +34,11 @@ _TERMINAL_RUN_STATUSES = frozenset({RunStatus.COMPLETED, RunStatus.FAILED, RunSt
 
 
 class RenameRequest(BaseModel):
-    name: str
+    name: str | None = None
+    favorite: bool | None = None
+    tags: list[str] | None = None
+    notes: str | None = None
+    baseline: bool | None = None
 
 
 def _http_from_exc(exc: ValueError, default_status: int = 404) -> HTTPException:
@@ -107,8 +111,14 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
         offset: int = Query(default=0, ge=0),
         q: str = Query("", max_length=160),
         status: RunStatus | None = None,
+        favorite: bool = False,
+        baseline: bool = False,
+        tag: str = "",
+        family: str = "",
     ) -> dict[str, Any]:
-        runs, total = store.search_runs(limit, offset, q, status)
+        runs, total = store.search_runs(
+            limit, offset, q, status, favorite=favorite, baseline=baseline, tag=tag, family=family
+        )
         return {"runs": [r.public_record() for r in runs], "total": total}
 
     @router.post("/api/runs/preview")
@@ -141,6 +151,12 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
             raise HTTPException(status_code=404, detail="Run not found")
         return {"run": run.public_record()}
 
+    @router.get("/api/runs/{run_id}/progress")
+    def progress(run_id: str) -> dict:
+        if not store.get_run(run_id):
+            raise HTTPException(status_code=404, detail="Run not found")
+        return scheduler.live_progress(run_id)
+
     @router.get("/api/runs/{run_id}/manifest")
     def run_manifest(run_id: str) -> dict:
         run = store.get_run(run_id)
@@ -153,7 +169,7 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail="Run not found")
         try:
-            return {"run": store.rename_run(run_id, req.name).public_record()}
+            return {"run": store.annotate(run_id, **req.model_dump(exclude_none=True)).public_record()}
         except ValueError as exc:
             raise _http_from_exc(exc, default_status=400) from exc
 

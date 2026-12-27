@@ -1,3 +1,4 @@
+import { ProgressDetails } from "./ProgressDetails";
 import { AdapterOptions } from "./AdapterOptions";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -601,6 +602,21 @@ export function RunDetail({ id, tab }: { id: string; tab: string }) {
           <RunActions run={run} />
         </div>
       </div>
+      {run.notes && <small>{run.notes}</small>}
+      <a
+        className="text-link"
+        href={
+          "#/runs?family=" +
+          encodeURIComponent(
+            run.source_run_id ||
+              run.diagnostic_of ||
+              run.reanalysis_of ||
+              run.id,
+          )
+        }
+      >
+        관련 실행 보기
+      </a>
       {run.reanalysis_of && (
         <Alert tone="info">
           별도 재분석본입니다.{" "}
@@ -623,7 +639,12 @@ export function RunDetail({ id, tab }: { id: string; tab: string }) {
       )}
       <div className="panel summary">
         <RunSummary run={run} />
-        {open && <Progress run={run} />}
+        {open && (
+          <>
+            <Progress run={run} />
+            <ProgressDetails run={run} />
+          </>
+        )}
       </div>
       {open && <LiveTrials trials={trials.data?.trials ?? []} />}
       <nav className="tabs" aria-label="실행 상세">

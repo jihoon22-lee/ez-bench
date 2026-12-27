@@ -10,6 +10,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
+import { ProgressDetails } from "./ProgressDetails";
 import { LatestResults } from "./LatestResults";
 import { api, qs } from "../api";
 import { useDebounce, useFeed, useMatrix, useRuns, useTrials } from "../data";
@@ -50,10 +51,22 @@ function EditRun({
   onDeleted?: () => void;
 }) {
   const [name, setName] = useState(run.name);
+  const [favorite, setFavorite] = useState(run.favorite ?? false);
+  const [baseline, setBaseline] = useState(run.baseline ?? false);
+  const [tags, setTags] = useState(run.tags?.join(", ") ?? "");
+  const [notes, setNotes] = useState(run.notes ?? "");
   const cache = useQueryClient();
   const remove = mode === "delete";
   const change = useMutation({
-    mutationFn: () => (remove ? api.remove(run.id) : api.rename(run.id, name)),
+    mutationFn: () =>
+      remove
+        ? api.remove(run.id)
+        : api.rename(run.id, name, {
+            favorite,
+            baseline,
+            tags: tags.split(","),
+            notes,
+          }),
     onSuccess: () => {
       if (remove) {
         onDeleted?.();
@@ -61,11 +74,12 @@ function EditRun({
         void cache.invalidateQueries({ queryKey: ["latest-results"] });
       } else void cache.invalidateQueries({ queryKey: ["run", run.id] });
       void cache.invalidateQueries({ queryKey: ["runs"] });
+      void cache.invalidateQueries({ queryKey: ["comparison"] });
       close();
     },
   });
   return (
-    <Modal title={remove ? "실행 기록 삭제" : "실행 이름 수정"} close={close}>
+    <Modal title={remove ? "실행 기록 삭제" : "실행 정보 수정"} close={close}>
       <form
         className="stack"
         onSubmit={(e) => {
@@ -93,6 +107,48 @@ function EditRun({
             />
           </label>
         )}
+        {!remove && (
+          <>
+            <label>
+              태그
+              <input
+                value={tags}
+                onChange={(e) => setTags(e.target.value)}
+                placeholder="쉼표로 구분"
+              />
+            </label>
+            <label>
+              메모
+              <textarea
+                rows={3}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+              />
+            </label>
+            <div className="row">
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={favorite}
+                  onChange={(e) => setFavorite(e.target.checked)}
+                />
+                즐겨찾기
+              </label>
+              {run.status === "completed" &&
+                !run.reanalysis_of &&
+                !run.diagnostic_of && (
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={baseline}
+                      onChange={(e) => setBaseline(e.target.checked)}
+                    />
+                    비교 기준으로 고정
+                  </label>
+                )}
+            </div>
+          </>
+        )}
         <Alert>{change.error?.message}</Alert>
         <div className="row end">
           <button type="button" onClick={close}>
@@ -110,11 +166,15 @@ function EditRun({
   );
 }
 
+type EditTarget = { mode: "edit" | "delete"; run: RunRecord };
+
 export function RunEditActions({
+  onEdit,
   run,
   onDeleted,
 }: {
   run: RunRecord;
+  onEdit?: (target: EditTarget) => void;
   onDeleted?: () => void;
 }) {
   const [mode, setMode] = useState<"edit" | "delete" | null>(null);
@@ -124,7 +184,9 @@ export function RunEditActions({
         className="icon"
         title="이름 수정"
         aria-label={run.name + " 이름 수정"}
-        onClick={() => setMode("edit")}
+        onClick={() =>
+          onEdit ? onEdit({ run, mode: "edit" }) : setMode("edit")
+        }
       >
         <Pencil />
       </button>
@@ -133,7 +195,9 @@ export function RunEditActions({
           className="icon remove"
           title="기록 삭제"
           aria-label={run.name + " 기록 삭제"}
-          onClick={() => setMode("delete")}
+          onClick={() =>
+            onEdit ? onEdit({ run, mode: "delete" }) : setMode("delete")
+          }
         >
           <Trash2 />
         </button>
@@ -153,6 +217,14 @@ export function RunEditActions({
 export function RunFlags({ run }: { run: RunRecord }) {
   return (
     <>
+      {run.baseline && <span className="tag good">기준</span>}
+      {run.favorite && <span className="tag warn">★ 즐겨찾기</span>}
+      {run.diagnostic_of && <span className="tag warn">실패 재평가</span>}
+      {run.tags?.map((tag) => (
+        <span className="tag" key={tag}>
+          #{tag}
+        </span>
+      ))}
       {run.execution_mode === "mock" && <span className="tag">모의</span>}
       {run.reanalysis_of && <span className="tag info-text">재분석</span>}
       {run.metrics_version < 2 && <span className="tag">v1 계측</span>}
@@ -162,10 +234,10 @@ export function RunFlags({ run }: { run: RunRecord }) {
 
 function RunRows({
   runs,
-  manage = false,
+  manage,
 }: {
   runs: RunRecord[];
-  manage?: boolean;
+  manage?: (target: EditTarget) => void;
 }) {
   return (
     <div className="run-list">
@@ -196,7 +268,7 @@ function RunRows({
           </strong>
           <time title={run.created_at}>{localTime(run.created_at, true)}</time>
           {manage ? (
-            <RunEditActions run={run} />
+            <RunEditActions run={run} onEdit={manage} />
           ) : (
             <a
               className="icon desktop"
@@ -336,7 +408,12 @@ function Highlight({ run }: { run: RunRecord }) {
           </span>
         </div>
         <RunSummary run={run} />
-        {live && <Progress run={run} />}
+        {live && (
+          <>
+            <Progress run={run} />
+            <ProgressDetails run={run} />
+          </>
+        )}
       </Panel>
       {live && <LiveTrials trials={trials.data?.trials ?? []} />}
       <div className="overview-grid">
@@ -449,21 +526,35 @@ export function Overview() {
 
 const pageSize = 15;
 export function Runs({ params }: { params: URLSearchParams }) {
+  const [editing, setEditing] = useState<EditTarget | null>(null);
   const [latest, setLatest] = useState(false);
   const [q, setQ] = useState(params.get("q") ?? "");
   const [status, setStatus] = useState<RunStatus | "">("");
   const [offset, setOffset] = useState(0);
   const search = useDebounce(q);
-  const query = { q: search, status, limit: pageSize, offset };
+  const [favorite, setFavorite] = useState(params.get("favorite") === "true");
+  const [tag, setTag] = useState(params.get("tag") ?? "");
+  const family = params.get("family") ?? "";
+  const query = {
+    q: search,
+    status,
+    limit: pageSize,
+    offset,
+    favorite,
+    tag: useDebounce(tag),
+    family,
+  };
   const runs = useRuns(query);
   const total = runs.data?.total ?? 0;
-  function save(next: string) {
+  function save(next: string, starred = favorite, filter = tag) {
     setQ(next);
+    setFavorite(starred);
+    setTag(filter);
     setOffset(0);
     window.history.replaceState(
       null,
       "",
-      "#/runs" + (next ? "?" + qs({ q: next }) : ""),
+      "#/runs?" + qs({ q: next, family, favorite: starred, tag: filter }),
     );
   }
   return (
@@ -498,7 +589,7 @@ export function Runs({ params }: { params: URLSearchParams }) {
                 maxLength={160}
                 value={q}
                 onChange={(e) => save(e.target.value)}
-                placeholder="이름, ID, 벤치마크, 타깃 검색"
+                placeholder="모델, 하네스, 버전, 날짜, 메모 검색"
                 aria-label="실행 검색"
               />
             </div>
@@ -529,14 +620,44 @@ export function Runs({ params }: { params: URLSearchParams }) {
           </div>
         }
       >
+        <div className="row filters run-filters">
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={favorite}
+              onChange={(e) => {
+                save(q, e.target.checked);
+              }}
+            />
+            즐겨찾기만
+          </label>
+          <input
+            aria-label="태그 필터"
+            placeholder="태그로 필터"
+            value={tag}
+            onChange={(e) => {
+              save(q, favorite, e.target.value);
+            }}
+          />
+          {family && (
+            <a className="text-link" href="#/runs">
+              관련 실행 필터 해제
+            </a>
+          )}
+        </div>
+        <small>
+          모델, 하네스, 버전, 날짜(UTC), 태그, 메모를 검색합니다. 연필
+          아이콘으로 기준 실행을 지정할 수 있습니다.
+        </small>
         <Alert>{runs.error?.message}</Alert>
         {runs.isPending ? (
           <Loading />
         ) : runs.data?.runs.length ? (
-          <RunRows manage runs={runs.data.runs} />
+          <RunRows manage={setEditing} runs={runs.data.runs} />
         ) : (
           <Empty>해당하는 실행이 없습니다.</Empty>
         )}
+        {editing && <EditRun {...editing} close={() => setEditing(null)} />}
         {(offset > 0 || total > pageSize) && (
           <div className="row end pagination">
             <button

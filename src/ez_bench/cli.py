@@ -639,6 +639,10 @@ def cli_status(
     run_id: str | None = None,
     q: str = "",
     status: RunStatus | None = None,
+    favorite: bool = False,
+    baseline: bool = False,
+    tag: str = "",
+    family: str = "",
     limit: Annotated[int, typer.Option(min=1)] = 20,
     offset: Annotated[int, typer.Option(min=0)] = 0,
     json_out: Annotated[bool, typer.Option("--json")] = False,
@@ -652,7 +656,9 @@ def cli_status(
                 raise typer.Exit(code=1)
             _print_json(run.public_record())
         else:
-            runs, total = store.search_runs(limit, offset, q, status)
+            runs, total = store.search_runs(
+                limit, offset, q, status, favorite=favorite, baseline=baseline, tag=tag, family=family
+            )
             if json_out:
                 _print_json({"total": total, "runs": [r.public_record() for r in runs]})
                 return
@@ -679,6 +685,55 @@ def cli_resume(run_id: str, server: str = SERVER) -> None:
 @app.command("cancel")
 def cli_cancel(run_id: str, server: str = SERVER) -> None:
     _print_json(_post(server, f"/api/runs/{run_id}/cancel"))
+
+
+@app.command("progress")
+def cli_progress(run_id: str, server: str | None = None):
+    """Show completed usage and optional live proxy readings from the owning server."""
+    if server:
+        from urllib.parse import quote
+
+        try:
+            response = httpx.get(
+                server.rstrip("/") + "/api/runs/" + quote(run_id, safe="") + "/progress",
+                timeout=20,
+                trust_env=False,
+            )
+            response.raise_for_status()
+            _print_json(response.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            raise typer.BadParameter("서버와 실행 ID를 확인하세요.") from exc
+        return
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        if not store.get_run(run_id):
+            raise typer.BadParameter("Run not found")
+        _print_json(RunScheduler(paths=store.paths, store=store).live_progress(run_id))
+    finally:
+        store.close()
+
+
+@app.command("annotate")
+def cli_annotate(
+    run_id: str,
+    tag: Annotated[list[str] | None, typer.Option("--tag")] = None,
+    notes: str | None = None,
+    favorite: bool | None = None,
+    baseline: bool | None = None,
+    clear_tags: bool = False,
+):
+    """Manage local tags, notes, favorite and the comparison baseline."""
+    store = BenchStore(BenchPaths.resolve())
+    try:
+        _print_json(
+            store.annotate(
+                run_id, tags=[] if clear_tags else tag, notes=notes, favorite=favorite, baseline=baseline
+            ).public_record()
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+    finally:
+        store.close()
 
 
 @app.command("rename")

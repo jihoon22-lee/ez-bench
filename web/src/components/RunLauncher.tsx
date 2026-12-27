@@ -158,6 +158,14 @@ function Preview({ plan, refresh }: { plan: RunPreview; refresh: () => void }) {
             ? "표본 부족"
             : duration(plan.estimated_duration_sec)}
         </dd>
+        <dt>예상 토큰</dt>
+        <dd>
+          {plan.estimated_tokens == null
+            ? "표본 부족"
+            : decimal(plan.estimated_tokens, 0)}
+        </dd>
+        <dt>전체 동시 실행 상한</dt>
+        <dd>{plan.host_slots}건</dd>
         <dt>에이전트 한도 합계</dt>
         <dd>{duration(plan.agent_budget_sec)}</dd>
       </dl>

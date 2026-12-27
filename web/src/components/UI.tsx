@@ -222,6 +222,23 @@ export function Progress({ run }: { run: RunRecord }) {
     </div>
   );
 }
+function StageInfo({ trial }: { trial: TrialRecord }) {
+  const now = useSyncExternalStore(
+    subscribeClock,
+    getClockSnapshot,
+    getClockSnapshot,
+  );
+  const start = trial.stage_started_at || trial.started_at;
+  const seconds = start ? (now - Date.parse(start)) / 1000 : 0;
+  const overdue =
+    seconds > Math.max(300, (trial.effective_timeout_sec ?? 600) * 0.8);
+  return (
+    <span className={"stage" + (overdue ? " warn" : "")}>
+      {stages[trial.stage] || "실행 중"}
+      {overdue && <small>단계 유지 {duration(seconds)}</small>}
+    </span>
+  );
+}
 export function LiveTrials({ trials }: { trials: TrialRecord[] }) {
   const active = trials.filter((t) => t.status === "running");
   if (!active.length) return null;
@@ -245,7 +262,7 @@ export function LiveTrials({ trials }: { trials: TrialRecord[] }) {
               {t.model} · {t.benchmark_id} · {t.repeat_index + 1}회차
             </small>
           </div>
-          <span className="stage">{stages[t.stage] || "실행 중"}</span>
+          <StageInfo trial={t} />
           <div className="time">
             <Clock3 size={14} />
             <Elapsed start={t.started_at} />

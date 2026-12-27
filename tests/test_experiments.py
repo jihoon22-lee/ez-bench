@@ -78,3 +78,29 @@ def test_template_and_cli(local):
     assert c.get("/api/templates/local").json()["source_run_id"] == rid
     assert c.delete("/api/templates/demo").is_success
     assert c.get("/api/templates/demo").status_code == 404
+
+
+def test_metadata_and_preview_usage(local):
+    app, c = local
+    req = dict(target_ids=["local"], execution_mode="mock", preset="sanity", repeats=3)
+    rid = c.post("/api/runs?autostart=false", json=req).json()["run"]["id"]
+    stale = app.state.store.get_run(rid)
+    assert c.patch("/api/runs/" + rid, json={"baseline": True}).status_code == 409
+    assert c.patch(
+        "/api/runs/" + rid, json={"tags": ["quick", "quick"], "notes": "warmup", "favorite": True}
+    ).is_success
+    synced = app.state.store.save_run(stale)
+    assert synced.tags == ["quick"] and synced.notes == "warmup" and synced.favorite
+    r = c.get("/api/runs?favorite=true&tag=quick").json()
+    assert r["total"] == 1 and r["runs"][0]["tags"] == ["quick"]
+    assert c.get(f"/api/runs/{rid}/progress").json()["total_tokens"] is None
+    assert c.get("/api/runs?baseline=true").json()["total"] == 0
+    assert c.post("/api/runs/preview", json=req).json()["estimated_tokens"] is None
+    import asyncio
+
+    asyncio.run(app.state.scheduler.execute_run(rid))
+    assert c.post("/api/runs/preview", json=req).json()["estimated_tokens"] > 0
+    runner = CliRunner()
+    assert runner.invoke(cli, ["annotate", rid, "--baseline", "--tag", "better"]).exit_code == 0
+    assert c.get("/api/runs?baseline=true&tag=better").json()["total"] == 1
+    assert json.loads(runner.invoke(cli, ["progress", rid]).stdout)["finished"] == 9
