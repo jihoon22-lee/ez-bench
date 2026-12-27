@@ -781,8 +781,15 @@ test("다중 강도 템플릿과 원본 과제 복제", async ({ page }, info) =
   await expect(page.locator("main .badge.completed")).toBeVisible({
     timeout: 15000,
   });
-  await page.getByRole("link", { name: "조건 복제" }).click();
-  await expect(page.getByText(/과제와 순서 고정/)).toBeVisible();
-  await expect(page.locator(".plan-total strong")).toHaveText("12");
-  await capture(page, "clone");
+  const runId = new URL(page.url()).hash.split("/")[2];
+  expect(runId).toMatch(/^run-[a-f0-9]+$/);
+  try {
+    await page.getByRole("link", { name: "조건 복제" }).click();
+    await expect(page.getByText(/과제와 순서 고정/)).toBeVisible();
+    await expect(page.locator(".plan-total strong")).toHaveText("12");
+    await capture(page, "clone");
+  } finally {
+    expect((await page.request.delete("/api/runs/" + runId)).ok()).toBe(true);
+    expect((await page.request.delete("/api/templates/" + encodeURIComponent(title))).ok()).toBe(true);
+  }
 });
