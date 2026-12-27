@@ -159,3 +159,33 @@ def test_explicit_opencode_suffix_cannot_hide_a_different_strength(local):
     assert mismatch.status_code == 400
     valid = client.post("/api/runs/preview", json={"target_ids": ["oc"]}).raise_for_status().json()
     assert valid["targets"][0]["thinking_level"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("models", "level"),
+    [
+        (["demo/test#low", "demo/test#high"], None),
+        (["demo/test#low", "demo/test"], None),
+        (["demo/test", "demo/test#low"], "low"),
+    ],
+)
+def test_clone_preserves_opencode_variants_without_cross_product(local, models, level):
+    _, client = local
+    target = dict(id="oc", name="OC", harness="opencode", model="demo/test")
+    client.post("/api/targets", json=target).raise_for_status()
+    request = dict(
+        target_ids=["oc"],
+        preset="sanity",
+        execution_mode="mock",
+        model_overrides={"oc": models},
+        thinking_level=level,
+    )
+    create = "/api/runs?autostart=false"
+    run = client.post(create, json=request).raise_for_status().json()["run"]
+    recipe = client.get(f"/api/runs/{run['id']}/recipe").raise_for_status().json()
+    client.put("/api/templates/variants", json=recipe).raise_for_status()
+    saved = client.get("/api/templates/variants").raise_for_status().json()
+    clone = client.post(create, json=saved).raise_for_status().json()["run"]
+    assert clone["target_ids"] == run["target_ids"]
+    assert clone["targets_snapshot"] == run["targets_snapshot"]
+    assert clone["total_trials"] == run["total_trials"]
