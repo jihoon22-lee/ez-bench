@@ -56,14 +56,20 @@ async def test_shutdown_suspends_but_cancel_stays_terminal(engine):
     queue = scheduler.subscribe(run.id)
     scheduler.start_run_background(run.id)
     async with asyncio.timeout(10):
-        while (await queue.get())["kind"] != "trial_finished":
+        while (event := await queue.get())["kind"] != "trial_finished":
             pass
     scheduler.unsubscribe(run.id, queue)
     await scheduler.close()
     assert store.get_run(run.id).status == "paused"
     assert not store.list_trials(run.id, status=TrialStatus.RUNNING)
-    completed = store.list_trials(run.id, status=TrialStatus.PASSED)
-    assert completed and store.list_trials(run.id, status=TrialStatus.PENDING)
+    # Workers finish out of order. The first retained outcome can be a failure.
+    completed = [
+        t
+        for t in store.list_trials(run.id)
+        if t.status in (TrialStatus.PASSED, TrialStatus.FAILED, TrialStatus.INFRA_ERROR)
+    ]
+    assert event["payload"]["trial_id"] in {t.id for t in completed}
+    assert store.list_trials(run.id, status=TrialStatus.PENDING)
     assert (await scheduler.execute_run(run.id)).completed_trials == run.total_trials
     assert all(store.get_trial(t.id) == t for t in completed)
     another = plan(scheduler)

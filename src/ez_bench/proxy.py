@@ -264,6 +264,15 @@ class MeteringProxyServer:
 
     def register_trial(self, route: TrialProxyRoute) -> str:
         with self._lock:
+            # Keep recent quota usage across consecutive trials, but do not retain
+            # retired upstreams for the lifetime of the server.
+            now = time.monotonic()
+            active = {r.upstream_base_url.rstrip("/") for r in self._routes.values()}
+            for key, window in list(self._traffic.items()):
+                self._expire_usage(window, now)
+                if key not in active and not window and self._next_request.get(key, 0) <= now:
+                    self._traffic.pop(key)
+                    self._next_request.pop(key, None)
             self._routes[route.trial_id] = route
             self._stats[route.trial_id] = ProxyTrialStats()
         return self.trial_base_url(route.trial_id)
@@ -347,6 +356,11 @@ class MeteringProxyServer:
             ).encode()
         ).digest()
 
+    @staticmethod
+    def _expire_usage(samples: deque[tuple[float, int]], now: float) -> None:
+        while samples and samples[0][0] <= now - 60:
+            samples.popleft()
+
     async def _pace(self, route: TrialProxyRoute) -> bool:
         """Pace generation requests per upstream. TPM can use only observed usage."""
         key = route.upstream_base_url.rstrip("/")
@@ -361,8 +375,7 @@ class MeteringProxyServer:
                     return True
                 now = time.monotonic()
                 samples = self._traffic.setdefault(key, deque())
-                while samples and samples[0][0] <= now - 60:
-                    samples.popleft()
+                self._expire_usage(samples, now)
                 delay = self._next_request.get(key, 0) - now
                 if tpm and samples and sum(tokens for _, tokens in samples) >= tpm:
                     delay = max(delay, samples[0][0] + 60 - now)
@@ -452,7 +465,9 @@ class MeteringProxyServer:
                     if inference and meter.usage.reported:
                         window = self._traffic.get(route.upstream_base_url.rstrip("/"))
                         if window is not None:
-                            window.append((time.monotonic(), meter.usage.input + meter.usage.output))
+                            now = time.monotonic()
+                            self._expire_usage(window, now)
+                            window.append((now, meter.usage.input + meter.usage.output))
 
             try:
                 req = client.build_request(method=request.method, url=url, headers=headers, content=body)

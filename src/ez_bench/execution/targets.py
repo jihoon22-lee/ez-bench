@@ -4,7 +4,7 @@ from pathlib import Path
 
 from ez_bench.adapters.native import binary_digest, prepare_native
 from ez_bench.config import ez_code_disabled
-from ez_bench.models import ExecutionMode, RunCreateRequest, TargetSpec
+from ez_bench.models import ExecutionMode, HarnessKind, RunCreateRequest, TargetSpec
 
 
 def ensure_targets_enabled(targets: list[TargetSpec]) -> None:
@@ -46,6 +46,11 @@ def select_targets(req: RunCreateRequest, available: list[TargetSpec]) -> list[T
                 target.source_target_id = tid
                 target.model = model
                 target.thinking_level = None if level == "default" else level
+                if target.harness == HarnessKind.OPENCODE and "#" in model:
+                    variant = model.partition("#")[2]
+                    if not variant or len(levels) > 1 or target.thinking_level not in (None, variant):
+                        raise ValueError(f"{tid}: 모델 ID에 고정된 추론 강도와 선택한 강도를 확인하세요.")
+                    target.thinking_level = variant
                 target.profile_mode = req.profile_mode
                 target.pin_single_model = req.pin_single_model
                 if len(models) > 1 or len(levels) > 1:

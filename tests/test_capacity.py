@@ -200,3 +200,7 @@ async def test_observed_token_window_expires_and_does_not_delay_other_upstreams(
     assert not window
     proxy.unregister_trial("t1")
     proxy.unregister_trial("t2")
+    window.append((time.monotonic() - 61, 1000))
+    proxy.register_trial(TrialProxyRoute("t3", "http://new.invalid"))
+    assert not proxy._traffic and not proxy._next_request
+    proxy.unregister_trial("t3")

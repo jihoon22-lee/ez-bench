@@ -955,59 +955,50 @@ class BenchStore:
         return result
 
     @_reading
-    def recent_usage(
-        self, target_id: str, model: str, profile: str, mode: str, thinking: str | None
-    ) -> dict[str, list[int]]:
+    def recent_samples(
+        self,
+        target_id: str,
+        model: str,
+        profile: str,
+        mode: str,
+        thinking: str | None = None,
+        harness: str | None = None,
+    ) -> tuple[dict[str, list[float]], dict[str, list[int]]]:
+        """Match the registered target even when its expanded grid ID has changed."""
         rows = self._read_conn().execute(
             """
-            SELECT t.benchmark_id,json_extract(t.payload_json,'$.metrics.total_tokens')
-            FROM trials t JOIN runs r ON r.id=t.run_id
-            WHERE t.target_id=? AND t.model=? AND t.status IN ('passed','failed')
-            AND r.profile_mode=? AND r.execution_mode=? AND r.reanalysis_of IS NULL
-            AND json_extract(r.payload_json,'$.diagnostic_of') IS NULL
-            AND json_extract(t.payload_json,'$.metrics.usage_samples')>0
-            AND EXISTS (SELECT 1 FROM json_each(r.payload_json,'$.targets_snapshot') s
-                 WHERE json_extract(s.value,'$.id')=t.target_id
-                 AND coalesce(json_extract(s.value,'$.thinking_level'),json_extract(r.payload_json,'$.thinking_level')) IS ?)
-            ORDER BY t.updated_at DESC LIMIT 500
-        """,
-            (target_id, model, profile, mode, thinking),
-        )
-        samples = {}
-        for bid, total in rows:
-            if total is not None:
-                samples.setdefault(bid, []).append(total)
-        return samples
-
-    @_reading
-    def recent_timings(self, target_id: str, model: str, profile: str, mode: str) -> dict[str, list[float]]:
-        """Pool only comparable, original trials for the duration preview."""
-        rows = (
-            self._read_conn()
-            .execute(
-                """
-                SELECT t.benchmark_id, t.duration_sec
-                  FROM trials t
-                  JOIN runs r ON r.id = t.run_id
-                 WHERE t.target_id = ?
-                   AND t.model = ?
-                   AND t.status IN ('passed', 'failed')
-                   AND r.profile_mode = ?
-                   AND r.execution_mode = ?
-                   AND r.reanalysis_of IS NULL
-                   AND json_extract(r.payload_json,'$.diagnostic_of') IS NULL
-                 ORDER BY t.updated_at DESC
-                 LIMIT 500
-                """,
-                (target_id, model, profile, mode),
+            WITH matching AS MATERIALIZED (
+                SELECT r.id AS run_id,json_extract(s.value,'$.id') AS target_id
+                FROM runs r, json_each(r.payload_json,'$.targets_snapshot') s
+                WHERE r.status='completed' AND r.profile_mode=:profile AND r.execution_mode=:mode
+                AND r.reanalysis_of IS NULL AND json_extract(r.payload_json,'$.diagnostic_of') IS NULL
+                AND coalesce(json_extract(s.value,'$.source_target_id'),json_extract(s.value,'$.id'))=:source
+                AND json_extract(s.value,'$.model')=:model
+                AND (:harness IS NULL OR json_extract(s.value,'$.harness')=:harness)
+                AND coalesce(json_extract(s.value,'$.thinking_level'),json_extract(r.payload_json,'$.thinking_level')) IS :thinking
             )
-            .fetchall()
+            SELECT t.benchmark_id, t.duration_sec,
+              CASE WHEN json_extract(t.payload_json,'$.metrics.usage_samples')>0
+                THEN json_extract(t.payload_json,'$.metrics.total_tokens') END
+            FROM matching m JOIN trials t ON t.run_id=m.run_id AND t.target_id=m.target_id
+            WHERE t.model=:model AND t.status IN ('passed','failed')
+            ORDER BY t.updated_at DESC,t.id LIMIT 500
+        """,
+            dict(
+                source=target_id, model=model, profile=profile, mode=mode, thinking=thinking, harness=harness
+            ),
         )
-        timings: dict[str, list[float]] = {}
-        for bid, seconds in rows:
+        durations: dict[str, list[float]] = {}
+        tokens: dict[str, list[int]] = {}
+        for bid, seconds, total in rows:
             if seconds and seconds > 0:
-                timings.setdefault(bid, []).append(seconds)
-        return timings
+                durations.setdefault(bid, []).append(seconds)
+            if total is not None:
+                tokens.setdefault(bid, []).append(total)
+        return durations, tokens
+
+    def recent_timings(self, target_id: str, model: str, profile: str, mode: str) -> dict[str, list[float]]:
+        return self.recent_samples(target_id, model, profile, mode)[0]
 
     def reset_trials_for_retry(self, run_id: str, *, infra_only: bool = True) -> list[TrialRecord]:
         """Reset failed trials back to PENDING in one atomic transaction."""

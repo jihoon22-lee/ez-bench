@@ -170,9 +170,9 @@ function Preview({ plan, refresh }: { plan: RunPreview; refresh: () => void }) {
         <dd>{duration(plan.agent_budget_sec)}</dd>
       </dl>
       <small>
-        같은 타깃·모델·벤치마크·프로필·실행 방식의 최근 표본이 각각 3건 이상일
-        때 동시성을 반영해 추정합니다. 합산 한도는 환경 준비와 채점 시간을
-        제외합니다.
+        같은 타깃·하네스·모델·추론 강도·벤치마크·프로필·실행 방식의 최근 완료
+        표본이 각각 3건 이상일 때 동시성을 반영해 추정합니다. 합산 한도는 환경
+        준비와 채점 시간을 제외합니다.
       </small>
       <div className="stack plan-targets">
         {plan.targets.map((t) => (

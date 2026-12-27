@@ -1,5 +1,6 @@
 """Isolated local 10k-trial API and SQLite load test. No live providers or datasets."""
 
+import argparse
 import concurrent.futures
 import json
 import os
@@ -24,7 +25,43 @@ def describe(values):
     return {f"p{q}_ms": round(percentile(values, q), 2) for q in (50, 95, 99)} | {"samples": len(values)}
 
 
+# Local release budgets, measured in TestClient after one warm-up request.
+# The latest-results miss deliberately drops its cache before each sample.
+P95_BUDGET_MS = {
+    "history": 100,
+    "latest miss": 800,
+    "latest hit": 100,
+    "precision matrix": 100,
+    "deep matrix": 150,
+    "deep trials": 100,
+    "deep compare": 150,
+    "deep html": 250,
+    "mixed runs/run-5/matrix?charts=true": 200,
+    "mixed runs/run-5/trials?compact=true&limit=100": 200,
+    "mixed v1/results/latest": 150,
+    "mixed writes": 50,
+}
+
+
+def budget_failures(results):
+    failures = [
+        f"{key} exceeds {budget} ms p95"
+        for key, budget in P95_BUDGET_MS.items()
+        if results[key]["p95_ms"] > budget
+    ]
+    if results["deep trials"]["bytes"] > 128 * 1024:
+        failures.append("Trial summary page exceeds 128 KiB")
+    return failures
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check", action="store_true", help="Exit nonzero on local release budget regressions"
+    )
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("Performance verification requires Python assertions")
     rng = random.Random(20)
     results = {}
     os.environ["EZ_BENCH_EZ_CODE"] = "off"
@@ -114,6 +151,7 @@ def main():
                 store.bulk_create_trials(trials)
 
             assert count == 10000
+            results["trials"] = count
             results["seed_seconds"] = round(time.perf_counter() - start, 3)
 
             def req(url):
@@ -133,14 +171,14 @@ def main():
                 ("deep compare", "compare-runs?run_ids=run-4,run-5&charts=true", 20),
                 ("deep html", "runs/run-5/report.html", 20),
             ]:
-                req(url)
+                initial, _ = req(url)
                 timings = []
                 for _ in range(iters):
                     if label == "latest miss":
                         clear_latest_cache()
                     ms, size = req(url)
                     timings.append(ms)
-                results[label] = describe(timings) | {"bytes": size}
+                results[label] = describe(timings) | {"bytes": size, "initial_ms": round(initial, 2)}
             r0 = store.get_run("run-0")
             r0.status = type(r0.status).RUNNING
             store.save_run(r0)
@@ -187,8 +225,17 @@ def main():
                     stop.set()
                 times = [sample for worker in workers for sample in worker.result()]
                 results["mixed writes"] = describe(times)
+            if args.check:
+                page = (
+                    client.get("/api/runs/run-5/trials?compact=true&limit=100").raise_for_status().json()
+                )
+                assert page["total"] == 4320 and len(page["trials"]) == 100
+                assert len({t["id"] for t in page["trials"]}) == 100
+                results["budget_failures"] = budget_failures(results)
             results["rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    print(json.dumps(results))
+    print(json.dumps(results), flush=True)
+    if args.check and results["budget_failures"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

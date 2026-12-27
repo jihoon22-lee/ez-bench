@@ -1,18 +1,18 @@
-# ez-bench v0.3.1 설치·전환·원복
+# ez-bench v0.4.0 설치·전환·원복
 
 대시보드와 조회 API는 함께 설치된다. Python 3.12 이상과 `uv`를 사용하며 Harbor 실측에는 Docker와 로컬 하네스가 필요하다. ez-code 설치나 기동은 선택 사항이다. [서비스 예시](../examples/ez-bench.service)는 Linux 사용자 systemd에서 `127.0.0.1:8785`에 바인딩한다. 별도 인증 계층이 없으므로 실행 API와 기록을 신뢰할 수 있는 사용자에게만 허용한다.
 
 ## 설치 파일과 경로
 
-- 릴리스의 전체 아카이브 `ez-bench-v0.3.1.tar.gz`, wheel `ez_bench-0.3.1-py3-none-any.whl`, Python 소스 배포본 `ez_bench-0.3.1.tar.gz`와 `SHA256SUMS`를 한 디렉터리에 내려받고 `sha256sum -c SHA256SUMS`로 확인한다. 전체 아카이브에는 버전별 소스, 잠금 파일, 웹 번들 및 두 Python 배포본이 들어 있다.
-- 새 설치 디렉터리의 예는 `~/.local/share/ez-bench/releases/v0.3.1/`이다. 전체 아카이브의 최상위 디렉터리 안에 있는 내용을 여기에 풀고 포함된 wheel을 검증한 파일과 대조한다. 별도 가상환경을 사용하며 전역 도구와 사용자 하네스 프로필을 변경하지 않는다.
+- 릴리스의 전체 아카이브 `ez-bench-v0.4.0.tar.gz`, wheel `ez_bench-0.4.0-py3-none-any.whl`, Python 소스 배포본 `ez_bench-0.4.0.tar.gz`와 `SHA256SUMS`를 한 디렉터리에 내려받고 `sha256sum -c SHA256SUMS`로 확인한다. 전체 아카이브에는 버전별 소스, 잠금 파일, 웹 번들 및 두 Python 배포본이 들어 있다.
+- 새 설치 디렉터리의 예는 `~/.local/share/ez-bench/releases/v0.4.0/`이다. 전체 아카이브의 최상위 디렉터리 안에 있는 내용을 여기에 풀고 포함된 wheel을 검증한 파일과 대조한다. 별도 가상환경을 사용하며 전역 도구와 사용자 하네스 프로필을 변경하지 않는다.
 - `~/.local/share/ez-bench/current`는 활성 버전 디렉터리를 가리킨다. 기존 DB·캐시·트레이스와 설정은 버전 디렉터리 밖에 유지한다. 기존 경로와 서비스 환경을 기록하되 인증값을 남기지 않는다.
 
 새 디렉터리에서 잠긴 의존성과 wheel을 설치한다. 폐쇄망에서는 먼저 해당 플랫폼의 의존성을 로컬 캐시나 허용된 저장소에 준비한다.
 
 ```bash
 uv sync --frozen --no-dev --no-install-project
-uv pip install --python .venv/bin/python --no-deps dist/ez_bench-0.3.1-py3-none-any.whl
+uv pip install --python .venv/bin/python --no-deps dist/ez_bench-0.4.0-py3-none-any.whl
 .venv/bin/ez-bench --help
 ```
 
@@ -33,12 +33,15 @@ uv pip install --python .venv/bin/python --no-deps dist/ez_bench-0.3.1-py3-none-
 
 다른 터미널에서 같은 포트의 다음 경로를 GET으로 확인한다. 검사를 마치면 시작한 임시 서버만 종료한다.
 
-- `/api/health`의 버전은 `0.3.1`이고 `/`에서 로컬 웹 자산을 읽을 수 있어야 한다.
+- `/api/health`의 버전은 `0.4.0`이고 `/`에서 로컬 웹 자산을 읽을 수 있어야 한다.
 - `/api/ez-code/status`의 `transport`는 `disabled`다. `/api/targets?independent=true`에서 독립 타깃 목록을 확인할 수 있다. 등록된 타깃이 없어도 동작한다.
 - `/api/v1/results/latest`와 CLI 모두 빈 이력에서 `{"api_version":1,"results":[]}`를 반환한다. 모델 호출이나 실행 생성은 필요 없다.
 
 ## 연동과 버전 호환
 
+- v0.4.0은 기존 스키마 v2를 유지하며 완료된 결과의 변경을 감지하는 `result_revision` 테이블과 트리거를 추가한다. 첫 기동 전에 SQLite 백업과 설정, 서비스 정의를 별도로 보관한다. 이전 계측 v1·v2의 점수와 시도 기록은 자동 재채점하지 않는다.
+- 새 로컬 실행 템플릿은 설정 디렉터리의 `templates/`에 저장된다. 템플릿이 참조하는 원본 실행·데이터셋 캐시와 각 타깃 설정을 함께 유지한다. 실행 태그·메모와 비교 기준은 DB에 저장된다.
+- v0.3.1로 되돌리는 경우에도 전환 전 백업 복사본을 사용한다. 새 버전에서 생긴 실패 재평가 실행을 구버전이 일반 실행으로 해석할 수 있다.
 - 기본값은 `EZ_BENCH_EZ_CODE=auto`다. 독립 사용만 원하면 해당 서비스와 CLI 프로세스에 각각 `EZ_BENCH_EZ_CODE=off`를 적용한다. 이때 연결 타깃의 새 실행·재개·재시도는 불가하고 저장된 결과와 독립 타깃은 유지된다. 이 설정은 모델 통신이나 컨테이너 인터넷 정책과 별개다.
 - 연동을 사용하는 경우 기존 인스턴스 선택을 유지한다. 카탈로그가 404·405를 반환하는 구버전만 기존 상태 조회로 전환한다. 조합 조회 기능이 없으면 Provider별·모델별 통계만 사용한다. 상대 서비스 장애는 독립 실행과 로컬 최신 결과 조회를 막지 않는다. [사용량과 매핑](usage-launch.md)은 별도 문서에 정리했다.
 - v0.2.0·v0.3.0의 계측 기록은 그대로 조회한다. v0.3.1 첫 기동 시 SQLite 스키마 v2(`trial_blobs` 분리 및 정규화 인덱스)로 원자적·멱등 자동 마이그레이션이 수행되며, 이전 스키마 DB를 읽기 전용으로 열 때도 자동으로 레거시 폴백한다. [최신 결과](results-v1.md)는 저장된 근거로 경고를 계산하고 원본을 변경하지 않는다. 진단 사본은 명시적으로 재분석했을 때만 추가된다. 원본에 없던 실행 옵션과 잘린 로그는 복원할 수 없다.

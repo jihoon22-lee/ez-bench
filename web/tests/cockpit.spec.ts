@@ -834,3 +834,56 @@ test("즐겨찾기와 기준, 태그 필터를 실행 기록에 반영", async (
   await dialog.getByRole("button", { name: "저장" }).click();
   await expect(page.locator(".run-row")).toHaveCount(0);
 });
+
+test("100건씩 조회하고 필터를 바꾸면 첫 페이지로 돌아갑니다", async ({
+  page,
+}) => {
+  const request = page.request;
+  const created = await request.post("/api/runs?autostart=false", {
+    data: {
+      name: "목록 페이지 테스트",
+      target_ids: ["example-pi"],
+      preset: "custom",
+      benchmarks: ["terminal-bench"],
+      execution_mode: "mock",
+      repeats: 8,
+      max_tasks_per_benchmark: 20,
+    },
+  });
+  expect(created.ok()).toBe(true);
+  const id = (await created.json()).run.id;
+  const path = "/api/runs/" + id;
+  const calls: URL[] = [];
+  page.on("request", (req) => {
+    const url = new URL(req.url());
+    if (url.pathname === path + "/trials") calls.push(url);
+  });
+  try {
+    await page.goto("/#/runs/" + id + "/trials");
+    const rows = page.locator("tbody tr");
+    await expect(rows).toHaveCount(100);
+    await expect(page.getByText("1 / 2", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "다음", exact: true }).click();
+    await expect(rows).toHaveCount(60);
+    await expect(page.getByText("2 / 2", { exact: true })).toBeVisible();
+    await page.getByLabel("트라이얼 정렬").selectOption("duration");
+    await expect(page.getByText("1 / 2", { exact: true })).toBeVisible();
+    await expect(rows).toHaveCount(100);
+    await page.getByLabel("과제 검색", { exact: true }).fill("task-001");
+    await expect(rows).toHaveCount(8);
+    await expect(
+      page.getByRole("button", { name: "다음", exact: true }),
+    ).toHaveCount(0);
+    expect(calls.some((url) => url.searchParams.get("offset") === "100")).toBe(
+      true,
+    );
+    expect(calls.every((url) => url.searchParams.get("limit") === "100")).toBe(
+      true,
+    );
+    await capture(page, "page-filter");
+  } finally {
+    await page.goto("about:blank");
+    expect((await request.post(path + "/cancel")).ok()).toBeTruthy();
+    expect((await request.delete(path)).ok()).toBeTruthy();
+  }
+});

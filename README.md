@@ -2,16 +2,22 @@
 
 **ez-bench**는 실제 서빙되는 사내·로컬·무료/상용 모델과 코딩 에이전트 하네스(`opencode`, `pi`, `omp`)의 **결합 성능(실전 코딩·에이전트 수행력 + 하네스 효율성)**을 격리된 Harbor Docker 샌드박스에서 공정하고 재현 가능하게 비교·측정하는 독립 벤치마크 플랫폼입니다.
 
-[v0.3.1 릴리스 노트](release-notes/v0.3.1.md) · [로드맵 및 검증 기록](ROADMAP.md) · [아키텍처](docs/architecture.md) · [벤치마크 카탈로그](docs/benchmarks.md) · [개발 지침](AGENTS.md)
+[v0.4.0 릴리스 노트](release-notes/v0.4.0.md) · [로드맵 및 검증 기록](ROADMAP.md) · [아키텍처](docs/architecture.md) · [벤치마크 카탈로그](docs/benchmarks.md) · [개발 지침](AGENTS.md)
 
 ## 왜 ez-bench인가?
 
 같은 LLM이라도 **서빙 환경(양자화·컨텍스트·툴콜 파서) + 에이전트 하네스(시스템 프롬프트·편집 도구·서브에이전트 루프)** 조합에 따라 실전 통과율·턴 수·토큰 소모·도구 오류율이 크게 달라집니다. `ez-bench`는 외부 벤치마크 점수에 의존하지 않고, **내가 실제로 쓰는 하네스 바이너리와 서빙 모델 조합**을 표준 벤치마크 위에서 직접 측정합니다.
 
-## v0.3.1 핵심 기능 및 최적화
+## v0.4.0에서 달라진 점
 
-- **스토리지 v2 · 프록시·API·프런트엔드 전면 최적화** · SQLite 스키마 v2(`trial_blobs` 분리 + 정규화 컬럼 + 복합 인덱스 + 읽기/쓰기 WAL 커넥션 분리 + `latest_results` 캐시), 계측 프록시 `TCP_NODELAY` 및 단일 JSON 파싱, 리댁션 C-속도 프리필터, `GZip`·보안 헤더(`CSP`/`nosniff`/`X-Frame-Options`), React 코드 분할·동적 폰트 서브셋·선택적 SSE 무효화를 적용해 조회·쓰기·전송 성능을 대폭 개선했습니다.
-- **스케줄러·프록시·UI 안정성 강화** · 스케줄러 상태 락·워커 풀 장애 격리·도메인 예외 HTTP 매핑(400/404/409), 프록시 본문 상한(32 MiB)·연결 풀 수명 관리, ez-code Daemon 연결 장애 서킷 브레이커, React ErrorBoundary와 API 타임아웃을 갖췄습니다.
+- **다시 실행해도 남는 원본** · 인프라 장애만 재시도할 수 있습니다. 모든 실패를 다시 평가하면 별도 실행이 생성됩니다. 중단된 실행은 완료한 과제와 이전 시도를 보존한 채 재개합니다.
+- **같은 조건으로 비교** · 원본 실행을 복제하거나 템플릿으로 저장하고 모델과 추론 강도를 여러 개 지정합니다. 반복 수를 모두 충족한 공통 과제만 비교하거나 개선·회귀 과제를 찾아볼 수 있습니다.
+- **점수의 근거** · 실행 명세, 요청별 첫 토큰 지연, 이전 시도·실패에 사용한 토큰, 최초 도구 오류와 편집 복구를 확인합니다. 관측하지 못한 수치는 비워 둡니다.
+- **개인 작업 관리** · 실행에 태그, 메모, 즐겨찾기와 비교 기준을 붙입니다. 실시간 화면에서 진행 중인 요청과 종료된 과제의 토큰 수를 구분합니다. 완료 결과를 캐시하고 트라이얼 목록을 100건씩 읽습니다.
+
+[설치·전환·원복 절차](docs/deployment.md)와 [반복 통계 및 사용량 해석](docs/architecture.md#반복-표본과-재현-명세)을 확인하세요.
+
+## 주요 기능
 
 - **독립 실행과 최신 결과** · ez-code 없이 설치·실행할 수 있습니다. `EZ_BENCH_EZ_CODE=off`로 연동 탐색을 끌 수 있습니다. [결과 API v1](docs/results-v1.md)과 CLI는 로컬 이력에서 조건별 최신 실측을 조회합니다.
 - **실사용과 벤치 비교** · 지원되는 Daemon에서는 Provider와 모델 조합별로 두 지표의 표본·단위·경고를 나란히 볼 수 있습니다. [과거 ID 매핑과 실행 링크](docs/usage-launch.md)는 설정 화면으로 이동하며 실행을 시작하지 않습니다.
@@ -21,7 +27,7 @@
 - **하네스 공정성 통제** · 기본 `stock`(순정 격리: 사용자 스킬·플러그인·확장·MCP 제외, 모델·인증 정의만 최소 스테이징)과 `user`(실사용 프로필 스냅샷) 모드를 분리하고, `omp`의 보조 모델(`--smol`·`--slow`·`--plan`)까지 대상 모델에 강제 고정(`--offline`·`--no-prewalk`·`--no-judge`·`--no-spotlight`)합니다.
 - **호스트 투명 계측 프록시 + JSON 이중 수집** · `/t/<trial_id>/<임시 경로>` 기반 역프록시로 3개 하네스 공통 TTFT(평균·p95), tok/s, 입출력·캐시 토큰, 해결당 토큰(`tokens/solved`), 생성 요청당 시스템 프롬프트와 도구 정의의 크기(harness tax), 툴콜·편집 오류율, 429·5xx 재시도를 계측합니다.
 - **외부 벤치마크 · 5단 프리셋 · 결정적 층화 샘플링** · Harbor 공식 레지스트리의 외부 벤치마크 7종(`terminal-bench@2.0`, `aider-polyglot@1.0`, `swebench-verified@1.0`, `swebench_multilingual@1.0`, `swebenchpro@1.0`, `featurebench@1.0`, `livecodebench@6.0`)와 내장 오프라인 `ez-sanity`를 `sanity` · `balanced` · `precision` · `deep` · `custom` 프리셋으로 실행합니다.
-- **통계 신뢰도 & 자동 오류 분리** · Wilson 95% 신뢰구간, unbiased `pass@k`, `mean@k`, Paired Bootstrap 95% Delta CI, exact McNemar p-value를 계산하며, 인프라 장애(`infra_*`)와 모델 실패(`model_*`)를 자동 분리해 `retry --infra-only`로 인프라 오류만 재시도합니다.
+- **통계 신뢰도 & 자동 오류 분리** · Wilson 95% 신뢰구간, 반복 충족 표본의 `pass@k`와 전회 통과율, 짝 부트스트랩 95% 차이 구간, 단일 반복의 정확 McNemar 검정과 Holm 보정 p값을 계산하며, 인프라 장애(`infra_*`)와 모델 실패(`model_*`)를 자동 분리해 `retry --infra-only`로 인프라 오류만 재시도합니다.
 - **폐쇄망 사전 캐싱 · 에어갭 번들 · 풀 컨트롤 웹 콕핏 (CDN 0)** · `prefetch` 사전 캐시와 `bundle export/import` `.tar.gz` 반입, 실시간 SSE 모니터링·나란히 Diff/트레이스 비교가 가능한 CDN 0 React/TypeScript 웹 대시보드, 단일 정적 HTML 리포트 내보내기를 제공합니다.
 - **실행 간 분석** · 실행별 전체 표본과 공통 과제 표본을 구분합니다. Wilson 구간, 파레토 산점도, 토큰 구성, 하네스 세금 및 실패 분류, 시계열을 로컬 SVG로 표시합니다.
 - **계측과 복구** · 타임아웃 후에도 부분 결과와 마지막 출력을 저장합니다. 각 시도의 로그, Git·일반 작업공간의 변경 내역, 채점 결과를 나란히 볼 수 있습니다.
@@ -60,11 +66,11 @@ flowchart TB
 
 ## 설치 및 빠른 시작
 
-지원 환경은 Linux(x86_64, Ubuntu 24.04 / WSL2 검증)입니다. Python 3.12+와 `uv`를 준비하세요. 실제 평가는 Docker와 대상 하네스가 필요합니다. 설치와 기록 조회에는 ez-code나 모델 접속이 필요하지 않습니다. [릴리스](https://github.com/jihoon22-lee/ez-bench/releases/tag/v0.3.1)에서 받은 wheel에는 웹 번들이 포함되어 있습니다. 다운로드한 파일을 별도 환경에 설치할 수 있습니다.
+지원 환경은 Linux(x86_64, Ubuntu 24.04 / WSL2 검증)입니다. Python 3.12+와 `uv`를 준비하세요. 실제 평가는 Docker와 대상 하네스가 필요합니다. 설치와 기록 조회에는 ez-code나 모델 접속이 필요하지 않습니다. [릴리스](https://github.com/jihoon22-lee/ez-bench/releases/tag/v0.4.0)에서 받은 wheel에는 웹 번들이 포함되어 있습니다. 다운로드한 파일을 별도 환경에 설치할 수 있습니다.
 
 ```bash
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python ./ez_bench-0.3.1-py3-none-any.whl
+uv pip install --python .venv/bin/python ./ez_bench-0.4.0-py3-none-any.whl
 EZ_BENCH_EZ_CODE=off .venv/bin/ez-bench results latest
 EZ_BENCH_EZ_CODE=off .venv/bin/ez-bench serve
 ```
@@ -154,6 +160,22 @@ uv run ez-bench retry <run_id> --infra-only
 uv run ez-bench report <run_id> -o /tmp/report.html
 ```
 
+#### 실행 복제와 기록 정리
+
+`RUN_ID`는 `ez-bench status`에서 확인합니다. `rerun`은 원본 과제 순서와 지문을 확인합니다. 원본 기록을 삭제하면 그 기록에 연결한 템플릿을 다시 사용할 수 없습니다. 실측 설정을 복제할 때는 먼저 `--dry-run`으로 실행 범위와 관측 가능한 예상치를 확인하세요.
+
+```bash
+ez-bench annotate RUN_ID --tag weekly --favorite --baseline
+ez-bench status --tag weekly --json
+ez-bench manifest RUN_ID
+ez-bench templates save weekly RUN_ID
+ez-bench rerun --template weekly --thinking low --thinking high --dry-run
+ez-bench progress RUN_ID --server http://127.0.0.1:8785
+ez-bench trials RUN_ID --sort duration --limit 100
+```
+
+같은 데이터 디렉터리에서 동시에 최대 4개 트라이얼을 실행합니다. 같은 타깃에서 최종 인프라 오류가 5회 연속 발생하면 새 과제 배정을 보류합니다. 원인을 해결한 후 `resume`으로 남은 과제를 마치고 `retry --infra-only`로 인프라 오류만 재시도하세요. `retry --all-failed`는 모델 실패까지 포함한 진단용 복사본을 실행하며 최신 실측에서 제외됩니다.
+
 #### 트라이얼 진단
 
 대시보드 **트라이얼 → 과제명 → 결과 요약 / 채점 로그**와 CLI에서 같은 시도의 점수, 하네스 종료, 채점 유효성, 제출 코드 진단을 확인합니다. 예를 들어 채점 파일이 없으면 점수는 — 이고 인프라 오류로 집계합니다. 제출 코드의 컴파일 오류가 함께 발견되면 별도 표시합니다. 승인 요청으로 비정상 종료해도 채점에 통과했다면 통과와 경고가 함께 보입니다.
@@ -180,7 +202,7 @@ ez-bench reanalyze RUN_ID
 
 ```bash
 # 같은 타깃 ID를 실행 시각 순으로 추적
-uv run ez-bench compare RUN_A RUN_B --target lab-pi
+uv run ez-bench compare RUN_A RUN_B --target lab-pi --require-complete
 # ID가 바뀌었거나 다른 하네스라면 실행마다 타깃을 지정
 uv run ez-bench compare RUN_A RUN_B --pick RUN_A:old-pi --pick RUN_B:new-pi
 uv run ez-bench report RUN_A --compare RUN_B -o /tmp/compare.html
