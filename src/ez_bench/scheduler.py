@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import shutil
 import threading
 import time
 import uuid
@@ -19,6 +20,7 @@ from ez_bench.artifacts.bundle import check_task
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, get_preset
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.errors import BadRequestError, ConflictError, NotFoundError
+from ez_bench.execution.capacity import HOST_SLOTS, trial_slot
 from ez_bench.execution.experiments import source_tasks
 from ez_bench.execution.manifest import versions
 from ez_bench.execution.policy import describe_task
@@ -292,6 +294,11 @@ class RunScheduler:
         tasks: list[dict[str, Any]] = []
         warnings: list[str] = []
         blockers: list[str] = []
+        if req.execution_mode == ExecutionMode.HARBOR_OFFLINE:
+            if not shutil.which("docker"):
+                warnings.append("Docker 실행 파일을 확인할 수 없습니다.")
+            if shutil.disk_usage(self.paths.data_dir).free < 1024**3:
+                warnings.append("데이터 경로의 여유 공간이 1 GiB 미만입니다.")
 
         for bid in benchmarks:
             for task_id, path in plan[bid]:
@@ -355,7 +362,17 @@ class RunScheduler:
             "targets": target_rows,
             "total_trials": len(tasks) * len(selected) * repeats,
             "agent_budget_sec": seconds * len(selected),
-            "estimated_duration_sec": max(estimates) if len(estimates) == len(selected) else None,
+            "host_slots": HOST_SLOTS,
+            "estimated_duration_sec": max(
+                max(estimates),
+                round(
+                    sum(t * r["concurrency"] for t, r in zip(estimates, target_rows, strict=True))
+                    / HOST_SLOTS,
+                    1,
+                ),
+            )
+            if len(estimates) == len(selected)
+            else None,
             "warnings": warnings,
             "blockers": blockers,
             "ready": not blockers,
@@ -555,6 +572,7 @@ class RunScheduler:
         task_dir: Path | None,
         proxy: MeteringProxyServer | None,
         pause_ev: asyncio.Event,
+        strikes: dict[str, int],
     ) -> None:
         max_attempts = 1 + (
             run.guardrails.max_infra_retries if run.execution_mode != ExecutionMode.MOCK else 0
@@ -573,6 +591,8 @@ class RunScheduler:
                     await asyncio.to_thread(self.store.upsert_trial, trial)
                     return
 
+                if strikes[target.id] >= 5:
+                    return
                 await limiter.acquire()
                 await pause_ev.wait()
                 if self._cancel_flags.get(run.id):
@@ -580,38 +600,60 @@ class RunScheduler:
                     await asyncio.to_thread(self.store.upsert_trial, trial)
                     return
 
-                await asyncio.to_thread(
-                    self._emit,
-                    run.id,
-                    "trial_started",
-                    f"[{target.name}] {trial.benchmark_id}/{trial.task_id} (rep {trial.repeat_index + 1})",
-                    {"trial_id": trial.id, "target_id": target.id, "task_id": trial.task_id},
-                )
-                if trial.attempt and trial.status == TrialStatus.INFRA_ERROR:
-                    trial = _fresh_retry_trial(trial)
-
-                if trial.attempt:
-                    history = await asyncio.to_thread(self.store.attempts, trial.id)
-                    trial.previous_tokens = (
-                        sum(a.metrics.total_tokens for a in history)
-                        if len(history) == trial.attempt and all(a.metrics.usage_samples for a in history)
-                        else None
+                async with trial_slot(self.paths.db_path.parent, pause_ev):
+                    if strikes[target.id] >= 5:
+                        return
+                    await pause_ev.wait()
+                    await asyncio.to_thread(
+                        self._emit,
+                        run.id,
+                        "trial_started",
+                        f"[{target.name}] {trial.benchmark_id}/{trial.task_id} (rep {trial.repeat_index + 1})",
+                        {"trial_id": trial.id, "target_id": target.id, "task_id": trial.task_id},
                     )
-                updated = await execute_trial(
-                    trial=trial,
-                    target=target,
-                    task_dir=task_dir,
-                    paths=self.paths,
-                    store=self.store,
-                    guardrails=run.guardrails,
-                    profile_mode=run.profile_mode,
-                    thinking_level=target.thinking_level or run.thinking_level,
-                    pin_single_model=run.pin_single_model,
-                    execution_mode=run.execution_mode,
-                    proxy=proxy,
-                    corp_net=self.corp_net,
-                )
+                    if trial.attempt and trial.status == TrialStatus.INFRA_ERROR:
+                        trial = _fresh_retry_trial(trial)
 
+                    if trial.attempt:
+                        history = await asyncio.to_thread(self.store.attempts, trial.id)
+                        trial.previous_tokens = (
+                            sum(a.metrics.total_tokens for a in history)
+                            if len(history) == trial.attempt and all(a.metrics.usage_samples for a in history)
+                            else None
+                        )
+                    updated = await execute_trial(
+                        trial=trial,
+                        target=target,
+                        task_dir=task_dir,
+                        paths=self.paths,
+                        store=self.store,
+                        guardrails=run.guardrails,
+                        profile_mode=run.profile_mode,
+                        thinking_level=target.thinking_level or run.thinking_level,
+                        pin_single_model=run.pin_single_model,
+                        execution_mode=run.execution_mode,
+                        proxy=proxy,
+                        corp_net=self.corp_net,
+                    )
+
+                will_retry = (
+                    updated.status == TrialStatus.INFRA_ERROR
+                    and updated.failure_category.value in ("infra_rate_limit", "infra_upstream")
+                    and attempt_idx + 1 < max_attempts
+                    and not self._cancel_flags.get(run.id)
+                )
+                if not will_retry and run.execution_mode != ExecutionMode.MOCK and strikes[target.id] < 5:
+                    strikes[target.id] = (
+                        strikes[target.id] + 1 if updated.status == TrialStatus.INFRA_ERROR else 0
+                    )
+                    if strikes[target.id] == 5:
+                        await asyncio.to_thread(
+                            self._emit,
+                            run.id,
+                            "target_paused",
+                            f"{target.name} · 연속 인프라 오류 5회, 신규 시작 보류",
+                            {"target_id": target.id},
+                        )
             refreshed_run = await asyncio.to_thread(self.store.recompute_run_counts, run.id)
             await asyncio.to_thread(
                 self._emit,
@@ -628,12 +670,7 @@ class RunScheduler:
                 },
             )
 
-            if (
-                updated.status == TrialStatus.INFRA_ERROR
-                and updated.failure_category.value in ("infra_rate_limit", "infra_upstream")
-                and attempt_idx + 1 < max_attempts
-                and not self._cancel_flags.get(run.id)
-            ):
+            if will_retry:
                 delay = min(
                     run.guardrails.backoff_max_sec,
                     run.guardrails.backoff_base_sec * (2**attempt_idx),
@@ -698,6 +735,8 @@ class RunScheduler:
         for t in pending:
             queue.put_nowait(t)
 
+        strikes: dict[str, int] = defaultdict(int)
+
         async def _pool_worker() -> None:
             while True:
                 try:
@@ -714,6 +753,7 @@ class RunScheduler:
                         task_dir=task_path_map.get((trial.benchmark_id, trial.task_id)),
                         proxy=proxy,
                         pause_ev=pause_ev,
+                        strikes=strikes,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -766,6 +806,16 @@ class RunScheduler:
             final.finished_at = utc_now_iso()
             await asyncio.to_thread(self.store.save_run, final)
             await asyncio.to_thread(self._emit, run_id, "run_cancelled", "Run cancelled by user")
+        elif final.completed_trials < final.total_trials:
+            final.status = RunStatus.PAUSED
+            final.finished_at = None
+            await asyncio.to_thread(self.store.save_run, final)
+            await asyncio.to_thread(
+                self._emit,
+                run_id,
+                "run_paused",
+                "인프라 오류가 반복된 타깃의 대기 작업이 남았습니다. 환경 확인 후 재개하세요.",
+            )
         else:
             final.status = RunStatus.COMPLETED
             final.finished_at = utc_now_iso()

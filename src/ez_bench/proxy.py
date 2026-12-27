@@ -16,6 +16,7 @@ import socket
 import ssl
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -62,6 +63,8 @@ class TrialProxyRoute:
     extra_secrets: tuple[str, ...] = field(default=(), repr=False)
     model: str = ""
     pin_single_model: bool = False
+    rpm_limit: int | None = None
+    tpm_limit: int | None = None
     route_key: str = field(default_factory=lambda: secrets.token_urlsafe(24), repr=False)
 
 
@@ -250,6 +253,8 @@ class MeteringProxyServer:
         self.bound_port: int = port
         self.corp_net = corp_net or CorporateNetworkConfig.discover()
         self._routes: dict[str, TrialProxyRoute] = {}
+        self._traffic: dict[str, deque[tuple[float, int]]] = {}
+        self._next_request: dict[str, float] = {}
         self._stats: dict[str, ProxyTrialStats] = {}
         self._lock = threading.RLock()
         self._server: uvicorn.Server | None = None
@@ -342,6 +347,30 @@ class MeteringProxyServer:
             ).encode()
         ).digest()
 
+    async def _pace(self, route: TrialProxyRoute) -> bool:
+        """Pace generation requests per upstream. TPM can use only observed usage."""
+        key = route.upstream_base_url.rstrip("/")
+        while True:
+            with self._lock:
+                if self._routes.get(route.trial_id) is not route:
+                    return False
+                peers = [r for r in self._routes.values() if r.upstream_base_url.rstrip("/") == key]
+                rpm = min((r.rpm_limit for r in peers if r.rpm_limit), default=0)
+                tpm = min((r.tpm_limit for r in peers if r.tpm_limit), default=0)
+                if not rpm and not tpm:
+                    return True
+                now = time.monotonic()
+                samples = self._traffic.setdefault(key, deque())
+                while samples and samples[0][0] <= now - 60:
+                    samples.popleft()
+                delay = self._next_request.get(key, 0) - now
+                if tpm and samples and sum(tokens for _, tokens in samples) >= tpm:
+                    delay = max(delay, samples[0][0] + 60 - now)
+                if delay <= 0:
+                    self._next_request[key] = now + 60 / rpm if rpm else now
+                    return True
+            await asyncio.sleep(min(delay, 0.5))
+
     def _build_app(self) -> FastAPI:
         @asynccontextmanager
         async def lifespan(_app: FastAPI):
@@ -411,6 +440,8 @@ class MeteringProxyServer:
                 ):
                     stats.model_mismatch = True
 
+            if inference and not await self._pace(route):
+                return Response(status_code=410)
             client = self._ensure_client()
             meter = StreamMeter()
             start = time.perf_counter()
@@ -418,6 +449,10 @@ class MeteringProxyServer:
             def finish() -> None:
                 with self._lock:
                     stats.record(info, meter, start, time.perf_counter(), fingerprint)
+                    if inference and meter.usage.reported:
+                        window = self._traffic.get(route.upstream_base_url.rstrip("/"))
+                        if window is not None:
+                            window.append((time.monotonic(), meter.usage.input + meter.usage.output))
 
             try:
                 req = client.build_request(method=request.method, url=url, headers=headers, content=body)

@@ -30,24 +30,6 @@ SCHEMA_VERSION = 2
 MAX_EVENTS_PER_RUN = 5000
 _BLOB_FIELDS = frozenset({"diff_excerpt", "verifier_output", "last_output"})
 
-_EPOCH_LOCK = threading.Lock()
-_DB_EPOCHS: dict[str, int] = {}
-
-
-def get_db_epoch(db_path: Path) -> int:
-    key = str(db_path.resolve())
-    with _EPOCH_LOCK:
-        return _DB_EPOCHS.get(key, 0)
-
-
-def bump_db_epoch(db_path: Path) -> int:
-    key = str(db_path.resolve())
-    with _EPOCH_LOCK:
-        nxt = _DB_EPOCHS.get(key, 0) + 1
-        _DB_EPOCHS[key] = nxt
-        return nxt
-
-
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
@@ -203,6 +185,38 @@ def _reading(method):
     return read
 
 
+def _install_result_revision(conn: sqlite3.Connection) -> None:
+    """A cross-process revision of the completed-result projection, independent of live events."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS result_revision(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            identity TEXT NOT NULL, revision INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO result_revision VALUES(1,hex(randomblob(16)),0);
+    """)
+    for table in ("runs", "trials", "trial_blobs"):
+        for change in ("INSERT", "UPDATE", "DELETE"):
+            refs = ("NEW", "OLD") if change == "UPDATE" else (("OLD",) if change == "DELETE" else ("NEW",))
+            checks = []
+            for ref in refs:
+                if table == "runs":
+                    checks.append(f"{ref}.status='completed'")
+                elif table == "trials":
+                    checks.append(f"EXISTS(SELECT 1 FROM runs WHERE id={ref}.run_id AND status='completed')")
+                else:
+                    checks.append(
+                        f"EXISTS(SELECT 1 FROM trials t JOIN runs r ON r.id=t.run_id WHERE t.id={ref}.trial_id AND r.status='completed')"
+                    )
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS track_{table}_{change} AFTER {change} ON {table}
+                WHEN {" OR ".join(checks)}
+                BEGIN UPDATE result_revision SET revision=revision+1 WHERE singleton=1; END
+            """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_trial_page ON trials(run_id,benchmark_id,task_id,target_id,repeat_index,id)"
+    )
+
+
 class BenchStore:
     """Thread-safe SQLite WAL + JSONL store with separated readers and blob storage."""
 
@@ -220,8 +234,8 @@ class BenchStore:
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
             self._migrate_if_needed()
+            _install_result_revision(self._conn)
             self._conn.commit()
-        bump_db_epoch(self.paths.db_path)
 
     def _migrate_if_needed(self) -> None:
         version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
@@ -300,7 +314,6 @@ class BenchStore:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
-        bump_db_epoch(self.paths.db_path)
 
     def _read_conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -438,6 +451,21 @@ class BenchStore:
             if row is None:
                 raise NotFoundError("Run not found")
         return RunRecord.model_validate_json(row["payload_json"])
+
+    @_reading
+    def completed_revision(self, run_ids: list[str]) -> tuple | None:
+        if not run_ids or len(run_ids) > 100:
+            return None
+        marks = ",".join("?" for _ in run_ids)
+        row = (
+            self._read_conn()
+            .execute(
+                f"SELECT identity,revision FROM result_revision WHERE singleton=1 AND (SELECT COUNT(*) FROM runs WHERE id IN ({marks}) AND status='completed')=?",
+                (*run_ids, len(run_ids)),
+            )
+            .fetchone()
+        )
+        return tuple(row) if row else None
 
     @_reading
     def get_run(self, run_id: str) -> RunRecord | None:
@@ -754,6 +782,106 @@ class BenchStore:
             include_blobs=include_blobs,
         )
         return [_hydrate_trial(r, include_blobs=include_blobs) for r in rows]
+
+    @_reading
+    def trial_page(
+        self,
+        run_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        q: str = "",
+        status: TrialStatus | None = None,
+        target_id: str | None = None,
+        benchmark_id: str | None = None,
+        category: str | None = None,
+        task_id: str | None = None,
+        sort: str = "task",
+    ) -> dict[str, Any]:
+        """Bound the list payload. Full evidence remains in the trace API."""
+        db = self._read_conn()
+        fields = {
+            "status": status,
+            "target_id": target_id,
+            "benchmark_id": benchmark_id,
+            "failure_category": category,
+            "task_id": task_id,
+        }
+        clauses = ["run_id=?"]
+        args = [run_id]
+        for field, value in fields.items():
+            if value:
+                clauses.append(f"{field}=?")
+                args.append(str(value))
+        if q:
+            clauses.append("instr(lower(task_id),lower(?))>0")
+            args.append(q)
+        where = " AND ".join(clauses)
+        order = {"task": "", "duration": "duration_sec DESC,", "recent": "updated_at DESC,"}[
+            sort
+        ] + "benchmark_id,task_id,target_id,repeat_index,id"
+        db.execute("BEGIN")
+        try:
+            total = db.execute("SELECT count(*) FROM trials WHERE " + where, args).fetchone()[0]
+            categories = [
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT failure_category FROM trials WHERE run_id=? AND failure_category!='none' ORDER BY failure_category",
+                    (run_id,),
+                )
+            ]
+            rows = db.execute(
+                "SELECT payload_json FROM trials WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
+                (*args, limit, offset),
+            ).fetchall()
+        finally:
+            db.rollback()
+        result = []
+        for row in rows:
+            data = json.loads(row[0])
+            brief = {
+                k: data.get(k)
+                for k in (
+                    "id",
+                    "run_id",
+                    "target_id",
+                    "task_id",
+                    "benchmark_id",
+                    "harness",
+                    "model",
+                    "repeat_index",
+                    "attempt",
+                    "status",
+                    "stage",
+                    "started_at",
+                    "stage_started_at",
+                    "failure_category",
+                    "telemetry_status",
+                    "adapter_status",
+                    "effective_timeout_sec",
+                    "last_tool",
+                )
+            }
+            brief["metrics"] = {
+                k: data.get("metrics", {}).get(k)
+                for k in ("duration_sec", "turns", "total_tokens", "usage_samples", "output_tokens")
+            }
+            d = data.get("diagnostics")
+            brief["diagnostics"] = (
+                {
+                    k: d.get(k)
+                    for k in (
+                        "warning_codes",
+                        "submission_issue",
+                        "build_failed",
+                        "repeated_tool_name_errors",
+                    )
+                }
+                if d
+                else None
+            )
+            result.append(brief)
+        return {"trials": result, "total": total, "categories": categories, "limit": limit, "offset": offset}
 
     def list_trials_compact_dicts(
         self,
