@@ -50,6 +50,8 @@ function RunActions({ run }: { run: RunRecord }) {
       void cache.invalidateQueries({ queryKey: ["history", run.id] });
       void cache.invalidateQueries({ queryKey: ["run", run.id] });
       setConfirm("");
+      if (data.run_id && data.run_id !== run.id)
+        window.location.hash = hashRun(data.run_id);
       if (data.run?.reanalysis_of) window.location.hash = hashRun(data.run.id);
     },
   });
@@ -127,6 +129,11 @@ function RunActions({ run }: { run: RunRecord }) {
           onDeleted={() => (window.location.hash = "#/runs")}
         />
       </div>
+      {run.diagnostic_of && (
+        <Alert tone="warn">
+          실패 과제 재평가 · 원본 {run.diagnostic_of} · 최신 실측에서 제외
+        </Alert>
+      )}
       {!confirm && <Alert>{control.error?.message}</Alert>}
       {confirm && (
         <Modal
@@ -146,7 +153,7 @@ function RunActions({ run }: { run: RunRecord }) {
                 ? "대기 중인 트라이얼을 다시 시작합니다."
                 : confirm.endsWith("true")
                   ? "인프라 오류로 끝난 트라이얼을 재실행합니다."
-                  : "실패·인프라 오류·취소 상태의 트라이얼을 재실행합니다. 이전 시도는 상세 화면에 남습니다."}
+                  : "실패·인프라 오류·취소 과제를 별도 실행으로 재평가합니다. 원본 점수와 최신 실측은 유지됩니다."}
           </p>
           {confirm !== "cancel" && run.execution_mode !== "mock" && (
             <Alert tone="warn">실모델 호출 비용이 발생할 수 있습니다.</Alert>

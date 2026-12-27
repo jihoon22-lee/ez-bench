@@ -266,7 +266,12 @@ class BenchStore:
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            if self._conn.in_transaction:
+                # Nested mutations share the outer transaction and commit boundary.
+                yield self._conn
+                return
             try:
+                self._conn.execute("BEGIN IMMEDIATE")
                 yield self._conn
                 self._conn.commit()
             except BaseException:
@@ -307,6 +312,13 @@ class BenchStore:
         self._local = threading.local()
         with self._lock:
             self._conn.close()
+
+    def create_plan(self, run: RunRecord, trials: list[TrialRecord]) -> None:
+        if len(trials) != run.total_trials or not trials or any(t.run_id != run.id for t in trials):
+            raise BadRequestError("실행 계획과 트라이얼 목록이 일치하지 않습니다.")
+        with self._write_tx():
+            self.create_run(run)
+            self.bulk_create_trials(trials)
 
     def create_run(self, run: RunRecord) -> RunRecord:
         run.name = redact_text(run.name)
@@ -756,6 +768,7 @@ class BenchStore:
                    AND r.profile_mode = ?
                    AND r.execution_mode = ?
                    AND r.reanalysis_of IS NULL
+                   AND json_extract(r.payload_json,'$.diagnostic_of') IS NULL
                  ORDER BY t.updated_at DESC
                  LIMIT 500
                 """,
@@ -853,17 +866,27 @@ class BenchStore:
                     trial_updates,
                 )
                 conn.executemany("DELETE FROM trial_blobs WHERE trial_id = ?", blob_deletes)
-        self.recompute_run_counts(run_id)
+                self._update_counts(conn, run_id, queued=True)
         return reset
 
     def recompute_run_counts(self, run_id: str) -> RunRecord | None:
-        run = self.get_run(run_id)
-        if run is None:
+        with self._write_tx() as conn:
+            return self._update_counts(conn, run_id)
+
+    def _update_counts(
+        self, conn: sqlite3.Connection, run_id: str, *, queued: bool = False
+    ) -> RunRecord | None:
+        row = conn.execute("SELECT payload_json FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
             return None
+        run = RunRecord.model_validate_json(row[0])
+        if queued:
+            run.status = RunStatus.QUEUED
+            run.finished_at = None
         counts = dict(
-            self._read_conn()
-            .execute("SELECT status, COUNT(*) FROM trials WHERE run_id = ? GROUP BY status", (run_id,))
-            .fetchall()
+            conn.execute(
+                "SELECT status, COUNT(*) FROM trials WHERE run_id = ? GROUP BY status", (run_id,)
+            ).fetchall()
         )
         run.total_trials = sum(counts.values())
         run.passed_trials = counts.get("passed", 0)
@@ -973,9 +996,7 @@ class BenchStore:
         if not trial or trial.run_id != run_id:
             return []
         path = self.trace_file_path(run_id, trial_id, attempt or trial.attempt)
-        if not path.is_file() and (
-            not attempt or (attempt == trial.attempt and trial.metrics_version == 1)
-        ):
+        if not path.is_file() and (not attempt or (attempt == trial.attempt and trial.metrics_version == 1)):
             path = self.trace_file_path(run_id, trial_id)
         return list(self.trace_events(path, offset=offset, limit=limit))
 
@@ -1025,20 +1046,27 @@ class BenchStore:
             run_id = row["id"]
             try:
                 with self.run_lock(run_id):
-                    if self._recover_run(run_id):
+                    if self.recover_owned_run(run_id):
                         count += 1
             except ValueError:
                 continue
         self.prune_stale_locks()
         return count
 
-    def _recover_run(self, run_id: str) -> bool:
+    def recover_owned_run(self, run_id: str) -> bool:
         run = self.get_run(run_id)
         if not run or run.status not in (RunStatus.RUNNING, RunStatus.PAUSED):
             return False
         running = self.list_trials(run.id, status=TrialStatus.RUNNING, include_blobs=True)
+        running.extend(self.list_trials(run.id, status=TrialStatus.CANCELLED, include_blobs=True))
         if run.status == RunStatus.PAUSED and not running:
             return False
+        with self._write_tx():
+            self._pause_interrupted(run, running)
+        self.append_event(run.id, "run_paused", "Interrupted work saved. Resume to continue.")
+        return True
+
+    def _pause_interrupted(self, run: RunRecord, running: list[TrialRecord]) -> None:
         for trial in running:
             trial.status = TrialStatus.CANCELLED
             trial.termination_reason = "interrupted"
@@ -1050,5 +1078,3 @@ class BenchStore:
         run.status = RunStatus.PAUSED
         self.save_run(run)
         self.recompute_run_counts(run.id)
-        self.append_event(run.id, "run_paused", "Server restarted; stranded running trials reset to pending.")
-        return True

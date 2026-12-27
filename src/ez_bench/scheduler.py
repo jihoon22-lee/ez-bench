@@ -56,6 +56,7 @@ _RETRY_PRESERVE_FIELDS = (
     "network_policy",
     "image_digest",
     "task_timeout_sec",
+    "metrics_version",
 )
 
 
@@ -131,7 +132,7 @@ class RunScheduler:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._pause_flags: dict[str, asyncio.Event] = {}
         self._cancel_flags: dict[str, bool] = {}
-        self._subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = defaultdict(list)
+        self._subscribers: dict[str, dict[asyncio.Queue, asyncio.AbstractEventLoop]] = defaultdict(dict)
 
     def ensure_proxy_started(self) -> MeteringProxyServer:
         with self._state_lock:
@@ -143,8 +144,7 @@ class RunScheduler:
 
     def shutdown(self) -> None:
         with self._state_lock:
-            for run_id, task in list(self._tasks.items()):
-                self._cancel_flags[run_id] = True
+            for task in list(self._tasks.values()):
                 if not task.done():
                     task.cancel()
             proxy = self._proxy
@@ -155,8 +155,6 @@ class RunScheduler:
     async def close(self) -> None:
         with self._state_lock:
             tasks = [t for t in self._tasks.values() if not t.done()]
-            for run_id in list(self._tasks):
-                self._cancel_flags[run_id] = True
         for task in tasks:
             task.cancel()
         if tasks:
@@ -166,14 +164,14 @@ class RunScheduler:
     def subscribe(self, run_id: str) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         with self._state_lock:
-            self._subscribers[run_id].append(q)
+            self._subscribers[run_id][q] = asyncio.get_running_loop()
         return q
 
     def unsubscribe(self, run_id: str, q: asyncio.Queue[dict[str, Any]]) -> None:
         with self._state_lock:
             subs = self._subscribers.get(run_id)
             if subs and q in subs:
-                subs.remove(q)
+                del subs[q]
 
     def _emit(self, run_id: str, kind: str, message: str, payload: dict[str, Any] | None = None) -> None:
         clean_payload = redact_obj(payload or {})
@@ -188,17 +186,19 @@ class RunScheduler:
             "created_at": utc_now_iso(),
         }
         with self._state_lock:
-            subs = list(self._subscribers.get(run_id, []))
-        for q in subs:
-            if q.full():
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
+            subs = list(self._subscribers.get(run_id, {}).items())
+        for queue, loop in subs:
+            # Database writes and events can originate in a worker thread.
             try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
-                pass
+                loop.call_soon_threadsafe(self._notify, queue, event)
+            except RuntimeError:
+                self.unsubscribe(run_id, queue)
+
+    @staticmethod
+    def _notify(queue: asyncio.Queue, event: dict) -> None:
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(event)
 
     def _resolve_task_plan(
         self, req: RunCreateRequest
@@ -244,7 +244,11 @@ class RunScheduler:
             return [(p.name, p) for p in selected]
         if req.execution_mode == ExecutionMode.MOCK:
             count = min(limit or 6, 20)
-            names = sorted(explicit_ids)[:limit] if explicit_ids else [f"{bid}-task-{i + 1:03d}" for i in range(count)]
+            names = (
+                sorted(explicit_ids)[:limit]
+                if explicit_ids
+                else [f"{bid}-task-{i + 1:03d}" for i in range(count)]
+            )
             return [(n, None) for n in names]
         raise BadRequestError(f"{bid}: 데이터셋을 먼저 캐시에 준비하세요.")
 
@@ -422,8 +426,7 @@ class RunScheduler:
             notes=req.notes,
             total_trials=len(trials),
         )
-        self.store.create_run(run)
-        self.store.bulk_create_trials(trials)
+        self.store.create_plan(run, trials)
         self._emit(
             run_id,
             "run_created",
@@ -485,6 +488,10 @@ class RunScheduler:
             ensure_targets_enabled(run.targets_snapshot)
             try:
                 return await self._execute_owned(run_id)
+            except asyncio.CancelledError:
+                if not self._cancel_flags.get(run_id):
+                    await asyncio.to_thread(self.store.recover_owned_run, run_id)
+                raise
             except Exception as exc:
                 logger.error("Run %s crashed: %s", run_id, redact_text(f"{type(exc).__name__}: {exc}"))
                 run = await asyncio.to_thread(self.store.recompute_run_counts, run_id) or run
@@ -609,7 +616,9 @@ class RunScheduler:
         if not run.started_at:
             run.started_at = utc_now_iso()
         await asyncio.to_thread(self.store.save_run, run)
-        await asyncio.to_thread(self._emit, run_id, "run_started", f"Run started ({run.execution_mode.value})")
+        await asyncio.to_thread(
+            self._emit, run_id, "run_started", f"Run started ({run.execution_mode.value})"
+        )
 
         proxy: MeteringProxyServer | None = None
         if run.execution_mode == ExecutionMode.HARBOR_OFFLINE and run.guardrails.use_metering_proxy:
@@ -686,11 +695,12 @@ class RunScheduler:
             if workers:
                 await asyncio.gather(*workers)
         except asyncio.CancelledError:
-            self._cancel_flags[run_id] = True
             for w in workers:
                 if not w.done():
                     w.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            if not self._cancel_flags.get(run_id):
+                raise
             for t in await asyncio.to_thread(self.store.list_trials, run_id, include_blobs=False):
                 if t.status in (TrialStatus.RUNNING, TrialStatus.PENDING):
                     t.status = TrialStatus.CANCELLED
@@ -733,7 +743,9 @@ class RunScheduler:
             ev.clear()
             run.status = RunStatus.PAUSED
             self.store.save_run(run)
-            self._emit(run_id, "run_paused", "Run paused (active trials will finish cleanly, queued trials held)")
+            self._emit(
+                run_id, "run_paused", "Run paused (active trials will finish cleanly, queued trials held)"
+            )
             return run
 
     def resume_run(self, run_id: str) -> RunRecord:
@@ -791,9 +803,54 @@ class RunScheduler:
             if run.execution_mode == ExecutionMode.EZ_CODE_DAEMON:
                 raise BadRequestError("ez-code Daemon is read-only")
             with self.store.run_lock(run_id):
-                reset = self.store.reset_trials_for_retry(run_id, infra_only=infra_only)
+                if infra_only:
+                    reset = self.store.reset_trials_for_retry(run_id)
+                else:
+                    reset = self._diagnostic_run(run)
+                    if reset:
+                        run_id = reset[0].run_id
             mode_lbl = "infra-only" if infra_only else "all-failed"
             self._emit(run_id, "run_retry", f"Reset {len(reset)} trials ({mode_lbl}) for retry")
             if reset and auto_start:
                 self.start_run_background(run_id)
             return {"run_id": run_id, "reset_count": len(reset), "infra_only": infra_only}
+
+    def _diagnostic_run(self, original: RunRecord) -> list[TrialRecord]:
+        """Give failures another attempt without selectively inflating the baseline."""
+        rows = [
+            t
+            for t in self.store.list_trials(original.id, include_blobs=False)
+            if t.status in (TrialStatus.INFRA_ERROR, TrialStatus.FAILED, TrialStatus.CANCELLED)
+        ]
+        if not rows:
+            return []
+        rid = f"run-{uuid.uuid4().hex[:10]}"
+        target_ids = {t.target_id for t in rows}
+        targets = [t for t in original.targets_snapshot if t.id in target_ids]
+        child = original.model_copy(
+            update=dict(
+                id=rid,
+                name=f"{original.name} · 실패 재평가",
+                diagnostic_of=original.id,
+                status=RunStatus.QUEUED,
+                created_at=utc_now_iso(),
+                started_at=None,
+                finished_at=None,
+                targets_snapshot=targets,
+                target_ids=[t.id for t in targets],
+                benchmarks=list(dict.fromkeys(t.benchmark_id for t in rows)),
+                total_trials=len(rows),
+                completed_trials=0,
+                passed_trials=0,
+                failed_trials=0,
+                infra_error_trials=0,
+            )
+        )
+        trials = [
+            _fresh_retry_trial(t).model_copy(
+                update=dict(id=f"{rid}-{uuid.uuid4().hex[:12]}", run_id=rid, attempt=0)
+            )
+            for t in rows
+        ]
+        self.store.create_plan(child, trials)
+        return trials

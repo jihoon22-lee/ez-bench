@@ -107,6 +107,7 @@ export interface GuardrailConfig {
 export interface RunRecord {
   metrics_version: number;
   reanalysis_of: string | null;
+  diagnostic_of?: string | null;
   id: string;
   name: string;
   status: RunStatus;
@@ -528,6 +529,7 @@ export interface Observation {
   source: string;
   metrics_version: number;
   reanalysis_of: string | null;
+  diagnostic_of?: string | null;
   harness_versions: string[];
   provider_version: string | null;
   binary_digest: string | null;
