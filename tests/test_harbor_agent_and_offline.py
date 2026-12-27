@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import yaml
 from harbor.models.agent.context import AgentContext
 
 from ez_bench.adapters.harbor_agent import (
@@ -145,7 +147,8 @@ async def test_offline_agent_missing_binary_raises(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_offline_docker_context_and_unix_relay(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("folder", ["offline", "긴경로" * 20], ids=["usual", "long-utf8"])
+async def test_offline_docker_context_and_unix_relay(tmp_path: Path, monkeypatch, folder) -> None:
     paths = BenchPaths.resolve(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
     task_dir = ensure_builtin_sanity_tasks(paths)[0]
 
@@ -177,7 +180,7 @@ async def test_offline_docker_context_and_unix_relay(tmp_path: Path, monkeypatch
             "reasons": [],
         },
     )
-    offline_tmp = tmp_path / "offline"
+    offline_tmp = tmp_path / folder
     offline_tmp.mkdir()
     try:
         async with docker_context(
@@ -190,14 +193,23 @@ async def test_offline_docker_context_and_unix_relay(tmp_path: Path, monkeypatch
             assert local_url == "http://127.0.0.1:19171/t/demo/key"
             assert "network_mode: none" in overlay.read_text()
             assert "no-network" in (run_task / "task.toml").read_text()
-            sock_path = offline_tmp / "model" / "bridge.sock"
-            assert sock_path.is_socket()
+            (volume,) = yaml.safe_load(overlay.read_text())["services"]["main"]["volumes"]
+            mount = Path(volume.removesuffix(":/opt/ez-model:ro"))
+            expected = offline_tmp / "model"
+            sock_path = mount / "bridge.sock"
+            assert sock_path.is_socket() and len(os.fsencode(sock_path)) < 108
+            if len(os.fsencode(expected / "bridge.sock")) >= 108:
+                assert mount != expected and mount.parent.stat().st_mode & 0o077 == 0
+            else:
+                assert mount == expected
             reader, writer = await asyncio.open_unix_connection(str(sock_path))
             writer.write(b"ping")
             await writer.drain()
             reply = await reader.read(1024)
             writer.close()
             assert reply == b"ECHO:ping"
+        if mount != expected:
+            assert not mount.parent.exists()
     finally:
         server.close()
         await server.wait_closed()
@@ -214,7 +226,9 @@ def test_bundle_validation_and_preflight_edge_cases(tmp_path: Path, monkeypatch)
     chk = check_task(paths.cache_dir / "datasets" / "ez-sanity" / "sanity-01-fix-parser")
     assert not chk["ready"] and chk["reasons"]
 
-    pf = preflight(paths, ["ez-sanity"], task_ids=["sanity-01-fix-parser", "missing-task"], verify_runtime=False)
+    pf = preflight(
+        paths, ["ez-sanity"], task_ids=["sanity-01-fix-parser", "missing-task"], verify_runtime=False
+    )
     assert not pf["ready"]
     assert any(r["task_id"] == "missing-task" for r in pf["tasks"])
 

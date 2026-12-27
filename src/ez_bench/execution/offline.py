@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import shlex
 import shutil
 import socket
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -113,7 +115,13 @@ async def docker_context(
                     writer.close()
 
             mount = tmp / "model"
+            # Linux sockaddr_un.sun_path has 108 bytes including the terminator.
+            # A deep TMPDIR or non-ASCII path can exceed it before Docker starts.
+            if len(os.fsencode(mount / "bridge.sock")) >= 108:
+                private = stack.enter_context(tempfile.TemporaryDirectory(prefix="ez-bridge-", dir="/tmp"))
+                mount = Path(private) / "model"
             mount.mkdir(mode=0o755)
+            mount.chmod(0o755)
             sock = mount / "bridge.sock"
             server = await asyncio.start_unix_server(relay, path=str(sock))
             await stack.enter_async_context(server)

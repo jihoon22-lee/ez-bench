@@ -30,6 +30,7 @@ from ez_bench.catalog import (
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.execution.manifest import observe_container
 from ez_bench.execution.offline import docker_context
+from ez_bench.execution.persistence import finish_write
 from ez_bench.execution.policy import describe_task
 from ez_bench.failure_classifier import classify_trial_failure
 from ez_bench.models import (
@@ -230,7 +231,7 @@ async def execute_trial_harbor(
     trial.stage_started_at = trial.started_at
     trial.attempt += 1
     trial.status = TrialStatus.RUNNING
-    await asyncio.to_thread(store.upsert_trial, trial)
+    await finish_write(store.upsert_trial, trial)
 
     if task_dir is None or not await asyncio.to_thread(task_dir.is_dir):
         trial.status = TrialStatus.INFRA_ERROR
@@ -241,7 +242,7 @@ async def execute_trial_harbor(
         )
         trial.finished_at = utc_now_iso()
         trial.diagnostics = diagnose(trial, target.provider_version)
-        return await asyncio.to_thread(store.upsert_trial, trial)
+        return await finish_write(store.upsert_trial, trial)
 
     net = corp_net or CorporateNetworkConfig.discover()
     allow_env_vals, extra_secrets = _collect_allow_env_values(target)
@@ -263,7 +264,7 @@ async def execute_trial_harbor(
         trial.failure_reason = redact_text(str(exc), extra_secrets)
         trial.finished_at = utc_now_iso()
         trial.diagnostics = diagnose(trial, target.provider_version)
-        return await asyncio.to_thread(store.upsert_trial, trial)
+        return await finish_write(store.upsert_trial, trial)
 
     proxy_url_for_container, proxy_active, allow_env_vals, extra_secrets = _setup_trial_proxy(
         trial=trial,
@@ -346,10 +347,10 @@ async def execute_trial_harbor(
                         await observe_container(trial, trial_name)
                     trial.stage = hook.event.value
                     trial.stage_started_at = hook.timestamp.isoformat()
-                    await asyncio.to_thread(
+                    await finish_write(
                         store.update_trial_stage, trial.id, trial.stage, trial.stage_started_at
                     )
-                    await asyncio.to_thread(
+                    await finish_write(
                         store.append_event,
                         trial.run_id,
                         "trial_stage",
@@ -392,12 +393,12 @@ async def execute_trial_harbor(
             provider_version=target.provider_version,
         )
         _apply_post_trial_warnings(trial, summary, guardrails)
-        await asyncio.to_thread(publish_evidence, destination, trial, result_data, extra_secrets)
-        trial.trace_path = await asyncio.to_thread(
+        await finish_write(publish_evidence, destination, trial, result_data, extra_secrets)
+        trial.trace_path = await finish_write(
             store.write_trace_events, trial.run_id, trial.id, events, attempt=trial.attempt
         )
         trial.finished_at = utc_now_iso()
-        await asyncio.to_thread(store.upsert_trial, trial)
+        await finish_write(store.upsert_trial, trial)
         if cancelled:
             raise asyncio.CancelledError
         return trial

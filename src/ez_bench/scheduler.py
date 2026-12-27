@@ -23,6 +23,7 @@ from ez_bench.errors import BadRequestError, ConflictError, NotFoundError
 from ez_bench.execution.capacity import HOST_SLOTS, trial_slot
 from ez_bench.execution.experiments import source_tasks
 from ez_bench.execution.manifest import versions
+from ez_bench.execution.persistence import finish_write
 from ez_bench.execution.policy import describe_task
 from ez_bench.execution.targets import ensure_targets_enabled, select_targets
 from ez_bench.models import (
@@ -563,16 +564,16 @@ class RunScheduler:
                 return await self._execute_owned(run)
             except asyncio.CancelledError:
                 if self._cancel_flags.get(run_id):
-                    return await asyncio.to_thread(self.store.cancel_unfinished, run_id)
-                await asyncio.to_thread(self.store.recover_owned_run, run_id)
+                    return await finish_write(self.store.cancel_unfinished, run_id)
+                await finish_write(self.store.recover_owned_run, run_id)
                 raise
             except Exception as exc:
                 logger.error("Run %s crashed: %s", run_id, redact_text(f"{type(exc).__name__}: {exc}"))
-                run = await asyncio.to_thread(self.store.recompute_run_counts, run_id) or run
+                run = await finish_write(self.store.recompute_run_counts, run_id) or run
                 run.status = RunStatus.FAILED
                 run.finished_at = utc_now_iso()
-                await asyncio.to_thread(self.store.save_run, run)
-                await asyncio.to_thread(self._emit, run.id, "run_failed", f"{type(exc).__name__}: {exc}")
+                await finish_write(self.store.save_run, run)
+                await finish_write(self._emit, run.id, "run_failed", f"{type(exc).__name__}: {exc}")
                 return run
             finally:
                 with self._state_lock:
@@ -617,7 +618,7 @@ class RunScheduler:
                     if strikes[target.id] >= 5:
                         return
                     await pause_ev.wait()
-                    await asyncio.to_thread(
+                    await finish_write(
                         self._emit,
                         run.id,
                         "trial_started",
@@ -661,7 +662,7 @@ class RunScheduler:
                         trial.failure_reason = detail
                         trial.termination_reason = "runtime_error"
                         trial.finished_at = utc_now_iso()
-                        updated = await asyncio.to_thread(self.store.upsert_trial, trial)
+                        updated = await finish_write(self.store.upsert_trial, trial)
 
                 will_retry = (
                     updated.status == TrialStatus.INFRA_ERROR
@@ -674,15 +675,15 @@ class RunScheduler:
                         strikes[target.id] + 1 if updated.status == TrialStatus.INFRA_ERROR else 0
                     )
                     if strikes[target.id] == 5:
-                        await asyncio.to_thread(
+                        await finish_write(
                             self._emit,
                             run.id,
                             "target_paused",
                             f"{target.name} · 연속 인프라 오류 5회, 신규 시작 보류",
                             {"target_id": target.id},
                         )
-            refreshed_run = await asyncio.to_thread(self.store.recompute_run_counts, run.id)
-            await asyncio.to_thread(
+            refreshed_run = await finish_write(self.store.recompute_run_counts, run.id)
+            await finish_write(
                 self._emit,
                 run.id,
                 "trial_finished",
@@ -702,7 +703,7 @@ class RunScheduler:
                     run.guardrails.backoff_max_sec,
                     run.guardrails.backoff_base_sec * (2**attempt_idx),
                 )
-                await asyncio.to_thread(
+                await finish_write(
                     self._emit,
                     run.id,
                     "trial_backoff",
@@ -727,10 +728,8 @@ class RunScheduler:
         run.finished_at = None
         if not run.started_at:
             run.started_at = utc_now_iso()
-        await asyncio.to_thread(self.store.save_run, run)
-        await asyncio.to_thread(
-            self._emit, run_id, "run_started", f"Run started ({run.execution_mode.value})"
-        )
+        await finish_write(self.store.save_run, run)
+        await finish_write(self._emit, run_id, "run_started", f"Run started ({run.execution_mode.value})")
 
         proxy: MeteringProxyServer | None = None
         if run.execution_mode == ExecutionMode.HARBOR_OFFLINE and run.guardrails.use_metering_proxy:
@@ -796,12 +795,12 @@ class RunScheduler:
             await asyncio.gather(*workers, return_exceptions=True)
             raise
 
-        final = await asyncio.to_thread(self.store.recompute_run_counts, run_id) or run
+        final = await finish_write(self.store.recompute_run_counts, run_id) or run
         if final.completed_trials < final.total_trials:
             final.status = RunStatus.PAUSED
             final.finished_at = None
-            await asyncio.to_thread(self.store.save_run, final)
-            await asyncio.to_thread(
+            await finish_write(self.store.save_run, final)
+            await finish_write(
                 self._emit,
                 run_id,
                 "run_paused",
@@ -810,8 +809,8 @@ class RunScheduler:
         else:
             final.status = RunStatus.COMPLETED
             final.finished_at = utc_now_iso()
-            await asyncio.to_thread(self.store.save_run, final)
-            await asyncio.to_thread(
+            await finish_write(self.store.save_run, final)
+            await finish_write(
                 self._emit,
                 run_id,
                 "run_completed",
@@ -822,7 +821,7 @@ class RunScheduler:
                     "infra_error_trials": final.infra_error_trials,
                 },
             )
-        await asyncio.to_thread(self.store.prune_run_events, run_id)
+        await finish_write(self.store.prune_run_events, run_id)
         return final
 
     def pause_run(self, run_id: str) -> RunRecord:

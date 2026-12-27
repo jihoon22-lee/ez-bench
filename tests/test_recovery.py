@@ -218,3 +218,65 @@ async def test_subscriptions_and_direct_run_release_state(engine):
     await scheduler.execute_run(run.id)
     assert run.id not in scheduler._subscribers
     assert run.id not in scheduler._pause_flags and run.id not in scheduler._cancel_flags
+
+
+@pytest.mark.parametrize("action", ["cancel", "shutdown"])
+async def test_worker_drains_late_start_write_before_giving_up_ownership(engine, monkeypatch, action):
+    """Cancelling an await on a thread does not cancel the SQLite write itself."""
+    import threading
+
+    scheduler, store = engine
+    run = plan(scheduler)
+    original = store.save_run
+    early = threading.Event()
+    resume = threading.Event()
+    finished = threading.Event()
+
+    def blocking_start(record, **kwargs):
+        if record.id == run.id and record.status == "running" and not early.is_set():
+            early.set()
+            try:
+                assert resume.wait(10)
+                return original(record, **kwargs)
+            finally:
+                finished.set()
+        return original(record, **kwargs)
+
+    monkeypatch.setattr(store, "save_run", blocking_start)
+    scheduler.start_run_background(run.id)
+    task = scheduler._tasks[run.id]
+    try:
+        assert await asyncio.to_thread(early.wait, 5)
+        if action == "cancel":
+            assert scheduler.cancel_run(run.id).status == "cancelled"
+            expected = "cancelled"
+        else:
+            task.cancel()
+            expected = "paused"
+        # Force the write to take longer than cancellation and recovery would.
+        early_finish, _ = await asyncio.wait({task}, timeout=0.15)
+    finally:
+        resume.set()
+    assert await asyncio.to_thread(finished.wait, 5)
+    await asyncio.gather(task, return_exceptions=True)
+    assert store.get_run(run.id).status == expected
+    assert not early_finish
+    assert not store.list_trials(run.id, status=TrialStatus.RUNNING)
+    if action == "cancel":
+        assert all(t.status == TrialStatus.CANCELLED for t in store.list_trials(run.id))
+        assert store.delete_finished_run(run.id)
+    else:
+        assert all(t.status == TrialStatus.PENDING for t in store.list_trials(run.id))
+
+
+async def test_cancellation_survives_outdated_executor_snapshots(engine):
+    from ez_bench.models import RunStatus
+
+    scheduler, store = engine
+    stale = plan(scheduler)
+    cancelled = scheduler.cancel_run(stale.id)
+    for status in (RunStatus.RUNNING, RunStatus.PAUSED, RunStatus.COMPLETED, RunStatus.FAILED):
+        stale.status = status
+        assert store.save_run(stale) == cancelled
+        assert store.get_run(stale.id) == cancelled
+    assert store.delete_finished_run(stale.id)

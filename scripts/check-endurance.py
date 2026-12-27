@@ -84,7 +84,7 @@ def exercise(client, args):
     for name in ids:
         spec = {"id": name, "name": name, "harness": name, "model": "demo/test"}
         client.post("/api/targets", json=spec).raise_for_status()
-    saved = deque()
+    saved: deque[tuple[str, str]] = deque()
     start = time.monotonic()
     stats = dict(
         version=__version__,
@@ -124,7 +124,7 @@ def exercise(client, args):
         run = client.post(url + "?autostart=false", json=data).raise_for_status().json()["run"]
         rid = run["id"]
         base = url + "/" + rid
-        saved.append(rid)
+        saved.append((rid, "cancelled" if n % 7 == 1 else "completed"))
         crash_trial = None
         if n % args.interrupt_every == 0:
             proc = subprocess.run([sys.executable, "-c", INTERRUPT, rid], timeout=60, check=False)
@@ -168,7 +168,7 @@ def exercise(client, args):
                 child = client.post(base + "/retry?infra_only=false").raise_for_status().json()
                 assert child["reset_count"] == result["failed_trials"] and child["run_id"] != rid
                 wait_for(client, child["run_id"], "completed")
-                saved.append(child["run_id"])
+                saved.append((child["run_id"], "completed"))
                 assert store.list_trials(rid) == rows
                 stats["diagnostics"] += 1
             trials = client.get(base + "/trials?compact=true&limit=100").raise_for_status().json()["trials"]
@@ -180,8 +180,17 @@ def exercise(client, args):
             stats["checked_trials"] += len(trials)
 
         while len(saved) > 24:
-            old_id = saved.popleft()
-            client.delete(url + "/" + old_id).raise_for_status()
+            old_id, expected = saved.popleft()
+            current = store.get_run(old_id)
+            assert current and current.status == expected, (
+                f"cycle {n}: expected retained {expected}, found {current.status if current else 'missing'}"
+            )
+            deletion = client.delete(url + "/" + old_id)
+            if not deletion.is_success:
+                raise RuntimeError(
+                    f"cycle {n}: HTTP {deletion.status_code} removing {expected} run, "
+                    f"executor active={client.app.state.scheduler.is_active(old_id)}"
+                )
             folder = store.paths.traces_dir / old_id
             if folder.exists():
                 shutil.rmtree(folder)

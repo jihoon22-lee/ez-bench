@@ -415,6 +415,7 @@ class BenchStore:
                        reanalysis_of = ?,
                        finished_at = ?
                  WHERE id = ?
+                   AND (status != 'cancelled' OR ? IN ('cancelled', 'queued'))
              RETURNING name,json_extract(payload_json,'$.tags') AS tags,
                        json_extract(payload_json,'$.favorite') AS favorite,
                        json_extract(payload_json,'$.baseline') AS baseline,
@@ -431,8 +432,15 @@ class BenchStore:
                     run.reanalysis_of,
                     run.finished_at,
                     run.id,
+                    run.status.value,
                 ),
             ).fetchone()
+            if row is None:
+                # A late executor update may race an explicit cancellation. Only
+                # a deliberate retry can move that record back to the queue.
+                saved = conn.execute("SELECT payload_json FROM runs WHERE id=?", (run.id,)).fetchone()
+                if saved is not None:
+                    return RunRecord.model_validate_json(saved[0])
         if row is not None:
             run.name = row["name"]
             run.tags = json.loads(row["tags"])
