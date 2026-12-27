@@ -19,6 +19,7 @@ from ez_bench.artifacts.bundle import check_task
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, get_preset
 from ez_bench.config import BenchPaths, CorporateNetworkConfig
 from ez_bench.errors import BadRequestError, ConflictError, NotFoundError
+from ez_bench.execution.experiments import source_tasks
 from ez_bench.execution.manifest import versions
 from ez_bench.execution.policy import describe_task
 from ez_bench.execution.targets import ensure_targets_enabled, select_targets
@@ -261,6 +262,7 @@ class RunScheduler:
         for previous in self.store.list_runs(limit=50):
             if (
                 previous.reanalysis_of
+                or previous.diagnostic_of
                 or previous.execution_mode != req.execution_mode
                 or previous.profile_mode != req.profile_mode
             ):
@@ -271,7 +273,21 @@ class RunScheduler:
 
     def plan_run(self, req: RunCreateRequest, targets: list[TargetSpec]) -> tuple[list[TargetSpec], dict]:
         selected = select_targets(req, targets)
-        benchmarks, plan, repeats = self._resolve_task_plan(req)
+        originals = source_tasks(self.store, req)
+        if originals:
+            plan = {}
+            caches = {}
+            for bid, task_id in originals:
+                if bid not in caches:
+                    caches[bid] = {p.name: p for p in discover_cached_tasks(self.paths, bid)}
+                path = caches[bid].get(task_id)
+                if path is None and req.execution_mode != ExecutionMode.MOCK:
+                    raise BadRequestError(f"원본 과제 캐시가 없습니다 · {bid}/{task_id}")
+                plan.setdefault(bid, []).append((task_id, path))
+            benchmarks = list(plan)
+            repeats = req.repeats or self.store.get_run(req.source_run_id).repeats
+        else:
+            benchmarks, plan, repeats = self._resolve_task_plan(req)
         guard = req.guardrails
         tasks: list[dict[str, Any]] = []
         warnings: list[str] = []
@@ -280,6 +296,14 @@ class RunScheduler:
         for bid in benchmarks:
             for task_id, path in plan[bid]:
                 task = describe_task(bid, task_id, path, guard)
+                if originals:
+                    orig = originals[bid, task_id]
+                    if orig.task_checksum and orig.task_checksum != task["task_checksum"]:
+                        blockers.append(f"{bid}/{task_id} · 원본과 내용 지문이 다릅니다.")
+                    if orig.dataset_version and orig.dataset_version != task["dataset_version"]:
+                        blockers.append(f"{bid}/{task_id} · 데이터셋 버전이 다릅니다.")
+                    if not orig.task_checksum and req.execution_mode != ExecutionMode.MOCK:
+                        warnings.append(f"{bid}/{task_id} · 원본 지문 미확인")
                 if (
                     guard.block_container_internet
                     and path
@@ -292,7 +316,15 @@ class RunScheduler:
                 tasks.append(task)
 
         seconds = sum(task["effective_timeout_sec"] for task in tasks) * repeats
-        last_targets = self._prior_targets(req)
+        if originals:
+            source = self.store.get_run(req.source_run_id)
+            if not source:
+                raise BadRequestError("복제할 실행이 삭제됐습니다.")
+            last_targets = {(t.source_target_id or t.id, t.model): t for t in source.targets_snapshot}
+            if source.profile_mode != req.profile_mode or source.guardrails != req.guardrails:
+                warnings.append("원본과 프로필 또는 실행 한도가 다릅니다.")
+        else:
+            last_targets = self._prior_targets(req)
         estimates: list[float] = []
         target_rows: list[dict[str, Any]] = []
 
@@ -305,6 +337,7 @@ class RunScheduler:
             target_rows.append(row)
 
         identity = {
+            "source_run_id": req.source_run_id,
             "seed": req.seed,
             "environment_notes": req.environment_notes,
             "tasks": tasks,
@@ -415,6 +448,7 @@ class RunScheduler:
         for index, trial in enumerate(trials):
             trial.plan_index = index
         run = RunRecord(
+            source_run_id=req.source_run_id,
             seed=req.seed,
             versions=versions(),
             environment_notes=req.environment_notes,
@@ -428,7 +462,7 @@ class RunScheduler:
             targets_snapshot=selected_targets,
             repeats=repeats,
             profile_mode=req.profile_mode,
-            thinking_level=req.thinking_level,
+            thinking_level=None if req.thinking_levels else req.thinking_level,
             pin_single_model=req.pin_single_model,
             execution_mode=req.execution_mode,
             guardrails=req.guardrails,

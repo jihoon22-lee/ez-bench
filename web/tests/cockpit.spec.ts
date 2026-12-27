@@ -757,3 +757,32 @@ test("어댑터 기본 옵션과 재개 시도 상태", async ({ page }) => {
   await capture(page, "adapter-attempt");
   await page.keyboard.press("Escape");
 });
+
+test("다중 강도 템플릿과 원본 과제 복제", async ({ page }, info) => {
+  const title = "회귀 검증 " + info.project.name;
+  await page.goto("/#/new");
+  await page.getByLabel("실행 방식").selectOption("mock");
+  await page.getByRole("button", { name: "등록 타깃 전체" }).click();
+  await page.getByLabel("추론 강도", { exact: true }).first().fill("low, high");
+  await expect(page.locator(".plan-total strong")).toHaveText("12");
+  await page.locator("summary").filter({ hasText: "실험 템플릿" }).click();
+  await page.getByLabel("템플릿 이름").fill(title);
+  await page.getByRole("button", { name: "템플릿 저장" }).click();
+  await page.getByRole("link", { name: title, exact: true }).click();
+  await expect(page.locator(".plan-total strong")).toHaveText("12");
+  await expect(
+    page.getByRole("button", { name: "템플릿 덮어쓰기" }),
+  ).toBeVisible();
+  await expect(
+    page.getByLabel("추론 강도", { exact: true }).first(),
+  ).toHaveValue("low, high");
+  await capture(page, "template");
+  await page.getByRole("button", { name: "모의 실행 시작" }).click();
+  await expect(page.locator("main .badge.completed")).toBeVisible({
+    timeout: 15000,
+  });
+  await page.getByRole("link", { name: "조건 복제" }).click();
+  await expect(page.getByText(/과제와 순서 고정/)).toBeVisible();
+  await expect(page.locator(".plan-total strong")).toHaveText("12");
+  await capture(page, "clone");
+});

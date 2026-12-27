@@ -120,3 +120,12 @@ describe("실행 링크 검증", () => {
     }
   });
 });
+
+it("loads a recipe from one unambiguous source", () => {
+  for (const url of ["source=old", "template=weekly"]) {
+    expect(launchError(new URLSearchParams(url), [])).toBeNull();
+    expect(
+      launchError(new URLSearchParams(url + "&target=other"), []),
+    ).toBeTruthy();
+  }
+});

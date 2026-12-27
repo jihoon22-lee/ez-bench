@@ -273,6 +273,8 @@ class RunCreateRequest(BaseModel):
     task_ids: list[str] = Field(default_factory=list)
     model_overrides: dict[str, list[str]] = Field(default_factory=dict)
     thinking_overrides: dict[str, str] = Field(default_factory=dict)
+    thinking_levels: dict[str,list[str]] = Field(default_factory=dict)
+    source_run_id: str | None = None
     max_tasks_per_benchmark: int | None = Field(default=None, ge=1)
     repeats: int | None = Field(default=None, ge=1, le=10)
     profile_mode: ProfileMode = ProfileMode.STOCK
@@ -410,6 +412,7 @@ class RunRecord(BaseModel):
     total_trials: int = 0
     metrics_version: int = 1
     reanalysis_of: str | None = None
+    source_run_id: str | None = None
     diagnostic_of: str | None = None
     seed: int | None = None
     versions: dict[str,str] | None = None

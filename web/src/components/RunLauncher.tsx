@@ -28,7 +28,12 @@ import {
   targetsBySource,
   toggle,
 } from "../lib";
-import type { GuardrailConfig, RunPreview, TargetSpec } from "../types";
+import type {
+  GuardrailConfig,
+  RunPreview,
+  RunRecipe,
+  TargetSpec,
+} from "../types";
 import { Alert, Empty, Harness, Loading, Modal, Panel, Title } from "./UI";
 
 type Choice = { models: string[]; strength: string };
@@ -95,7 +100,7 @@ function ModelChoice({
           <input
             list={id}
             value={value.strength}
-            placeholder="하네스 기본값"
+            placeholder="예: low, high"
             onChange={(e) => update({ ...value, strength: e.target.value })}
           />
         </label>
@@ -107,6 +112,9 @@ function ModelChoice({
           )}
         </datalist>
       </div>
+      <small>
+        여러 추론 강도는 쉼표로 구분합니다. 기본 강도는 default입니다.
+      </small>
       {t.catalog_state !== "ready" && (
         <div className="row nowrap">
           <input
@@ -205,6 +213,14 @@ function Preview({ plan, refresh }: { plan: RunPreview; refresh: () => void }) {
 }
 
 export function RunLauncher({ params }: { params: URLSearchParams }) {
+  const source = params.get("source");
+  const template = params.get("template");
+  const settings = useQuery({
+    queryKey: ["recipe", source, template],
+    queryFn: () => (source ? api.recipe(source) : api.template(template!)),
+    enabled: !!(source || template),
+    retry: false,
+  });
   const catalog = useCatalog();
   const local = useQuery({
     queryKey: ["targets", "independent"],
@@ -226,6 +242,22 @@ export function RunLauncher({ params }: { params: URLSearchParams }) {
         !targets.some((t) => t.id === params.get("target"))))
   )
     return <Loading />;
+  if (settings.error) return <Alert>{settings.error.message}</Alert>;
+  if ((source || template) && !settings.data) return <Loading />;
+  if (
+    settings.data &&
+    !settings.data.target_ids.every((id) => targets.some((t) => t.id === id))
+  ) {
+    if (catalog.isPending) return <Loading />;
+    return (
+      <Panel title="실행 설정 확인">
+        <Alert>
+          원래 타깃을 찾을 수 없습니다. 타깃 등록 상태를 확인하세요.
+        </Alert>
+        <a href="#/targets">타깃 관리</a>
+      </Panel>
+    );
+  }
   const invalid = launchError(params, available);
   if (invalid)
     return (
@@ -256,44 +288,88 @@ export function RunLauncher({ params }: { params: URLSearchParams }) {
         </Empty>
       </Panel>
     );
-  return <Launcher targets={targets} params={params} />;
+  return <Launcher targets={targets} params={params} initial={settings.data} />;
 }
 
 function Launcher({
   targets,
   params,
+  initial,
 }: {
+  initial?: RunRecipe;
   targets: TargetSpec[];
   params: URLSearchParams;
 }) {
   const [choices, setChoices] = useState<Record<string, Choice>>(() => {
+    if (initial)
+      return Object.fromEntries(
+        initial.target_ids.map((id) => [
+          id,
+          {
+            models: initial.model_overrides[id]?.length
+              ? initial.model_overrides[id]
+              : [targets.find((t) => t.id === id)?.model || ""],
+            strength:
+              initial.thinking_levels[id]?.join(", ") ||
+              initial.thinking_overrides[id] ||
+              initial.thinking_level ||
+              "",
+          },
+        ]),
+      );
     const t = targets.find((t) => t.id === params.get("target"));
     if (!t) return {};
     const choice = defaultChoice(t, params.get("model"));
     choice.strength = params.get("thinking") ?? choice.strength;
     return { [t.id]: choice };
   });
-  const [name, setName] = useState("");
-  const [preset, setPreset] = useState(
-    params.get("benchmark") ? "custom" : "sanity",
+  const guard = initial?.guardrails;
+  const [name, setName] = useState(initial?.name ?? "");
+  const [templateName, setTemplateName] = useState(
+    params.get("template") ?? "",
   );
-  const [bids, setBids] = useState<string[]>(params.getAll("benchmark"));
-  const [seed, setSeed] = useState(42);
-  const [environmentNotes, setEnvironmentNotes] = useState("");
-  const [repeats, setRepeats] = useState(1);
-  const [limit, setLimit] = useState("");
-  const [ids, setIds] = useState("");
-  const [profile, setProfile] = useState("stock");
-  const [pin, setPin] = useState(true);
-  const [offline, setOffline] = useState(false);
-  const [sim, setSim] = useState(false);
-  const [meter, setMeter] = useState("warn");
-  const [concurrency, setConcurrency] = useState(2);
-  const [retries, setRetries] = useState(3);
-  const [policy, setPolicy] =
-    useState<GuardrailConfig["timeout_policy"]>("task_default");
-  const [seconds, setSeconds] = useState(600);
-  const [multiplier, setMultiplier] = useState(1);
+  const templates = useQuery({
+    queryKey: ["templates"],
+    queryFn: api.templates,
+  });
+  const [pinned, setPinned] = useState(!!initial?.source_run_id);
+  const [preset, setPreset] = useState(
+    initial?.preset ?? (params.get("benchmark") ? "custom" : "sanity"),
+  );
+  const [bids, setBids] = useState(
+    initial?.benchmarks ?? params.getAll("benchmark"),
+  );
+  const [seed, setSeed] = useState(initial?.seed ?? 42);
+  const [environmentNotes, setEnvironmentNotes] = useState(
+    initial?.environment_notes ?? "",
+  );
+  const [repeats, setRepeats] = useState(initial?.repeats ?? 1);
+  const [limit, setLimit] = useState(
+    String(initial?.max_tasks_per_benchmark ?? ""),
+  );
+  const [ids, setIds] = useState(initial?.task_ids.join(", ") ?? "");
+  const [profile, setProfile] = useState(initial?.profile_mode ?? "stock");
+  const [pin, setPin] = useState(initial?.pin_single_model ?? true);
+  const [offline, setOffline] = useState(
+    guard?.block_container_internet ?? false,
+  );
+  const [sim, setSim] = useState(initial?.execution_mode === "mock");
+  const [meter, setMeter] = useState(
+    guard?.strict_metering
+      ? "strict"
+      : guard?.use_metering_proxy === false
+        ? "off"
+        : "warn",
+  );
+  const [concurrency, setConcurrency] = useState(
+    guard?.default_concurrency ?? 2,
+  );
+  const [retries, setRetries] = useState(guard?.max_infra_retries ?? 3);
+  const [policy, setPolicy] = useState<GuardrailConfig["timeout_policy"]>(
+    guard?.timeout_policy ?? "task_default",
+  );
+  const [seconds, setSeconds] = useState(guard?.task_timeout_sec ?? 600);
+  const [multiplier, setMultiplier] = useState(guard?.timeout_multiplier ?? 1);
   const [confirm, setConfirm] = useState(false);
   const [allModel, setAllModel] = useState("");
   const cache = useQueryClient();
@@ -322,10 +398,11 @@ function Launcher({
     model_overrides: Object.fromEntries(
       Object.entries(choices).map(([id, c]) => [id, c.models.filter(Boolean)]),
     ),
-    thinking_overrides: Object.fromEntries(
+    source_run_id: pinned ? initial?.source_run_id : null,
+    thinking_levels: Object.fromEntries(
       Object.entries(choices)
         .filter(([, c]) => c.strength)
-        .map(([id, c]) => [id, c.strength]),
+        .map(([id, c]) => [id, list(c.strength)]),
     ),
     profile_mode: profile,
     pin_single_model: pin,
@@ -338,6 +415,7 @@ function Launcher({
     seed,
     environment_notes: environmentNotes,
     guardrails: {
+      ...guard,
       timeout_policy: policy,
       task_timeout_sec: seconds,
       timeout_multiplier: multiplier,
@@ -348,6 +426,17 @@ function Launcher({
       strict_metering: meter === "strict",
     },
   };
+  const updateTemplate = useMutation({
+    mutationFn: (remove: boolean) =>
+      remove
+        ? api.deleteTemplate(templateName)
+        : api.saveTemplate(templateName, { ...payload, name }),
+    onSuccess: (_, remove) => {
+      void cache.invalidateQueries({ queryKey: ["templates"] });
+      if (!remove) void cache.invalidateQueries({ queryKey: ["recipe"] });
+      if (remove) setTemplateName("");
+    },
+  });
   const serialized = JSON.stringify(payload);
   const stable = useDebounce(serialized, 400);
   const current = stable === serialized;
@@ -380,6 +469,76 @@ function Launcher({
         title="새 실행"
         sub="모델과 하네스를 고른 뒤 실행 규모와 예상 시간을 확인하세요."
       />
+      <details className="panel" open={!!params.get("template")}>
+        <summary>실험 템플릿 · {templates.data?.names.length ?? 0}개</summary>
+        <div className="row">
+          {templates.data?.names.map((n) => (
+            <a
+              key={n}
+              className="btn"
+              href={"#/new?template=" + encodeURIComponent(n)}
+            >
+              {n}
+            </a>
+          ))}
+        </div>
+        <div className="row">
+          <label>
+            템플릿 이름
+            <input
+              value={templateName}
+              maxLength={80}
+              onChange={(e) => {
+                setTemplateName(e.target.value);
+                updateTemplate.reset();
+              }}
+            />
+          </label>
+          <button
+            disabled={
+              !templateName.trim() || !ready || updateTemplate.isPending
+            }
+            onClick={() => updateTemplate.mutate(false)}
+          >
+            {templates.data?.names.includes(templateName)
+              ? "템플릿 덮어쓰기"
+              : "템플릿 저장"}
+          </button>
+          {templates.data?.names.includes(templateName) && (
+            <button
+              disabled={updateTemplate.isPending}
+              onClick={() => {
+                if (window.confirm("이 템플릿을 삭제할까요?"))
+                  updateTemplate.mutate(true);
+              }}
+            >
+              템플릿 삭제
+            </button>
+          )}
+          {updateTemplate.isSuccess && (
+            <small role="status">
+              {updateTemplate.variables ? "삭제됨" : "저장됨"}
+            </small>
+          )}
+        </div>
+        <Alert>{(templates.error || updateTemplate.error)?.message}</Alert>
+      </details>
+      {initial?.source_run_id && (
+        <Panel title="실행 복제">
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={pinned}
+              onChange={(e) => {
+                setPinned(e.target.checked);
+                setLimit("");
+              }}
+            />
+            원본 {initial.source_run_id}의 과제와 순서 고정
+          </label>
+          <small>고정하면 원본에 포함된 과제만 선택할 수 있습니다.</small>
+        </Panel>
+      )}
       <div className="launch-grid">
         <div className="stack">
           <Panel title="실행 설정">
@@ -536,6 +695,7 @@ function Launcher({
                   프리셋
                   <select
                     aria-label="프리셋"
+                    disabled={pinned}
                     value={preset}
                     onChange={(e) => {
                       setPreset(e.target.value);
@@ -599,6 +759,7 @@ function Launcher({
                     type="number"
                     min={1}
                     value={limit}
+                    disabled={pinned}
                     placeholder="프리셋 기본값"
                     onChange={(e) => setLimit(e.target.value)}
                   />
@@ -646,6 +807,7 @@ function Launcher({
                   min={0}
                   max={2147483647}
                   value={seed}
+                  disabled={pinned}
                   onChange={(e) => setSeed(Number(e.target.value))}
                 />
               </label>
