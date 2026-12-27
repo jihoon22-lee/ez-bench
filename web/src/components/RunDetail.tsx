@@ -59,6 +59,14 @@ function RunActions({ run }: { run: RunRecord }) {
   return (
     <>
       <div className="row">
+        {original && !run.diagnostic_of && (
+          <a
+            className="btn"
+            href={"#/new?source=" + encodeURIComponent(run.id)}
+          >
+            조건 복제
+          </a>
+        )}
         {run.status === "running" && (
           <button
             disabled={control.isPending}
@@ -129,6 +137,11 @@ function RunActions({ run }: { run: RunRecord }) {
           onDeleted={() => (window.location.hash = "#/runs")}
         />
       </div>
+      {run.source_run_id && (
+        <small>
+          복제 원본 <a href={hashRun(run.source_run_id)}>{run.source_run_id}</a>
+        </small>
+      )}
       {run.diagnostic_of && (
         <Alert tone="warn">
           실패 과제 재평가 · 원본 {run.diagnostic_of} · 최신 실측에서 제외

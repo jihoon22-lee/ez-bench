@@ -17,6 +17,13 @@ from ez_bench.analysis.replay import reanalyze
 from ez_bench.artifacts.bundle import preflight
 from ez_bench.catalog import discover_cached_tasks, get_benchmark, list_benchmarks, list_presets
 from ez_bench.config import BenchPaths
+from ez_bench.execution.experiments import (
+    delete_template,
+    load_template,
+    recipe,
+    save_template,
+    template_names,
+)
 from ez_bench.execution.manifest import manifest
 from ez_bench.ez_code_loader import discover_all_targets, link_target, load_yaml_targets, save_yaml_targets
 from ez_bench.integrations.ez_code.mappings import change_mapping, mappings
@@ -389,19 +396,20 @@ def cli_run(
             if tid not in targets or not mid:
                 raise typer.BadParameter("--model requires TARGET=PROVIDER/MODEL")
             overrides.setdefault(tid, []).append(mid)
-        levels = {}
+        levels: dict[str, list[str]] = {}
         for entry in strengths or []:
             tid, _, level = entry.partition("=")
             if tid not in targets or not level:
                 raise typer.BadParameter("--target-thinking requires TARGET=LEVEL")
-            levels[tid] = level
+            levels.setdefault(tid, []).append(level)
         req = RunCreateRequest(
             name=name,
             max_tasks_per_benchmark=max_tasks,
-            seed=seed, environment_notes=environment_notes,
+            seed=seed,
+            environment_notes=environment_notes,
             task_ids=task_ids or [],
             model_overrides=overrides,
-            thinking_overrides=levels,
+            thinking_levels=levels,
             target_ids=targets,
             preset=preset,
             benchmarks=benchmarks or [],
@@ -467,6 +475,123 @@ def cli_run(
     finally:
         if scheduler and store:
             scheduler.shutdown()
+            store.close()
+
+
+templates_app = typer.Typer(help="Save and reuse local experiment settings.")
+app.add_typer(templates_app, name="templates")
+
+
+@templates_app.command("list")
+def cli_templates():
+    _print_json(template_names(BenchPaths.resolve()))
+
+
+@templates_app.command("show")
+def cli_template(name: str):
+    try:
+        _print_json(load_template(BenchPaths.resolve(), name).model_dump(mode="json"))
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+
+
+@templates_app.command("save")
+def cli_save_template(name: str, run_id: str):
+    """Save settings for an exact rerun of the source tasks."""
+    paths = BenchPaths.resolve()
+    store = BenchStore(paths)
+    try:
+        req = recipe(store, run_id)
+        save_template(paths, name, req)
+        typer.echo(redact_text(name))
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+    finally:
+        store.close()
+
+
+@templates_app.command("delete")
+def cli_delete_template(name: str):
+    try:
+        delete_template(BenchPaths.resolve(), name)
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+
+
+@app.command("rerun")
+def cli_rerun(
+    run_id: Annotated[str | None, typer.Argument()] = None,
+    template: str | None = None,
+    targets: Annotated[list[str] | None, typer.Option("--target", "-t")] = None,
+    models: Annotated[list[str] | None, typer.Option("--model")] = None,
+    thinking: Annotated[list[str] | None, typer.Option("--thinking")] = None,
+    task_ids: Annotated[list[str] | None, typer.Option("--task-id")] = None,
+    benchmarks: Annotated[list[str] | None, typer.Option("--benchmark", "-b")] = None,
+    repeats: Annotated[int | None, typer.Option(min=1, max=10)] = None,
+    dry_run: bool = False,
+    server: str | None = None,
+):
+    """Clone an original task cohort or start from a saved template."""
+    if bool(run_id) == bool(template):
+        raise typer.BadParameter("원본 실행 ID 또는 --template 중 하나를 선택하세요.")
+    paths = BenchPaths.resolve()
+    store = BenchStore(paths) if not server else None
+    scheduler = RunScheduler(paths=paths, store=store) if store else None
+    try:
+        if server:
+            from urllib.parse import quote
+
+            endpoint = (
+                f"/api/runs/{quote(run_id, safe='')}/recipe"
+                if run_id
+                else f"/api/templates/{quote(template, safe='')}"
+            )
+            response = httpx.get(server.rstrip("/") + endpoint, timeout=20, trust_env=False)
+            if not response.is_success:
+                raise ValueError("실행 설정을 불러오지 못했습니다.")
+            req = RunCreateRequest.model_validate(response.json())
+        else:
+            req = recipe(store, run_id) if run_id else load_template(paths, template)
+        if targets:
+            req.target_ids = targets
+            for choices in (req.model_overrides, req.thinking_levels, req.thinking_overrides):
+                for key in list(choices):
+                    if key not in targets:
+                        del choices[key]
+        if models:
+            req.model_overrides = {tid: models for tid in req.target_ids}
+        if thinking:
+            req.thinking_levels = {tid: thinking for tid in req.target_ids}
+        req.repeats = repeats or req.repeats
+        req.task_ids = task_ids or req.task_ids
+        req.benchmarks = benchmarks or req.benchmarks
+        if server:
+            response = _post(server, "/api/runs/preview" if dry_run else "/api/runs", req.model_dump(mode="json"))
+            _print_json(response)
+            if dry_run and not response["ready"]:
+                raise typer.Exit(1)
+            return
+
+        async def launch():
+            discovered = await discover_all_targets(paths, target_ids=req.target_ids)
+            if dry_run:
+                _, preview = scheduler.plan_run(req, discovered["targets"])
+                _print_json(preview)
+                if not preview["ready"]:
+                    raise typer.Exit(1)
+                return
+            run = scheduler.create_run(req, discovered["targets"])
+            typer.echo(run.id)
+            result = await scheduler.execute_run(run.id)
+            _print_json(result.public_record())
+
+        asyncio.run(launch())
+    except ValueError as exc:
+        raise typer.BadParameter(redact_text(str(exc))) from exc
+    finally:
+        if scheduler:
+            scheduler.shutdown()
+        if store:
             store.close()
 
 
@@ -653,14 +778,14 @@ def cli_matrix(run_id: str) -> None:
 
 
 @app.command("manifest")
-def cli_manifest(run_id:str):
+def cli_manifest(run_id: str):
     """Print observed versions, settings and the original trial order."""
     store = BenchStore(BenchPaths.resolve())
     try:
         run = store.get_run(run_id)
         if run is None:
             raise typer.BadParameter("Run not found")
-        _print_json(manifest(run, store.list_trials(run_id,include_blobs=False)))
+        _print_json(manifest(run, store.list_trials(run_id, include_blobs=False)))
     finally:
         store.close()
 
@@ -676,7 +801,9 @@ def cli_compare(
     """Compare task-matched snapshots chronologically and emit JSON."""
     store = BenchStore(BenchPaths.resolve())
     try:
-        _print_json(compare_runs(store, run_ids, targets, benchmark, pick, require_complete).model_dump(mode="json"))
+        _print_json(
+            compare_runs(store, run_ids, targets, benchmark, pick, require_complete).model_dump(mode="json")
+        )
     except ValueError as exc:
         raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:

@@ -9,6 +9,7 @@ import type {
   PresetSpec,
   RunEventItem,
   RunPreview,
+  RunRecipe,
   RunQuery,
   RunRecord,
   TargetSpec,
@@ -25,8 +26,11 @@ export async function request<T>(
   url: string,
   init?: RequestInit & { timeoutMs?: number },
 ): Promise<T> {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: outerSignal, ...rest } =
-    init ?? {};
+  const {
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    signal: outerSignal,
+    ...rest
+  } = init ?? {};
   const controller = new AbortController();
   let timedOut = false;
   const onAbort = () => controller.abort(outerSignal?.reason);
@@ -87,6 +91,17 @@ export function qs(data: object) {
 }
 export const runPath = (id: string) => "/runs/" + encodeURIComponent(id);
 export const api = {
+  templates: () => request<{ names: string[] }>("/templates"),
+  recipe: (id: string) => request<RunRecipe>(runPath(id) + "/recipe"),
+  template: (name: string) =>
+    request<RunRecipe>("/templates/" + encodeURIComponent(name)),
+  saveTemplate: (name: string, value: object) =>
+    request("/templates/" + encodeURIComponent(name), {
+      method: "PUT",
+      body: JSON.stringify(value),
+    }),
+  deleteTemplate: (name: string) =>
+    request("/templates/" + encodeURIComponent(name), { method: "DELETE" }),
   health: () => request<HealthInfo>("/health", { timeoutMs: 10_000 }),
   latest: (filters: object) =>
     request<{ api_version: 1; results: LatestResult[] }>(

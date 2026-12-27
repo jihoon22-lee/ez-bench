@@ -15,6 +15,13 @@ from ez_bench.analysis.compare import compare_runs
 from ez_bench.analysis.latest import Harness, latest_results
 from ez_bench.analysis.replay import reanalyze
 from ez_bench.errors import BenchError
+from ez_bench.execution.experiments import (
+    delete_template,
+    load_template,
+    recipe,
+    save_template,
+    template_names,
+)
 from ez_bench.execution.manifest import manifest
 from ez_bench.models import ProfileMode, RunCreateRequest, RunStatus, TrialStatus
 from ez_bench.redaction import redact_obj, redact_text
@@ -38,6 +45,40 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
     router = app
     store = ctx.store
     scheduler = ctx.scheduler
+
+    @router.get("/api/templates")
+    def templates():
+        return {"names": template_names(ctx.paths)}
+
+    @router.get("/api/templates/{name}")
+    def template(name: str):
+        try:
+            return load_template(ctx.paths, name)
+        except BenchError as exc:
+            raise _http_from_exc(exc) from exc
+
+    @router.put("/api/templates/{name}")
+    def save(name: str, req: RunCreateRequest):
+        try:
+            save_template(ctx.paths, name, req)
+            return {"ok": True}
+        except BenchError as exc:
+            raise _http_from_exc(exc) from exc
+
+    @router.delete("/api/templates/{name}")
+    def remove_template(name: str):
+        try:
+            delete_template(ctx.paths, name)
+            return {"ok": True}
+        except BenchError as exc:
+            raise _http_from_exc(exc) from exc
+
+    @router.get("/api/runs/{run_id}/recipe")
+    def run_recipe(run_id: str):
+        try:
+            return recipe(store, run_id)
+        except ValueError as exc:
+            raise _http_from_exc(exc, 400) from exc
 
     @router.get("/api/v1/results/latest")
     def results_latest(
@@ -102,7 +143,7 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
     def run_manifest(run_id: str) -> dict:
         run = store.get_run(run_id)
         if not run:
-            raise HTTPException(status_code=404,detail="Run not found")
+            raise HTTPException(status_code=404, detail="Run not found")
         return manifest(run, store.list_trials(run_id, include_blobs=False))
 
     @router.patch("/api/runs/{run_id}")
@@ -149,7 +190,9 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
     @router.post("/api/runs/{run_id}/retry")
     async def retry_run_route(run_id: str, infra_only: bool = Query(default=True)) -> dict[str, Any]:
         try:
-            result = await asyncio.to_thread(scheduler.retry_run, run_id, infra_only=infra_only, auto_start=False)
+            result = await asyncio.to_thread(
+                scheduler.retry_run, run_id, infra_only=infra_only, auto_start=False
+            )
             if result["reset_count"] > 0:
                 scheduler.start_run_background(result["run_id"])
             return result
@@ -322,7 +365,9 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
                     if should_poll:
                         while not q.empty():
                             q.get_nowait()
-                        page = await asyncio.to_thread(store.list_events, run_id, after_seq=last_seq, limit=300)
+                        page = await asyncio.to_thread(
+                            store.list_events, run_id, after_seq=last_seq, limit=300
+                        )
                         for ev in page:
                             last_seq = int(ev["seq"])
                             yield (

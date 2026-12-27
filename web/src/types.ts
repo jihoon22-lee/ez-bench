@@ -104,7 +104,29 @@ export interface GuardrailConfig {
   use_metering_proxy: boolean;
 }
 
+export interface RunRecipe {
+  source_run_id?: string | null;
+  name: string;
+  target_ids: string[];
+  model_overrides: Record<string, string[]>;
+  thinking_levels: Record<string, string[]>;
+  thinking_overrides: Record<string, string>;
+  thinking_level: string | null;
+  guardrails: GuardrailConfig;
+  seed: number;
+  profile_mode: string;
+  pin_single_model: boolean;
+  preset: string;
+  benchmarks: string[];
+  max_tasks_per_benchmark: number | null;
+  task_ids: string[];
+  repeats: number | null;
+  environment_notes: string;
+  execution_mode: ExecutionMode;
+}
+
 export interface RunRecord {
+  source_run_id?: string | null;
   metrics_version: number;
   reanalysis_of: string | null;
   diagnostic_of?: string | null;

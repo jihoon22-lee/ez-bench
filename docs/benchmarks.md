@@ -68,3 +68,21 @@ uv run ez-bench run -t my-pi -p sanity --offline --dry-run
 ```
 
 폐쇄망 실행은 사전 준비한 이미지와 Docker의 `network_mode: none`, `pull_policy: never`를 사용한다. 컨테이너에서는 루프백의 모델 API 주소를 시도별 Unix 소켓에 연결한다. 호스트 프록시가 선택한 모델 서버에 요청하므로 사내망에서 접근하도록 허가된 모델 경로를 사용한다. 실행 이미지에 Bash·Python 3·GNU find·base64가 필요하다. 다중 서비스·단계, 분리 채점, 외부 패키지나 영상 의존성이 확인된 과제는 준비 보류로 표시한다. 정적 의존성 진단만으로 모든 과제의 완전한 폐쇄망 호환성을 보장하지 않는다.
+
+## 6. 조건 복제와 실험 템플릿
+
+실행 상세에서 **조건 복제**를 열면 원본 실행의 과제 순서가 고정된다. 다음 예시는 실제 평가 없이 조합과 실행량만 확인한다.
+
+```bash
+ez-bench rerun RUN_ID --dry-run
+ez-bench rerun RUN_ID --target local:pi --model demo/model --thinking low --thinking high --dry-run
+ez-bench rerun RUN_ID --benchmark terminal-bench --task-id TASK_ID --dry-run
+ez-bench templates save weekly RUN_ID
+ez-bench templates list
+ez-bench templates show weekly
+ez-bench rerun --template weekly --dry-run
+```
+
+- 기존 실행의 과제 내용 지문 또는 데이터셋 버전이 달라지면 복제 실행을 차단한다. 과거 기록에서 순서가 없으면 벤치마크와 과제 ID로 정렬한다. 타깃을 바꾸면 선택한 타깃 설정을 사용하므로 유지하려는 모델과 추론 강도를 직접 지정한다.
+- 새 실행에서 추론 강도를 쉼표로 구분하거나 CLI의 `--target-thinking TARGET=LEVEL`을 반복하면 선택한 모델과 강도의 모든 조합을 별도로 평가한다. `default`는 하네스 기본값이다. 지원하지 않는 조합은 미리보기에서 확인한다.
+- 템플릿은 설정 디렉터리의 `templates/`에 YAML로 저장한다. CLI로 기존 실행을 저장하면 과제 목록이 원본 ID에 연결된다. 원본을 삭제하기 전에 웹에서 과제 고정을 풀고 독립 템플릿으로 저장할 수 있다. `templates delete NAME`은 해당 파일만 지운다.

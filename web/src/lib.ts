@@ -124,6 +124,14 @@ export function launchError(
     | "linked"
   >[],
 ): string | null {
+  if (params.has("source") || params.has("template")) {
+    const value = params.get("source") ?? params.get("template") ?? "";
+    return params.size === 1 &&
+      !!value.trim() &&
+      !/[\u0000-\u001f\u007f\ufffd]/.test(value)
+      ? null
+      : "원본 또는 템플릿 하나만 지정하세요.";
+  }
   for (const [key, value] of params) {
     if (
       !["target", "model", "thinking", "benchmark"].includes(key) ||
