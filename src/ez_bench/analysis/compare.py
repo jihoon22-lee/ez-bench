@@ -221,6 +221,10 @@ def compare_runs(
     common, exclusions = _cohort(groups)
     total = len(common) + sum(exclusions.values())
     warnings = []
+    if any(r.diagnostic_of for r in runs.values()):
+        warnings.append("실패 과제만 선택한 재평가가 있어 짝비교를 생략합니다.")
+        exclusions["diagnostic"] = len(common)
+        common = set()
     if len({r.execution_mode for r in runs.values()}) > 1:
         warnings.append("실행 방식이 달라 공통 과제 통계와 짝비교를 생략했습니다.")
         exclusions["mixed_execution"] = len(common)

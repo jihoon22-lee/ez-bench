@@ -151,7 +151,7 @@ export const api = {
   rename: (id: string, name: string) =>
     request(runPath(id), { method: "PATCH", body: JSON.stringify({ name }) }),
   control: (id: string, action: string) =>
-    post<{ run?: RunRecord; reset_count?: number }>(
+    post<{ run?: RunRecord; run_id?: string; reset_count?: number }>(
       runPath(id) + "/" + action,
       undefined,
       action === "reanalyze" ? 120_000 : DEFAULT_TIMEOUT_MS,

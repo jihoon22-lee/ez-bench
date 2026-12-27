@@ -480,9 +480,9 @@ def cli_retry(
     scheduler = RunScheduler(paths=paths, store=store)
     try:
         res = scheduler.retry_run(run_id, infra_only=infra_only, auto_start=False)
-        typer.echo(f"Reset {res['reset_count']} trials on {run_id}; executing...")
+        typer.echo(f"{res['run_id']} · 재시도 {res['reset_count']}건")
         if res["reset_count"] > 0:
-            asyncio.run(scheduler.execute_run(run_id))
+            asyncio.run(scheduler.execute_run(res["run_id"]))
     except ValueError as exc:
         raise typer.BadParameter(redact_text(str(exc))) from exc
     finally:

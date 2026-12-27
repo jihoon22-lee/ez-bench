@@ -404,6 +404,7 @@ class RunRecord(BaseModel):
     total_trials: int = 0
     metrics_version: int = 1
     reanalysis_of: str | None = None
+    diagnostic_of: str | None = None
 
     def public_record(self) -> dict:
         # Keep private execution inputs usable for resume without exposing free CLI arguments.

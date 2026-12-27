@@ -258,6 +258,8 @@ def render_static_html_report(run: RunRecord, matrix: ComparisonMatrix, trials: 
         f"<p>{esc(run.id)} · {esc(run.execution_mode.value)} · {esc(run.profile_mode.value)} · 계측 v{run.metrics_version} · {esc(run.guardrails.timeout_policy.value)} · {run.repeats}회 반복</p>"
         f"<p>진행 {run.completed_trials}/{run.total_trials} · 통과 {run.passed_trials} · 실패 {run.failed_trials} · 인프라 {run.infra_error_trials}</p>"
     )
+    if run.diagnostic_of:
+        intro += f'<p class="warn">실패 과제 재평가 · 원본 {esc(run.diagnostic_of)} · 최신 실측에서 제외</p>'
     if run.reanalysis_of:
         intro += f'<p class="warn">원본 {esc(run.reanalysis_of)}의 별도 재분석본입니다.</p>'
     if run.metrics_version < 2:

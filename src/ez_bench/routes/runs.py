@@ -143,7 +143,7 @@ def register_runs_routes(app: FastAPI, ctx: AppContext) -> None:
         try:
             result = await asyncio.to_thread(scheduler.retry_run, run_id, infra_only=infra_only, auto_start=False)
             if result["reset_count"] > 0:
-                scheduler.start_run_background(run_id)
+                scheduler.start_run_background(result["run_id"])
             return result
         except ValueError as exc:
             raise _http_from_exc(exc) from exc

@@ -73,6 +73,7 @@ WITH targets AS (
      WHERE r.status='completed' AND r.execution_mode='harbor_offline'
        AND r.metrics_version=2
        AND r.reanalysis_of IS NULL
+       AND json_extract(r.payload_json,'$.diagnostic_of') IS NULL
        AND r.profile_mode=:profile
        AND json_extract(r.payload_json,'$.guardrails.strict_metering') IS NOT NULL
        AND json_extract(r.payload_json,'$.pin_single_model') IS NOT NULL
@@ -124,6 +125,7 @@ WITH targets AS (
      WHERE r.status='completed' AND json_extract(r.payload_json,'$.execution_mode')='harbor_offline'
        AND json_extract(r.payload_json,'$.metrics_version')=2
        AND json_extract(r.payload_json,'$.reanalysis_of') IS NULL
+       AND json_extract(r.payload_json,'$.diagnostic_of') IS NULL
        AND json_extract(r.payload_json,'$.guardrails.strict_metering') IS NOT NULL
        AND json_extract(r.payload_json,'$.pin_single_model') IS NOT NULL
        AND json_extract(r.payload_json,'$.repeats') > 0
