@@ -104,3 +104,88 @@ def test_metadata_and_preview_usage(local):
     assert runner.invoke(cli, ["annotate", rid, "--baseline", "--tag", "better"]).exit_code == 0
     assert c.get("/api/runs?baseline=true&tag=better").json()["total"] == 1
     assert json.loads(runner.invoke(cli, ["progress", rid]).stdout)["finished"] == 9
+
+
+def test_preview_only_uses_same_strength_even_when_grid_changes(local):
+    import asyncio
+
+    app, client = local
+    req = dict(target_ids=["local"], execution_mode="mock", preset="sanity", repeats=3, thinking_level="low")
+    rid = client.post("/api/runs?autostart=false", json=req).json()["run"]["id"]
+    asyncio.run(app.state.scheduler.execute_run(rid))
+    preview = "/api/runs/preview"
+    known = client.post(preview, json=req).json()
+    assert known["estimated_tokens"] and known["estimated_duration_sec"]
+    high = client.post(preview, json={**req, "thinking_level": "high"}).json()
+    assert high["estimated_tokens"] is None and high["estimated_duration_sec"] is None
+    grid = client.post(preview, json={**req, "thinking_levels": {"local": ["low", "high"]}}).json()
+    low, high = grid["targets"]
+    assert low["estimated_tokens"] == known["estimated_tokens"]
+    assert low["estimated_duration_sec"] == known["estimated_duration_sec"]
+    assert high["estimated_tokens"] is None and high["estimated_duration_sec"] is None
+    assert grid["estimated_duration_sec"] is None
+    record = client.post(
+        "/api/runs?autostart=false", json={**req, "thinking_overrides": {"local": "default"}}
+    ).json()["run"]
+    assert record["thinking_level"] is None and record["targets_snapshot"][0]["thinking_level"] is None
+
+
+def test_preview_caps_slots_and_does_not_multiply_one_task(local):
+    import asyncio
+
+    app, client = local
+    req = dict(target_ids=["local"], execution_mode="mock", preset="sanity", repeats=3)
+    rid = client.post("/api/runs?autostart=false", json=req).json()["run"]["id"]
+    asyncio.run(app.state.scheduler.execute_run(rid))
+    save_yaml_targets(
+        app.state.paths.targets_yaml,
+        [TargetSpec(id="local", name="Local", harness="pi", model="demo/a", concurrency=32)],
+    )
+    preview = client.post(
+        "/api/runs/preview",
+        json={**req, "guardrails": {"default_concurrency": 32}, "repeats": 1, "max_tasks_per_benchmark": 1},
+    ).json()
+    (row,) = preview["targets"]
+    assert row["concurrency"] <= preview["host_slots"] == 4
+    assert 0 < preview["estimated_duration_sec"] == row["estimated_duration_sec"]
+
+
+def test_explicit_opencode_suffix_cannot_hide_a_different_strength(local):
+    _, client = local
+    t = dict(id="oc", name="OC", harness="opencode", model="demo/test#low", executable="/bin/true")
+    client.post("/api/targets", json=t).raise_for_status()
+    payload = dict(target_ids=["oc"], preset="sanity", thinking_levels={"oc": ["low", "high"]})
+    mismatch = client.post("/api/runs/preview", json=payload)
+    assert mismatch.status_code == 400
+    valid = client.post("/api/runs/preview", json={"target_ids": ["oc"]}).raise_for_status().json()
+    assert valid["targets"][0]["thinking_level"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("models", "level"),
+    [
+        (["demo/test#low", "demo/test#high"], None),
+        (["demo/test#low", "demo/test"], None),
+        (["demo/test", "demo/test#low"], "low"),
+    ],
+)
+def test_clone_preserves_opencode_variants_without_cross_product(local, models, level):
+    _, client = local
+    target = dict(id="oc", name="OC", harness="opencode", model="demo/test")
+    client.post("/api/targets", json=target).raise_for_status()
+    request = dict(
+        target_ids=["oc"],
+        preset="sanity",
+        execution_mode="mock",
+        model_overrides={"oc": models},
+        thinking_level=level,
+    )
+    create = "/api/runs?autostart=false"
+    run = client.post(create, json=request).raise_for_status().json()["run"]
+    recipe = client.get(f"/api/runs/{run['id']}/recipe").raise_for_status().json()
+    client.put("/api/templates/variants", json=recipe).raise_for_status()
+    saved = client.get("/api/templates/variants").raise_for_status().json()
+    clone = client.post(create, json=saved).raise_for_status().json()["run"]
+    assert clone["target_ids"] == run["target_ids"]
+    assert clone["targets_snapshot"] == run["targets_snapshot"]
+    assert clone["total_trials"] == run["total_trials"]

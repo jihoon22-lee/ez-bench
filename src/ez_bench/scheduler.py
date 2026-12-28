@@ -23,6 +23,7 @@ from ez_bench.errors import BadRequestError, ConflictError, NotFoundError
 from ez_bench.execution.capacity import HOST_SLOTS, trial_slot
 from ez_bench.execution.experiments import source_tasks
 from ez_bench.execution.manifest import versions
+from ez_bench.execution.persistence import finish_write
 from ez_bench.execution.policy import describe_task
 from ez_bench.execution.targets import ensure_targets_enabled, select_targets
 from ez_bench.models import (
@@ -84,15 +85,22 @@ def _compare_prior_target(target: TargetSpec, prior: TargetSpec | None) -> list[
 
 
 def _estimate_duration(
-    measured: dict[str, list[float]], tasks: list[dict[str, Any]], repeats: int, concurrency: int
+    tasks: list[dict[str, Any]], repeats: int, profiles: list[tuple[dict[str, float], int]]
 ) -> float | None:
-    if not all(len(measured.get(task["benchmark_id"], [])) >= 3 for task in tasks):
-        return None
-    work = [median(measured[task["benchmark_id"]]) for task in tasks for _ in range(repeats)]
-    lanes = [0.0] * concurrency
-    for w in work:
-        lanes[lanes.index(min(lanes))] += w
-    return round(max(lanes), 1)
+    """Schedule one median per trial, respecting both per-target and host concurrency."""
+    host = [0.0] * HOST_SLOTS
+    groups = [(durations, [0.0] * concurrency) for durations, concurrency in profiles]
+    for task in tasks:
+        for durations, lanes in groups:
+            duration = durations.get(task["benchmark_id"])
+            if duration is None:
+                return None
+            for _ in range(repeats):
+                slot = host.index(min(host))
+                lane = lanes.index(min(lanes))
+                end = max(host[slot], lanes[lane]) + duration
+                host[slot] = lanes[lane] = end
+    return round(max(host), 1)
 
 
 class RunScheduler:
@@ -279,7 +287,10 @@ class RunScheduler:
                     raise BadRequestError(f"원본 과제 캐시가 없습니다 · {bid}/{task_id}")
                 plan.setdefault(bid, []).append((task_id, path))
             benchmarks = list(plan)
-            repeats = req.repeats or self.store.get_run(req.source_run_id).repeats
+            source = self.store.get_run(req.source_run_id)
+            if not source:
+                raise BadRequestError("복제할 실행이 삭제됐습니다.")
+            repeats = req.repeats or source.repeats
         else:
             benchmarks, plan, repeats = self._resolve_task_plan(req)
         guard = req.guardrails
@@ -316,23 +327,19 @@ class RunScheduler:
 
         seconds = sum(task["effective_timeout_sec"] for task in tasks) * repeats
         if originals:
-            source = self.store.get_run(req.source_run_id)
-            if not source:
-                raise BadRequestError("복제할 실행이 삭제됐습니다.")
             last_targets = {(t.source_target_id or t.id, t.model): t for t in source.targets_snapshot}
             if source.profile_mode != req.profile_mode or source.guardrails != req.guardrails:
                 warnings.append("원본과 프로필 또는 실행 한도가 다릅니다.")
         else:
             last_targets = self._prior_targets(req)
-        estimates: list[float] = []
+        estimates: list[tuple[dict[str, float], int]] = []
         target_rows: list[dict[str, Any]] = []
 
         for target in selected:
             row, estimate = self._plan_target_row(
                 target, req, tasks, repeats, last_targets, warnings, blockers
             )
-            if estimate is not None:
-                estimates.append(estimate)
+            estimates.append(estimate)
             target_rows.append(row)
 
         identity = {
@@ -358,16 +365,7 @@ class RunScheduler:
             if all(r["estimated_tokens"] is not None for r in target_rows)
             else None,
             "host_slots": HOST_SLOTS,
-            "estimated_duration_sec": max(
-                max(estimates),
-                round(
-                    sum(t * r["concurrency"] for t, r in zip(estimates, target_rows, strict=True))
-                    / HOST_SLOTS,
-                    1,
-                ),
-            )
-            if len(estimates) == len(selected)
-            else None,
+            "estimated_duration_sec": _estimate_duration(tasks, repeats, estimates),
             "warnings": warnings,
             "blockers": blockers,
             "ready": not blockers,
@@ -383,7 +381,7 @@ class RunScheduler:
         last_targets: dict[tuple[str, str], TargetSpec],
         warnings: list[str],
         blockers: list[str],
-    ) -> tuple[dict[str, Any], float | None]:
+    ) -> tuple[dict[str, Any], tuple[dict[str, float], int]]:
         guard = req.guardrails
         target.adapter_snapshot = None
         if req.execution_mode == ExecutionMode.HARBOR_OFFLINE:
@@ -399,12 +397,17 @@ class RunScheduler:
                 warnings.append(f"{target.name} · 추가 인수 사용 · 공개 옵션만으로 완전한 재현 불가")
         prior = last_targets.get((target.source_target_id or target.id, target.model))
         warnings.extend(_compare_prior_target(target, prior))
-        concurrency = min(guard.default_concurrency, target.concurrency)
-        measured = self.store.recent_timings(target.id, target.model, req.profile_mode, req.execution_mode)
-        estimate = _estimate_duration(measured, tasks, repeats, concurrency)
-        usage = self.store.recent_usage(
-            target.id, target.model, req.profile_mode, req.execution_mode, target.thinking_level
+        concurrency = min(guard.default_concurrency, target.concurrency, HOST_SLOTS)
+        durations, usage = self.store.recent_samples(
+            target.source_target_id or target.id,
+            target.model,
+            req.profile_mode,
+            req.execution_mode,
+            target.thinking_level,
+            target.harness,
         )
+        medians = {bid: median(values) for bid, values in durations.items() if len(values) >= 3}
+        estimate = (medians, concurrency)
         totals = {bid: median(values) for bid, values in usage.items() if len(values) >= 3}
         predicted = (
             round(sum(totals[t["benchmark_id"]] for t in tasks) * repeats)
@@ -425,7 +428,7 @@ class RunScheduler:
                 "thinking_level": target.thinking_level,
                 "concurrency": concurrency,
                 "proxy_ready": target.proxy_ready,
-                "estimated_duration_sec": estimate,
+                "estimated_duration_sec": _estimate_duration(tasks, repeats, [estimate]),
                 "estimated_tokens": predicted,
                 "provider_version": target.provider_version,
                 "adapter_snapshot": target.adapter_snapshot.model_dump(mode="json")
@@ -484,7 +487,9 @@ class RunScheduler:
             targets_snapshot=selected_targets,
             repeats=repeats,
             profile_mode=req.profile_mode,
-            thinking_level=None if req.thinking_levels else req.thinking_level,
+            thinking_level=None
+            if req.thinking_levels or req.thinking_overrides or req.thinking_level == "default"
+            else req.thinking_level,
             pin_single_model=req.pin_single_model,
             execution_mode=req.execution_mode,
             guardrails=req.guardrails,
@@ -559,16 +564,16 @@ class RunScheduler:
                 return await self._execute_owned(run)
             except asyncio.CancelledError:
                 if self._cancel_flags.get(run_id):
-                    return await asyncio.to_thread(self.store.cancel_unfinished, run_id)
-                await asyncio.to_thread(self.store.recover_owned_run, run_id)
+                    return await finish_write(self.store.cancel_unfinished, run_id)
+                await finish_write(self.store.recover_owned_run, run_id)
                 raise
             except Exception as exc:
                 logger.error("Run %s crashed: %s", run_id, redact_text(f"{type(exc).__name__}: {exc}"))
-                run = await asyncio.to_thread(self.store.recompute_run_counts, run_id) or run
+                run = await finish_write(self.store.recompute_run_counts, run_id) or run
                 run.status = RunStatus.FAILED
                 run.finished_at = utc_now_iso()
-                await asyncio.to_thread(self.store.save_run, run)
-                await asyncio.to_thread(self._emit, run.id, "run_failed", f"{type(exc).__name__}: {exc}")
+                await finish_write(self.store.save_run, run)
+                await finish_write(self._emit, run.id, "run_failed", f"{type(exc).__name__}: {exc}")
                 return run
             finally:
                 with self._state_lock:
@@ -613,7 +618,7 @@ class RunScheduler:
                     if strikes[target.id] >= 5:
                         return
                     await pause_ev.wait()
-                    await asyncio.to_thread(
+                    await finish_write(
                         self._emit,
                         run.id,
                         "trial_started",
@@ -657,7 +662,7 @@ class RunScheduler:
                         trial.failure_reason = detail
                         trial.termination_reason = "runtime_error"
                         trial.finished_at = utc_now_iso()
-                        updated = await asyncio.to_thread(self.store.upsert_trial, trial)
+                        updated = await finish_write(self.store.upsert_trial, trial)
 
                 will_retry = (
                     updated.status == TrialStatus.INFRA_ERROR
@@ -670,15 +675,15 @@ class RunScheduler:
                         strikes[target.id] + 1 if updated.status == TrialStatus.INFRA_ERROR else 0
                     )
                     if strikes[target.id] == 5:
-                        await asyncio.to_thread(
+                        await finish_write(
                             self._emit,
                             run.id,
                             "target_paused",
                             f"{target.name} · 연속 인프라 오류 5회, 신규 시작 보류",
                             {"target_id": target.id},
                         )
-            refreshed_run = await asyncio.to_thread(self.store.recompute_run_counts, run.id)
-            await asyncio.to_thread(
+            refreshed_run = await finish_write(self.store.recompute_run_counts, run.id)
+            await finish_write(
                 self._emit,
                 run.id,
                 "trial_finished",
@@ -698,7 +703,7 @@ class RunScheduler:
                     run.guardrails.backoff_max_sec,
                     run.guardrails.backoff_base_sec * (2**attempt_idx),
                 )
-                await asyncio.to_thread(
+                await finish_write(
                     self._emit,
                     run.id,
                     "trial_backoff",
@@ -723,10 +728,8 @@ class RunScheduler:
         run.finished_at = None
         if not run.started_at:
             run.started_at = utc_now_iso()
-        await asyncio.to_thread(self.store.save_run, run)
-        await asyncio.to_thread(
-            self._emit, run_id, "run_started", f"Run started ({run.execution_mode.value})"
-        )
+        await finish_write(self.store.save_run, run)
+        await finish_write(self._emit, run_id, "run_started", f"Run started ({run.execution_mode.value})")
 
         proxy: MeteringProxyServer | None = None
         if run.execution_mode == ExecutionMode.HARBOR_OFFLINE and run.guardrails.use_metering_proxy:
@@ -737,7 +740,7 @@ class RunScheduler:
         limiters: dict[str, _TargetRateLimiter] = {}
         total_slots = 0
         for tid, tgt in target_map.items():
-            conc = max(1, min(tgt.concurrency, run.guardrails.default_concurrency or tgt.concurrency))
+            conc = min(HOST_SLOTS, tgt.concurrency, run.guardrails.default_concurrency)
             sems[tid] = asyncio.Semaphore(conc)
             limiters[tid] = _TargetRateLimiter(tgt.rpm_limit)
             total_slots += conc
@@ -792,12 +795,12 @@ class RunScheduler:
             await asyncio.gather(*workers, return_exceptions=True)
             raise
 
-        final = await asyncio.to_thread(self.store.recompute_run_counts, run_id) or run
+        final = await finish_write(self.store.recompute_run_counts, run_id) or run
         if final.completed_trials < final.total_trials:
             final.status = RunStatus.PAUSED
             final.finished_at = None
-            await asyncio.to_thread(self.store.save_run, final)
-            await asyncio.to_thread(
+            await finish_write(self.store.save_run, final)
+            await finish_write(
                 self._emit,
                 run_id,
                 "run_paused",
@@ -806,8 +809,8 @@ class RunScheduler:
         else:
             final.status = RunStatus.COMPLETED
             final.finished_at = utc_now_iso()
-            await asyncio.to_thread(self.store.save_run, final)
-            await asyncio.to_thread(
+            await finish_write(self.store.save_run, final)
+            await finish_write(
                 self._emit,
                 run_id,
                 "run_completed",
@@ -818,7 +821,7 @@ class RunScheduler:
                     "infra_error_trials": final.infra_error_trials,
                 },
             )
-        await asyncio.to_thread(self.store.prune_run_events, run_id)
+        await finish_write(self.store.prune_run_events, run_id)
         return final
 
     def pause_run(self, run_id: str) -> RunRecord:

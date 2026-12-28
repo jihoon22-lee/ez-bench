@@ -9,7 +9,7 @@ import yaml
 
 from ez_bench.config import BenchPaths
 from ez_bench.errors import BadRequestError, NotFoundError
-from ez_bench.models import RunCreateRequest
+from ez_bench.models import HarnessKind, RunCreateRequest
 from ez_bench.redaction import redact_obj, redact_text
 from ez_bench.storage import BenchStore
 
@@ -27,6 +27,10 @@ def recipe(store: BenchStore, rid: str) -> RunCreateRequest:
         choices = models.setdefault(key, [])
         if target.model not in choices:
             choices.append(target.model)
+        # OpenCode already encodes the variant in these IDs. Adding it to the
+        # shared levels would multiply each model by every pinned variant.
+        if target.harness == HarnessKind.OPENCODE and "#" in target.model:
+            continue
         strength = target.thinking_level or source.thinking_level or "default"
         if strength not in levels.setdefault(key, []):
             levels[key].append(strength)
@@ -38,7 +42,7 @@ def recipe(store: BenchStore, rid: str) -> RunCreateRequest:
         seed=source.seed if source.seed is not None else 42,
         target_ids=list(models),
         model_overrides=models,
-        thinking_levels=levels,
+        thinking_levels={key: levels.get(key, ["default"]) for key in models},
         repeats=source.repeats,
         guardrails=source.guardrails,
         execution_mode=source.execution_mode,
